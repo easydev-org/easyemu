@@ -502,6 +502,19 @@ impl MicroVm {
             }
         }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
+        // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
+        // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
+        {
+            use kvm_bindings::{kvm_msr_entry, Msrs};
+            if let Ok(mut m) = Msrs::new(1) {
+                m.as_mut_slice()[0] = kvm_msr_entry { index: 0x1B, reserved: 0, data: 0 };
+                if vcpu.get_msrs(&mut m).is_ok() {
+                    let v = m.as_slice()[0].data;
+                    tracing::info!(apicbase = format!("{:#x}", v),
+                        enabled = v & (1<<11) != 0, x2apic = v & (1<<10) != 0, "APICBASE readback");
+                }
+            }
+        }
         // = INTERRUPT DELIVERY VIA KVM_IRQFD (Firecracker's model, the modern one) ============
         // MEASURED: KVM_IRQ_LINE (and its STATUS variant) did not wake a vCPU parked in KVM_RUN on
         // this in-kernel irqchip. KVM_IRQFD registers an eventfd on a GSI: any thread that writes the
