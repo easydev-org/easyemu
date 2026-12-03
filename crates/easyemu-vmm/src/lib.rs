@@ -94,6 +94,8 @@ const PCI_NVME_GSI: u32 = 17;
 /// Legacy INTx GSI for the pc machine's virtio-net NIC (present so the guest has a link, matching the
 /// qemu q35 reference which always offers a virtio-net NIC).
 const PCI_NET_GSI: u32 = 18;
+/// Legacy INTx GSI for the optional NoCloud cloud-init seed disk (virtio-blk @dev6).
+const PCI_SEED_GSI: u32 = 19;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -714,6 +716,12 @@ impl MicroVm {
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         br.add(0, 5, 0, Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)));
+        if let Some(seed) = &config.cloud_seed {
+            let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
+            let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
+                .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
+            br.add(0, 6, 0, Box::new(dev));
+        }
         let pci_bridge = Some(br);
 
         // ACPI: MADT + MCFG (ECAM). Linux needs MCFG to use ECAM for PCI config; without it the kernel
@@ -726,11 +734,12 @@ impl MicroVm {
         // PCI IRQ routing table (_PRT): (dev, INTx pin, GSI). virtio-blk @dev2 -> 15,
         // virtio-gpu @dev3 -> 16, NVMe @dev4 -> 17 (legacy INTx; it also uses MSI). This lets Linux
         // route IRQs and resolves "Bus 0000:00 not present in PCI namespace".
-        let pci_irqs: [(u8, u8, u32); 4] = [
+        let pci_irqs: [(u8, u8, u32); 5] = [
             (2, 0, PCI_BLK_GSI),
             (3, 0, PCI_GPU_GSI),
             (4, 0, PCI_NVME_GSI),
             (5, 0, PCI_NET_GSI),
+            (6, 0, PCI_SEED_GSI),
         ];
         let lacpi = acpi::build_loader(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
             Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs);
@@ -821,11 +830,17 @@ impl MicroVm {
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
         br.add(0, 5, 0, Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)));
+        if let Some(seed) = &config.cloud_seed {
+            let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
+            let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
+                .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
+            br.add(0, 6, 0, Box::new(dev));
+        }
         let pci_bridge = Some(br);
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
-        let pci_irqs: [(u8, u8, u32); 4] = [(2, 0, PCI_BLK_GSI), (3, 0, PCI_GPU_GSI), (4, 0, PCI_NVME_GSI), (5, 0, PCI_NET_GSI)];
+        let pci_irqs: [(u8, u8, u32); 5] = [(2, 0, PCI_BLK_GSI), (3, 0, PCI_GPU_GSI), (4, 0, PCI_NVME_GSI), (5, 0, PCI_NET_GSI), (6, 0, PCI_SEED_GSI)];
         let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &[],
             Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs);
         mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;

@@ -89,6 +89,13 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Display>,
 
+    /// Optional NoCloud cloud-init seed directory (containing `meta-data`, `user-data`,
+    /// `network-config`). When set, the files are injected into the root disk's overlay under
+    /// `/var/lib/cloud/seed/nocloud/`, so the image's own cloud-init generates netplan — matching how
+    /// qemu boots the reference image with a seed (vs. relying on a kernel `ip=dhcp` hack).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cloud_seed: Option<String>,
+
     /// The scratch directory: sockets, the serial log, the overlay, the input socket.
     pub work_dir: String,
     /// Where the guest's serial output goes (the `console.log` a watcher reads).
@@ -166,6 +173,7 @@ mod tests {
             disks: vec![Disk { path: "/d.raw".into(), overlay: true }],
             net: None,
             display: None,
+            cloud_seed: None,
             work_dir: "/work".into(),
             serial_log: Some("/work/console.log".into()),
             serial_in: None,
@@ -189,6 +197,7 @@ mod tests {
             disks: vec![Disk { path: "/d.raw".into(), overlay: false }],
             net: None,
             display: None,
+            cloud_seed: None,
             work_dir: "/work".into(),
             serial_log: None,
             serial_in: None,

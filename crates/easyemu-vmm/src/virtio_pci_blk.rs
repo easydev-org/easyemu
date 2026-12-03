@@ -258,7 +258,11 @@ impl VirtioPciBlk {
         img[0x14] = self.device_status;
         img[0x15] = self.config_generation as u8;
         // queue_select@0x16 = 0 (single queue)
-        img[0x18..0x1a].copy_from_slice(&self.queue.num.to_le_bytes());
+        // queue_size@0x18: before the driver programs it (num == 0) report the device's max queue size,
+        // exactly like the gpu transport. MEASURED: returning 0 here made virtio_blk's find_vqs read a
+        // zero-size queue and fail probe with -ENOENT ("probe of virtio2 failed with error -2").
+        let qsize = if self.queue.num == 0 { QUEUE_MAX } else { self.queue.num as u16 };
+        img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
         img[0x1c..0x1e].copy_from_slice(&(self.queue.ready as u16).to_le_bytes());
         img[0x1e..0x20].copy_from_slice(&self.queue.notify_off.to_le_bytes());
         img[0x20..0x28].copy_from_slice(&self.queue.desc.to_le_bytes());
@@ -423,5 +427,6 @@ impl VirtioPciBlk {
         } else { 1 }
     }
 }
+
 
 

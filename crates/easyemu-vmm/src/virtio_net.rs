@@ -400,27 +400,36 @@ impl VirtioNetMmio {
     /// Answer ARP requests for the gateway/DNS addresses (and any address in 10.0.2.0/24) with our MAC.
     fn arp_reply(&self, frame: &[u8]) -> Option<Vec<u8>> {
         if frame.len() < 42 { return None; } // Ethernet(14)+ARP(28)
+        // ARP packet starts at Ethernet offset 14. Within it: htype(0..2), ptype(2..4), hlen(4),
+        // plen(5), opcode(6..8), SHA(8..14), SPA(14..18), THA(18..24), TPA(24..28).
         let arp = &frame[14..];
-        if u16::from_be_bytes([arp[6], arp[7]]) != 0x0001 { return None; } // Ethernet
-        if u16::from_be_bytes([arp[8], arp[9]]) != 0x0800 { return None; } // IPv4
-        if arp[10] != 0 || arp[11] != 1 { return None; } // opcode 1 = request
-        let target_ip = [arp[24], arp[25], arp[26], arp[27]];
+        if u16::from_be_bytes([arp[0], arp[1]]) != 0x0001 { return None; } // htype Ethernet
+        if u16::from_be_bytes([arp[2], arp[3]]) != 0x0800 { return None; } // ptype IPv4
+        if arp[6] != 0 || arp[7] != 1 { return None; } // opcode 1 = request
+        let sha = &arp[8..14];        // sender hardware (guest MAC)
+        let spa = [arp[14], arp[15], arp[16], arp[17]]; // sender protocol (guest's configured IP)
+        let tpa = [arp[24], arp[25], arp[26], arp[27]]; // target protocol (who it's asking about)
+        if std::env::var("EASYEMU_NETDBG").is_ok() {
+            tracing::info!(
+                spa = format!("{}.{}.{}.{}", spa[0], spa[1], spa[2], spa[3]),
+                tpa = format!("{}.{}.{}.{}", tpa[0], tpa[1], tpa[2], tpa[3]),
+                "NET ARP"
+            );
+        }
         // Reply for any 10.0.2.x address the guest asks about (gateway, dns, etc).
-        if target_ip[0..3] != NET_GUEST_IP[0..3] { return None; }
-        let sender_ip = [arp[14], arp[15], arp[16], arp[17]]; // who is asking
-        let sender_mac = &arp[8..14]; // requester MAC (arp[8..14] is SHA)
+        if tpa[0..3] != NET_GUEST_IP[0..3] { return None; }
         let mut r = vec![0u8; 42];
-        r[0..6].copy_from_slice(sender_mac);          // dst = requester MAC
-        r[6..12].copy_from_slice(&MAC);               // src = our MAC
-        r[12] = 0x08; r[13] = 0x06;                    // ARP
-        r[14..16].copy_from_slice(&1u16.to_be_bytes());  // htype Ethernet
+        r[0..6].copy_from_slice(sha);          // dst = requester MAC
+        r[6..12].copy_from_slice(&MAC);        // src = our MAC
+        r[12] = 0x08; r[13] = 0x06;            // ARP
+        r[14..16].copy_from_slice(&1u16.to_be_bytes());      // htype Ethernet
         r[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype IPv4
-        r[18] = 6; r[19] = 4;                          // hlen, plen
-        r[20..22].copy_from_slice(&2u16.to_be_bytes());  // opcode 2 = reply
-        r[22..28].copy_from_slice(&MAC);               // SHA = our MAC
-        r[28..32].copy_from_slice(&target_ip);         // SPA = the address asked about
-        r[32..38].copy_from_slice(sender_mac);         // THA = requester MAC
-        r[38..42].copy_from_slice(&sender_ip);         // TPA = requester IP
+        r[18] = 6; r[19] = 4;                  // hlen, plen
+        r[20..22].copy_from_slice(&2u16.to_be_bytes());      // opcode 2 = reply
+        r[22..28].copy_from_slice(&MAC);       // SHA = our MAC
+        r[28..32].copy_from_slice(&tpa);       // SPA = the address asked about
+        r[32..38].copy_from_slice(sha);        // THA = requester MAC
+        r[38..42].copy_from_slice(&spa);       // TPA = requester IP
         Some(r)
     }
 
@@ -640,5 +649,29 @@ mod tests {
         // First DHCP option must be message type 2 (OFFER).
         assert_eq!(bootp[240], 53);
         assert_eq!(bootp[242], 2, "OFFER");
+    }
+
+    #[test]
+    fn arp_request_for_gateway_gets_reply() {
+        let mut d = dev();
+        let guest_mac = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
+        let mut f = vec![0u8; 42];
+        f[0..6].copy_from_slice(&[0xff; 6]);
+        f[6..12].copy_from_slice(&guest_mac);
+        f[12] = 0x08; f[13] = 0x06;
+        // ARP: htype=1, ptype=0x0800, hlen=6, plen=4, op=1, SHA, SPA=10.0.2.15, THA=0, TPA=10.0.2.2
+        f[14..16].copy_from_slice(&1u16.to_be_bytes());
+        f[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
+        f[18] = 6; f[19] = 4;
+        f[20..22].copy_from_slice(&1u16.to_be_bytes());
+        f[22..28].copy_from_slice(&guest_mac);
+        f[28..32].copy_from_slice(&NET_GUEST_IP);
+        f[38..42].copy_from_slice(&NET_GATEWAY_IP);
+        let reply = d.respond(&f).expect("ARP request for gateway must be answered");
+        // Reply: opcode=2, SHA=our MAC, SPA=gateway 10.0.2.2, TPA=sender 10.0.2.15.
+        assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 2, "ARP reply");
+        assert_eq!(&reply[6..12], &MAC, "src MAC is ours");
+        assert_eq!(&reply[28..32], &NET_GATEWAY_IP, "SPA = gateway asked about");
+        assert_eq!(&reply[38..42], &NET_GUEST_IP, "TPA = sender IP");
     }
 }
