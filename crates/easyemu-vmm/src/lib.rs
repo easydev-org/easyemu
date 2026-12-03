@@ -240,7 +240,21 @@ fn setup_irqchip(vm: &kvm_ioctls::VmFd, max_vcpu_id: u64) -> Result<(), VmmError
 // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
 // and never reaches userspace - it needs a timer to calibrate the TSC.
 if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
-    vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
+    // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
+    // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
+    // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
+    // (our in-kernel-irqchip path freezes at kernel_init_freeable). Gate behind EASYEMU_SPLIT.
+    let use_split = std::env::var("EASYEMU_SPLIT").is_ok();
+    if use_split {
+        // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
+        let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
+        caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
+        caps.args[0] = 24;
+        vm.enable_cap(&caps).map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
+        tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
+    } else {
+        vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
+    }
     // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
     // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
     // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
@@ -276,8 +290,9 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
             tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
         }
     }
-    // PIT is optional; gate it so we can test with and without.
-    if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
+    // PIT is optional; gate it so we can test with and without. With SPLIT_IRQCHIP the in-kernel PIT
+    // can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
+    if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") && std::env::var("EASYEMU_SPLIT").is_err() {
         // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
         // during timer setup; without this flag that write becomes a VM exit we must handle,
         // and the timer calibration stalls. Firecracker sets exactly this.
@@ -287,7 +302,9 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
     }
     // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
     // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
-    {
+    // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
+    // (the userspace IOAPIC would service GSIs 0-23 instead).
+    if std::env::var("EASYEMU_SPLIT").is_err() {
         const PIC_MASTER: u32 = 0; const PIC_SLAVE: u32 = 1; const IOAPIC: u32 = 2;
         let mut routes: Vec<(u32,u32,u32)> = Vec::new();
         for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
