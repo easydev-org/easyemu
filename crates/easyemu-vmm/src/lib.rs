@@ -64,8 +64,6 @@ const X86_CR4_PAE: u64 = 1 << 5;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
 
-/// Guest memory. 512 MiB is enough for a kernel + a desktop root disk mounted read/write.
-const MEM_SIZE: u64 = 512 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum VmmError {
@@ -157,8 +155,11 @@ impl MicroVm {
             .as_ref()
             .ok_or_else(|| VmmError::Load("microvm needs a kernel".into()))?;
 
+        // MEMORY IS CONFIG-DRIVEN. (Previously this was a hard-coded 512 MiB constant that ignored
+        // config.memory_mib - a real bug. The guest must see exactly the RAM the config asks for.)
+        let mem_size: u64 = (config.memory_mib as u64) << 20;
         let mem = Arc::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEM_SIZE as usize)])
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
                 .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
 
@@ -231,7 +232,7 @@ impl MicroVm {
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
-            memory_size: MEM_SIZE,
+            memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
         };
@@ -327,7 +328,7 @@ impl MicroVm {
                 params.acpi_rsdp_addr = acpi::RSDP_ADDR;
                 // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.
                 add_e820(&mut params, 0, 0x9_FC00, 1)?;
-                add_e820(&mut params, KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, 1)?;
+                add_e820(&mut params, KERNEL_LOAD_ADDR, mem_size - KERNEL_LOAD_ADDR, 1)?;
                 mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
                     .map_err(|e| VmmError::Memory(e.to_string()))?;
                 // command line at 0x20000
@@ -355,7 +356,7 @@ impl MicroVm {
                 };
                 push(0, 0x9_FC00, E820_RAM);                              // low 640 KiB
                 push(0x9_FC00, 0x400, E820_RESERVED);                     // EBDA/BIOS area
-                push(KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, E820_RAM); // 1 MiB..top
+                push(KERNEL_LOAD_ADDR, mem_size - KERNEL_LOAD_ADDR, E820_RAM); // 1 MiB..top
                 // Write the memmap table.
                 for (i, e) in entries.iter().enumerate() {
                     mem.write_obj(*e, GuestAddress(PVH_MEMMAP_ADDR + (i as u64) * 24))
@@ -474,7 +475,7 @@ impl MicroVm {
             .unwrap_or(0);
         let regs = kvm_bindings::kvm_regs {
             rflags: 0x2,
-            rbx: PVH_START_INFO_ADDR + bias,
+            rbx: PVH_START_INFO_ADDR.wrapping_add(bias),
             rip: entry,
             ..Default::default()
         };
