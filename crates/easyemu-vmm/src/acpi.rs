@@ -273,12 +273,31 @@ fn aml_pci_host_bridge(ecam: &Ecam) -> Vec<u8> {
     res.extend_from_slice(&((ecam.bus_end as u16) + 1).to_le_bytes()); // length = number of buses
     // NOTE: the ECAM window is described by MCFG, NOT here. Listing it as a _CRS memory window would
     // make Linux allocate device BARs into it (MEASURED: BAR0 landed at 0xb0000000, overlapping ECAM).
-    // Only a dedicated 32-bit MMIO window for device BARs is advertised (256 MiB at 0xC0000000).
-    res.push(0x86);
-    res.extend_from_slice(&9u16.to_le_bytes());
-    res.push(0x01);
-    res.extend_from_slice(&0xC000_0000u32.to_le_bytes());
-    res.extend_from_slice(&0x1000_0000u32.to_le_bytes()); // 256 MiB
+    // The PCI MMIO window for device BARs MUST be a movable BRIDGE resource (DWord Memory, tag 0x87,
+    // POS_DECODE|MIN_FIXED|MAX_FIXED), exactly as qemu's build_crs emits, NOT Memory32Fixed (0x86,
+    // tag = a fixed non-relocatable window). MEASURED: firmware's PCI resource allocator needs the
+    // bridge form to place BARs into the window; with a fixed window it re-enumerates the bus forever
+    // (BARs assigned outside the declared range). Window: 0x80000000..0xFEBFFFFF (the 32-bit PCI hole
+    // below the firmware flash at 0xFFC00000), granularity 0, translation 0.
+    {
+        // DWord Memory (large item 0x87), exactly as qemu aml_dword_memory(AML_POS_DECODE,
+        // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
+        //   tag(0x87) len u16 LE(=23)  type(=0 memory) flags(=0x0c: min_fixed|max_fixed|pos) type_flags(=0x01 RW)
+        //   gran u16 min u32 max u32 trans u32 len u32
+        let win_min: u32 = 0x8000_0000;
+        let win_max: u32 = 0xFEBF_FFFF;
+        let win_len: u32 = win_max - win_min + 1;
+        res.push(0x87);
+        res.extend_from_slice(&23u16.to_le_bytes()); // desc length (2 bytes LE)
+        res.push(0x00); // resource type: memory range
+        res.push(0x0C); // general flags: min_fixed(0x04)|max_fixed(0x08)|pos_decode(0x00)
+        res.push(0x01); // type-specific flags: read/write (bit0), non-cacheable (bit1=0)
+        res.extend_from_slice(&0u16.to_le_bytes()); // granularity
+        res.extend_from_slice(&win_min.to_le_bytes());
+        res.extend_from_slice(&win_max.to_le_bytes());
+        res.extend_from_slice(&0u32.to_le_bytes()); // translation
+        res.extend_from_slice(&win_len.to_le_bytes());
+    }
     // I/O port range (large item 0x87 WordIO is complex; use IO (small item 0x47) fixed range
     // 0x1000..0xFFFF). IO small item: tag 0x47, len 7: info(1), min u16, max u16, align u8, len u8.
     res.push(0x47);

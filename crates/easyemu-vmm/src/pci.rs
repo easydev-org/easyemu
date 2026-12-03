@@ -449,3 +449,19 @@ mod read_width_tests {
         assert_eq!(br.read_config(0, 0, 0, 0x00, 4), 0x29c0_8086);
     }
 }
+
+#[cfg(test)]
+mod gpucap_test {
+    use super::*;
+    #[test]
+    fn gpu_common_cap_4byte_read() {
+        let mut br = PciBridge::new();
+        br.add(0, 3, 0, Box::new(crate::virtio_pci_gpu::VirtioPciGpu::new(16)));
+        let v = br.read_config(0, 3, 0, 0x40, 4);
+        eprintln!("0x40 4-byte = {:#x}", v);
+        assert_eq!(v & 0xff, 0x09, "cap id");
+        assert_eq!((v >> 8) & 0xff, 0x50, "next");
+        assert_eq!((v >> 16) & 0xff, 16, "cap_len should be 16");
+        assert_eq!((v >> 24) & 0xff, 1, "COMMON cfg_type");
+    }
+}
