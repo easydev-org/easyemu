@@ -56,7 +56,7 @@ impl VirtioPciGpu {
             0x14 => self.core.status as u32,
             0x15 => self.core.config_generation as u32,
             0x16 | 0x17 => self.queue_select as u32,
-            0x18 | 0x19 => q.num,
+            0x18 | 0x19 => if q.num == 0 { QUEUE_MAX as u32 } else { q.num }, // queue_size: report max before the driver sets it
             0x1a | 0x1b => 0,
             0x1c | 0x1d => q.ready as u32,
             0x1e | 0x1f => 0, // notify_off
@@ -70,9 +70,16 @@ impl VirtioPciGpu {
         };
         let bytes = val.to_le_bytes();
         for (k, b) in data.iter_mut().enumerate() { *b = bytes.get(k).copied().unwrap_or(0); }
+        if std::env::var("EASYEMU_VGDBG").is_ok() {
+            tracing::info!(off=format!("{:#x}",off), val=format!("{:#x}",val), len=data.len(), "VGRD");
+        }
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
+        if std::env::var("EASYEMU_VGDBG").is_ok() {
+            let v = data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32);
+            tracing::info!(off=format!("{:#x}",off), val=format!("{:#x}",v), len=data.len(), "VGWR");
+        }
         match off {
             0x00 => self.core.device_features_sel = Self::u32_at(data),
             0x08 => self.core.driver_features_sel = Self::u32_at(data),
