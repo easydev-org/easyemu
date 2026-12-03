@@ -126,9 +126,10 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     }
     let dsdt_tbl = table(b"DSDT", &oem_id, b"EASYEMDS", 1, &dsdt_body);
 
-    // Lay out XSDT(computed) -> FADT -> MADT -> DSDT.
-    // XSDT lists FADT, MADT, DSDT and (if present) MCFG.
-    let n_xsdt = if ecam.is_some() { 4 } else { 3 };
+    // Lay out XSDT -> FADT -> MADT -> DSDT -> [MCFG]. NOTE: the DSDT is NOT listed in the XSDT (per
+    // ACPI it is referenced only by the FADT's DSDT/X_DSDT fields). Listing it in the XSDT made OVMF's
+    // Process2ndPassCmdAddPointer try to install it as a standalone table and mis-handle the set.
+    let n_xsdt = if ecam.is_some() { 3 } else { 2 }; // FADT, MADT [, MCFG]
     let xsdt_len = 36 + 8 * n_xsdt;
     let fadt_addr = TABLES_ADDR + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
@@ -155,19 +156,15 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     });
     let mcfg_addr = dsdt_addr + dsdt_tbl.len() as u64;
     let _ = &mcfg_tbl;
-    let n_ptrs = if mcfg_tbl.is_some() { 4 } else { 3 };
 
-    // ---- XSDT: header + 64-bit pointers to FADT, MADT, DSDT [, MCFG] ----
+    // ---- XSDT: header + 64-bit pointers to FADT, MADT [, MCFG] ----
     let mut xsdt_body = Vec::new();
     xsdt_body.extend_from_slice(&fadt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&madt_addr.to_le_bytes());
-    xsdt_body.extend_from_slice(&dsdt_addr.to_le_bytes());
     if mcfg_tbl.is_some() {
         xsdt_body.extend_from_slice(&mcfg_addr.to_le_bytes());
     }
     let xsdt_tbl = table(b"XSDT", &oem_id, b"EASYEMXS", 1, &xsdt_body);
-    // XSDT length depends on n_ptrs; recompute fadt_addr because xsdt_len changed.
-    let _ = n_ptrs;
 
     let mut tables = Vec::new();
     tables.extend_from_slice(&xsdt_tbl);
@@ -377,8 +374,18 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
             gas(&mut b, 0xAC, (2 * 8) as u8, 0x604);          // X_PM1a_CNT_BLK
             gas(&mut b, 0xD0, (4 * 8) as u8, port as u64);    // X_PM_TMR_BLK
             gas(&mut b, 0xDC, (4 * 8) as u8, 0x620);          // X_GPE0_BLK
+            // SMI command port + enable/disable values (qemu models port 0xB2): Linux's acpi_enable()
+            // writes ACPI_ENABLE (0xF1) to SMI_CMD and then polls PM1_CNT for SCI_EN. We model 0xB2 to
+            // set SCI_EN on the enable command. Table offsets: SMI_CMD 0x30, ACPI_ENABLE 0x34,
+            // ACPI_DISABLE 0x35.
+            b[0x30 - 36..0x34 - 36].copy_from_slice(&0xB2u32.to_le_bytes()); // SMI_CMD
+            b[0x34 - 36] = 0xF1; // ACPI_ENABLE
+            b[0x35 - 36] = 0xF0; // ACPI_DISABLE
             // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0).
-            let flags: u32 = 1 << 0;
+            // EXPERIMENT: also set HW_REDUCED_ACPI (bit 20) so Linux skips the SCI_EN enable handshake
+            // (which fails here) and directly enables ACPI + uses MCFG/ECAM. OVMF's early timer already
+            // works via the FADT PM_TMR block regardless of this flag at the point it needs it.
+            let flags: u32 = (1 << 0) | (1 << 20);
             b[flags_off..flags_off + 4].copy_from_slice(&flags.to_le_bytes());
         }
         None => {

@@ -1224,6 +1224,14 @@ impl MicroVm {
                         }
                         continue;
                     }
+                    // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
+                    if addr == 0xB2 {
+                        if let Some(&b) = data.first() { self.acpi_pm.smi_command(b); }
+                        if std::env::var("EASYEMU_PMDBG").is_ok() {
+                            tracing::info!(val = ?data, "SMI_CMD 0xB2");
+                        }
+                        continue;
+                    }
                     // = Port 0x92 (A20 / fast reset): accept silently ======================
                     if addr == 0x92 { continue; }
                     // = ISA DMA controller (8237) ==========================================

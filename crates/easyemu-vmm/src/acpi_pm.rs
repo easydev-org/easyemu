@@ -100,6 +100,16 @@ impl AcpiPm {
     pub fn clear_global_lock(&mut self) { self.evt_sts &= !STS_GLOBAL_LOCK; }
     #[allow(dead_code)]
     pub fn sci_enabled(&self) -> bool { self.cnt & CNT_SCI_EN != 0 }
+
+    /// Handle a write to the ACPI SMI command port (0xB2): ACPI_ENABLE sets SCI_EN on PM1_CNT so the
+    /// OS's acpi_enable() read-back sees ACPI enabled (qemu models this). ACPI_DISABLE clears it.
+    pub fn smi_command(&mut self, cmd: u8) {
+        if cmd == 0xF1 {
+            self.cnt |= CNT_SCI_EN;
+        } else if cmd == 0xF0 {
+            self.cnt &= !CNT_SCI_EN;
+        }
+    }
 }
 
 #[cfg(test)]
