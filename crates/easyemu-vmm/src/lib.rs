@@ -32,6 +32,7 @@ const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
 const CMDLINE_ADDR: u64 = 0x2_0000;
 const ZERO_PAGE_START: u64 = 0x7000;
 const BOOT_GDT_OFFSET: u64 = 0x500;
+const BOOT_IDT_OFFSET: u64 = 0x520;
 const PML4_START: u64 = 0x9000;
 const PDPTE_START: u64 = 0xA000;
 const PDE_START: u64 = 0xB000;
@@ -77,6 +78,32 @@ pub struct MicroVm {
     blk: Option<VirtioBlkMmio>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+}
+
+fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
+    let get = |v: u64, shift: u64, mask: u64| ((v & mask) >> shift) as u32;
+    let base: u64 = ((entry & 0xFF00_0000_0000_0000) >> 32)
+        | ((entry & 0x0000_00FF_0000_0000) >> 16)
+        | ((entry & 0x0000_0000_FFFF_0000) >> 16);
+    let mut limit = (((entry & 0x000F_0000_0000_0000) >> 32) | (entry & 0xFFFF)) as u32;
+    let g = ((entry >> 55) & 1) as u8;
+    if g == 1 { limit = (limit << 12) | 0xFFF; }
+    let p = ((entry >> 47) & 1) as u8;
+    kvm_bindings::kvm_segment {
+        base,
+        limit,
+        selector: (table_index as u16) * 8,
+        type_: ((entry >> 40) & 0xF) as u8,
+        present: p,
+        dpl: ((entry >> 45) & 0x3) as u8,
+        db: ((entry >> 54) & 1) as u8,
+        s: ((entry >> 44) & 1) as u8,
+        l: ((entry >> 53) & 1) as u8,
+        g,
+        avl: ((entry >> 52) & 1) as u8,
+        padding: 0,
+        unusable: if p == 0 { 1 } else { 0 },
+    }
 }
 
 fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
@@ -246,7 +273,8 @@ impl MicroVm {
     }
 
     fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
-        // identity-map the first 1 GiB with 2 MiB pages.
+        // = EXACTLY FIRECRACKER'S LinuxBoot sregs/regs (arch/x86_64/regs.rs) ==================
+        // Identity-page [0,1GiB) with 2MiB pages.
         self.memory
             .write_obj(PDPTE_START | 0x03, GuestAddress(PML4_START))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
@@ -258,52 +286,39 @@ impl MicroVm {
                 .write_obj((i << 21) | 0x83, GuestAddress(PDE_START + i * 8))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
         }
-        // boot GDT: null, null, 64-bit code (0x10), data (0x18).
-        let gdt = [
-            gdt_entry(0, 0, 0),
+        // GDT: [null, CODE 0xa09b, DATA 0xc093, TSS 0x808b] -> cs=0x08, ds=0x10, tr=0x18.
+        let gdt: [u64; 4] = [
             gdt_entry(0, 0, 0),
             gdt_entry(0xa09b, 0, 0xfffff),
             gdt_entry(0xc093, 0, 0xfffff),
+            gdt_entry(0x808b, 0, 0xfffff),
         ];
         for (i, e) in gdt.iter().enumerate() {
             self.memory
                 .write_obj(*e, GuestAddress(BOOT_GDT_OFFSET + (i as u64) * 8))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
         }
+        // A real 8-byte IDT at BOOT_IDT_OFFSET (0x520), like Firecracker (idt.limit = 7).
+        self.memory
+            .write_obj(0u64, GuestAddress(BOOT_IDT_OFFSET))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        let code = kvm_segment_from_gdt(gdt[1], 1);
+        let data = kvm_segment_from_gdt(gdt[2], 2);
+        let tss = kvm_segment_from_gdt(gdt[3], 3);
 
         let mut sregs = vcpu.get_sregs()?;
-        let mut code = kvm_bindings::kvm_segment {
-            base: 0,
-            limit: 0xffff_ffff,
-            selector: 0x10,
-            type_: 0xb,
-            present: 1,
-            dpl: 0,
-            db: 0,
-            s: 1,
-            l: 1,
-            g: 1,
-            avl: 0,
-            unusable: 0,
-            padding: 0,
-        };
-        let data = kvm_bindings::kvm_segment {
-            selector: 0x18,
-            type_: 0x3,
-            l: 0,
-            db: 1,
-            ..code
-        };
-        code.selector = 0x10;
         sregs.cs = code;
         sregs.ds = data;
         sregs.es = data;
         sregs.fs = data;
         sregs.gs = data;
         sregs.ss = data;
+        sregs.tr = tss;
         sregs.gdt.base = BOOT_GDT_OFFSET;
         sregs.gdt.limit = (gdt.len() * 8 - 1) as u16;
-        sregs.idt.limit = 0;
+        sregs.idt.base = BOOT_IDT_OFFSET;
+        sregs.idt.limit = 7;
         sregs.cr3 = PML4_START;
         sregs.cr4 |= X86_CR4_PAE;
         sregs.cr0 |= X86_CR0_PE | X86_CR0_PG;
@@ -311,7 +326,7 @@ impl MicroVm {
         vcpu.set_sregs(&sregs)?;
 
         let regs = kvm_bindings::kvm_regs {
-            rflags: 0x2, // reserved bit 1; IF clear
+            rflags: 0x2,
             rip,
             rsp: BOOT_STACK_POINTER,
             rbp: BOOT_STACK_POINTER,
@@ -448,6 +463,25 @@ impl MicroVm {
             }
         }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
+        // COM1 RX background injector: while input is queued for the guest, raise ISA IRQ4 (GSI4) so
+        // the serial tty reads RBR. A thread + dup'd VM fd, because the main loop is in KVM_RUN.
+        {
+            use std::os::unix::io::AsRawFd;
+            let dupfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
+            let rx = self.serial_rx.clone();
+            if dupfd >= 0 {
+                std::thread::spawn(move || {
+                    const KVM_IRQ_LINE: libc::c_ulong = 0x4008_AE67;
+                    let mut gl: [u32; 2] = [4, 0];
+                    loop {
+                        let pend = !rx.lock().unwrap().is_empty();
+                        gl[1] = if pend { 1 } else { 0 };
+                        unsafe { libc::ioctl(dupfd, KVM_IRQ_LINE, gl.as_mut_ptr()) };
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                });
+            }
+        }
 
         loop {
             match vcpu.run()? {
