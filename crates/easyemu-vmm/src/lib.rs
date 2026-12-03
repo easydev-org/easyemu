@@ -263,16 +263,17 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
             Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
             Err(e) => tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed"),
         }
-        // TSC-DEADLINE TIMER is the modern per-vCPU clock event on x2apic + TSC guests. MEASURED:
-        // leaf1 ECX bit24 (TSC_DEADLINE) was 0, so the guest fell back to a LAPIC tick that
-        // never fired. Enabling the cap + advertising the bit lets the kernel program
-        // MSR_IA32_TSCDEADLINE, which KVM arms precisely - an idle vCPU then wakes exactly when
-        // the next timer is due.
-        let mut cap3: kvm_bindings::kvm_enable_cap = Default::default();
-        cap3.cap = kvm_bindings::KVM_CAP_TSC_DEADLINE_TIMER;
-        match vm.enable_cap(&cap3) {
-            Ok(()) => { tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER enabled"); TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed); }
-            Err(e) => { tracing::warn!("TSC_DEADLINE cap NOT available: {e}"); }
+        // TSC-DEADLINE TIMER: a modern per-vCPU clock event on x2APIC + TSC guests. KVM exposes it as a
+        // plain capability (checked on the VM fd) — NOT an enable-cap. MEASURED: calling
+        // enable_cap(KVM_CAP_TSC_DEADLINE_TIMER) returns EINVAL, so TSC_DEADLINE was never advertised
+        // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
+        // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
+        // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
+        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
+            tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
+            TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else {
+            tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
         }
     }
     // PIT is optional; gate it so we can test with and without.
