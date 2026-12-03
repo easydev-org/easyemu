@@ -11,8 +11,43 @@ q35 + TPM) and **macOS** (OpenCore + AppleSMC).
 
 ## Status
 
-Early **M0** scaffold. The workspace builds and the wire protocol round-trips; the KVM wiring and
-the HTTP surface land next (see `docs/architecture.md` for the full plan).
+The `microvm` machine **boots real guests on KVM with no firmware**: a bzImage kernel via the Linux
+64-bit boot protocol, and ELF/PVH kernels (NetBSD, FreeBSD) via the x86/HVM direct boot ABI. It
+serves a `virtio-mmio` block device, synthesizes its own ACPI (RSDP/XSDT/FADT/MADT/DSDT) for Linux
+and an Intel MP table for the non-ACPI BSD kernels, and presents a fixed **Skylake-Client-v4** CPU
+model with a single-vCPU topology.
+
+Measured boot depth (this checkout):
+
+| Guest | Kernel format | Reaches |
+|---|---|---|
+| Linux | bzImage | `Run /sbin/init`, systemd to multi-user, `serial-getty@ttyS0`, virtio-blk `vda` |
+| NetBSD 11 (MICROVM) | ELF/PVH | `mainbus0: Intel MP Specification`, `ioapic0`, `virtio0 at pv0`, `root on ld0a` |
+| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `vtblk0: <VirtIO Block>`, `TSC: P-state invariant`, `mountroot` |
+
+The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/macOS) are next.
+
+## Reference parity
+
+easyemu follows **qemu as the reference implementation**. The rule that keeps it honest: the device
+and CPU surfaces a guest sees are a **closed, declared model**, not the host passed through, and any
+gap is either modeled or *loud* (a throttled warning), never a silent constant.
+
+What is pinned by unit tests (`cargo test`, 30 tests):
+
+- **CPU (Skylake-Client-v4)** — identity (family 6 / model 0x5e / stepping 3, 1 logical processor),
+  max basic leaf 0x16, feature masks (leaf 1/7), leaf 4 single-CPU cache topology, leaf 0x6 ARAT,
+  TSC leaves 0x15/0x16, AMD leaves zeroed, and a **host-leak guard** that zeroes any CPUID leaf above
+  the model bounds (the class of bug that leaked LA57 to FreeBSD). Leaf 0xD is passed through
+  because it must match KVM's real XSAVE area.
+- **UART (16550A)** — reset state copied value-for-value from `qemu hw/char/serial.c`
+  (IIR=0x01, LSR=0x60, MSR=0xB0, MCR=0x04, divider 0x0C), DLAB banking, FIFO/IIR, loopback MSR bit
+  math, THR=console. Replaces the old "0xFF for the whole bank" that made FreeBSD's probe spin.
+- **virtio-mmio** — magic/version(2)/device-id, `VIRTIO_F_VERSION_1`, `QueueReady=0` full queue
+  reset (spec 4.2.3.4), `STATUS=0` device reset, `INTERRUPT_ACK`.
+
+These bugs were each only discoverable by a guest that *probes* the chip (FreeBSD), which is exactly
+why the model is tested against the reference instead of "works for Linux".
 
 ## Machine families
 
