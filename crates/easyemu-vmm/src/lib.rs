@@ -16,6 +16,7 @@
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
+pub mod mptable;
 pub mod virtio_blk;
 
 use std::io::Write;
@@ -38,10 +39,22 @@ const PDPTE_START: u64 = 0xA000;
 const PDE_START: u64 = 0xB000;
 const BOOT_STACK_POINTER: u64 = 0x8FF0;
 
+// = PVH (x86/HVM direct boot ABI) layout for ELF kernels (NetBSD/FreeBSD, and Linux vmlinux) =========
+// The guest is entered in 32-bit protected mode with %ebx -> hvm_start_info; see
+// include/hw/xen/start_info.h and qemu's pvh_main.c. Nothing is loaded at physical 0, so these low
+// addresses are free: we place the start_info, its memmap table and the kernel command line below
+// 1 MiB (where the CPU's first fetch and the 16-bit->32-bit path can reach them).
+const PVH_START_INFO_ADDR: u64 = 0x6000;   // hvm_start_info struct
+const PVH_MEMMAP_ADDR: u64 = 0x7000;       // hvm_memmap_table_entry array
+const PVH_CMDLINE_ADDR: u64 = 0x2_0000;    // zero-terminated command line (same slot as bzImage's)
+const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
+const E820_RAM: u32 = 1;
+const E820_RESERVED: u32 = 2;
+
 // virtio-mmio transport region and its IRQ (a GSI above the legacy lines).
-const VIRTIO_MMIO_ADDR: u64 = 0xD000_0000;
+const VIRTIO_MMIO_ADDR: u64 = 0xFEB0_0E00;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
-const VIRTIO_GSI: u32 = 5;
+const VIRTIO_GSI: u32 = 12;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -71,6 +84,14 @@ pub enum VmmError {
 /// A booted-or-bootable microvm.
 static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// How the guest kernel is entered: the Linux bzImage boot protocol (64-bit entry, %rsi=zero page)
+/// or the PVH x86/HVM direct boot ABI (32-bit protected mode, %ebx=hvm_start_info).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KernelFormat {
+    BzImage,
+    Pvh,
+}
+
 pub struct MicroVm {
     _kvm: Kvm,
     vm: kvm_ioctls::VmFd,
@@ -84,6 +105,10 @@ pub struct MicroVm {
     blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    /// Which boot protocol the loaded kernel uses; the run loop picks the entry point accordingly.
+    kernel_format: KernelFormat,
+    /// The RIP the vCPU must start at (bzImage 64-bit entry, or the PVH 32-bit entry).
+    entry_rip: u64,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -212,20 +237,54 @@ impl MicroVm {
         };
         unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
 
-        // 1. load the bzImage; it returns the parsed setup header.
+        // 1. DETECT THE KERNEL FORMAT AND LOAD IT ============================================
+        // Linux publishes a bzImage (MZ header) entered per the 64-bit Linux boot protocol. NetBSD and
+        // FreeBSD publish an ELF kernel with a PVH note (XEN_ELFNOTE_PHYS32_ENTRY) entered per the PVH
+        // x86/HVM direct boot ABI. Both are firmware-free; we pick by magic number.
+        use linux_loader::loader::KernelLoader;
         let mut image = std::fs::File::open(kernel)
             .map_err(|e| VmmError::Load(format!("open {kernel}: {e}")))?;
-        use linux_loader::loader::KernelLoader;
-        let loaded = linux_loader::loader::BzImage::load(
-            &*mem,
-            Some(GuestAddress(KERNEL_LOAD_ADDR)),
-            &mut image,
-            Some(GuestAddress(0)),
-        )
-        .map_err(|e| VmmError::Load(format!("{e:?}")))?;
-        let setup_header = loaded.setup_header.ok_or_else(|| {
-            VmmError::Load("bzImage did not return a setup header".into())
-        })?;
+        let mut magic = [0u8; 4];
+        {
+            use std::io::Read;
+            image.read_exact(&mut magic)
+                .map_err(|e| VmmError::Load(format!("read {kernel} magic: {e}")))?;
+        }
+        // Rewind so the loader reads the whole file from the start.
+        {
+            use std::io::Seek;
+            image.seek(std::io::SeekFrom::Start(0))
+                .map_err(|e| VmmError::Load(format!("seek {kernel}: {e}")))?;
+        }
+        let is_elf = magic == [0x7f, b'E', b'L', b'F'];
+        let (kernel_format, setup_header, pvh_entry) = if is_elf {
+            // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
+            // 32-bit entry point parsed from the ELF note.
+            let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
+                .map_err(|e| VmmError::Load(format!("Elf::load: {e:?}")))?;
+            let entry = match loaded.pvh_boot_cap {
+                linux_loader::loader::elf::PvhBootCapability::PvhEntryPresent(addr) => addr.0,
+                other => return Err(VmmError::Load(format!(
+                    "ELF kernel has no PVH entry point ({other}); easyemu requires PVH for ELF kernels"))),
+            };
+            tracing::info!(pvh_entry = format!("{:#x}", entry),
+                kernel_load = format!("{:#x}", loaded.kernel_load.0), "loaded ELF/PVH kernel");
+            (KernelFormat::Pvh, None, Some(entry))
+        } else {
+            // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.
+            let loaded = linux_loader::loader::BzImage::load(
+                &*mem,
+                Some(GuestAddress(KERNEL_LOAD_ADDR)),
+                &mut image,
+                Some(GuestAddress(0)),
+            )
+            .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+            let sh = loaded.setup_header.ok_or_else(|| {
+                VmmError::Load("bzImage did not return a setup header".into())
+            })?;
+            tracing::info!("loaded bzImage kernel");
+            (KernelFormat::BzImage, Some(sh), None)
+        };
 
         // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
         let mut blk: Option<VirtioBlkMmio> = None;
@@ -247,32 +306,80 @@ impl MicroVm {
             mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
         }
-
-        // 2. zero page (boot_params) at 0x7000: setup header + loader tag + e820.
-        let mut params = linux_loader::loader::bootparam::boot_params {
-            hdr: setup_header,
-            ..Default::default()
-        };
-        params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
-        params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
-        params.hdr.boot_flag = 0xAA55;
-        // Point the kernel straight at our RSDP (Firecracker sets this too); the guest otherwise has
-        // to scan 0xE0000..0xFFFFF for it.
-        params.acpi_rsdp_addr = acpi::RSDP_ADDR;
-        // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.
-        add_e820(&mut params, 0, 0x9_FC00, 1)?;
-        add_e820(&mut params, KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, 1)?;
-        mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
-
-        // 3. command line at 0x20000, NUL-terminated.
-        let cmdline = config.cmdline.clone().unwrap_or_default();
-        if !cmdline.is_empty() {
-            mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
-            mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        // Legacy MP table for non-ACPI guests (NetBSD/FreeBSD MICROVM kernels). Harmless for Linux.
+        if std::env::var("EASYEMU_MPTABLE").ok().as_deref() != Some("0") {
+            mptable::install(&mem, config.vcpus.max(1))?;
         }
+
+        // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
+        let cmdline = config.cmdline.clone().unwrap_or_default();
+        let entry_rip = match kernel_format {
+            KernelFormat::BzImage => {
+                // Zero page (boot_params) at 0x7000: setup header + loader tag + e820.
+                let mut params = linux_loader::loader::bootparam::boot_params {
+                    hdr: setup_header.expect("bzImage always yields a setup header"),
+                    ..Default::default()
+                };
+                params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
+                params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
+                params.hdr.boot_flag = 0xAA55;
+                // Point the kernel straight at our RSDP (Firecracker sets this too).
+                params.acpi_rsdp_addr = acpi::RSDP_ADDR;
+                // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.
+                add_e820(&mut params, 0, 0x9_FC00, 1)?;
+                add_e820(&mut params, KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, 1)?;
+                mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
+                    .map_err(|e| VmmError::Memory(e.to_string()))?;
+                // command line at 0x20000
+                if !cmdline.is_empty() {
+                    mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                }
+                KERNEL_LOAD_ADDR + 0x200
+            }
+            KernelFormat::Pvh => {
+                // Command line: zero-terminated ASCII, reachable below 1 MiB.
+                if !cmdline.is_empty() {
+                    mem.write_slice(cmdline.as_bytes(), GuestAddress(PVH_CMDLINE_ADDR))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    mem.write_obj(0u8, GuestAddress(PVH_CMDLINE_ADDR + cmdline.len() as u64))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                }
+                // hvm_memmap_table_entry array: low RAM window and high RAM (from 1 MiB).
+                use linux_loader::loader::elf::start_info::{hvm_memmap_table_entry, hvm_start_info};
+                let mut entries: Vec<hvm_memmap_table_entry> = Vec::new();
+                let mut push = |addr: u64, size: u64, type_: u32| {
+                    entries.push(hvm_memmap_table_entry { addr, size, type_, reserved: 0 });
+                };
+                push(0, 0x9_FC00, E820_RAM);                              // low 640 KiB
+                push(0x9_FC00, 0x400, E820_RESERVED);                     // EBDA/BIOS area
+                push(KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, E820_RAM); // 1 MiB..top
+                // Write the memmap table.
+                for (i, e) in entries.iter().enumerate() {
+                    mem.write_obj(*e, GuestAddress(PVH_MEMMAP_ADDR + (i as u64) * 24))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                }
+                // hvm_start_info: magic, version, memmap, cmdline, rsdp.
+                let mut si = hvm_start_info::default();
+                si.magic = XEN_HVM_START_MAGIC_VALUE;
+                si.version = 1;
+                si.flags = 0;
+                si.nr_modules = 0;
+                si.modlist_paddr = 0;
+                si.cmdline_paddr = if cmdline.is_empty() { 0 } else { PVH_CMDLINE_ADDR };
+                si.rsdp_paddr = acpi::RSDP_ADDR;
+                si.memmap_paddr = PVH_MEMMAP_ADDR;
+                si.memmap_entries = entries.len() as u32;
+                mem.write_obj(si, GuestAddress(PVH_START_INFO_ADDR))
+                    .map_err(|e| VmmError::Memory(e.to_string()))?;
+                tracing::info!(start_info = format!("{:#x}", PVH_START_INFO_ADDR),
+                    memmap = format!("{:#x}", PVH_MEMMAP_ADDR), entries = entries.len(),
+                    "PVH boot params written");
+                pvh_entry.expect("PVH kernels always have an entry point")
+            }
+        };
 
         let serial = config
             .serial_log
@@ -305,7 +412,74 @@ impl MicroVm {
             }
         }
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None })
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None,
+            kernel_format, entry_rip })
+    }
+
+    /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
+    /// 32-bit protected mode (CR0 = PE|ET, CR4 = 0, no paging, no EFER.LME), a 4-entry GDT whose code
+    /// descriptor has limit 0xffff_ffff, a real TSS (limit 0x67), %rbx = hvm_start_info, and NO rsp
+    /// (the guest sets up its own stack). This is the value-for-value PVH contract; the 32-bit stub in
+    /// the kernel then switches itself to long mode.
+    fn setup_pvh_boot(&self, vcpu: &kvm_ioctls::VcpuFd, entry: u64) -> Result<(), VmmError> {
+        let gdt_table: [u64; 4] = [
+            gdt_entry(0, 0, 0),                    // NULL
+            gdt_entry(0xc09b, 0, 0xffff_ffff),     // CODE: 32-bit, g=1, db=1
+            gdt_entry(0xc093, 0, 0xffff_ffff),     // DATA: 32-bit, g=1, db=1
+            gdt_entry(0x008b, 0, 0x67),            // TSS: 32-bit available, limit 0x67
+        ];
+        for (i, e) in gdt_table.iter().enumerate() {
+            self.memory
+                .write_obj(*e, GuestAddress(BOOT_GDT_OFFSET + (i as u64) * 8))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+        // A real (zeroed) TSS body at the GDT's TSS base 0 is not needed because tr.base stays 0; but
+        // the descriptor must be present. Write a zeroed IDT slot as Firecracker does (limit 7).
+        self.memory.write_obj(0u64, GuestAddress(BOOT_IDT_OFFSET))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        let code_seg = kvm_segment_from_gdt(gdt_table[1], 1);
+        let data_seg = kvm_segment_from_gdt(gdt_table[2], 2);
+        let tss_seg = kvm_segment_from_gdt(gdt_table[3], 3);
+
+        let mut sregs = vcpu.get_sregs()?;
+        sregs.gdt.base = BOOT_GDT_OFFSET;
+        sregs.gdt.limit = (std::mem::size_of_val(&gdt_table)) as u16 - 1;
+        sregs.idt.base = BOOT_IDT_OFFSET;
+        sregs.idt.limit = (std::mem::size_of::<u64>()) as u16 - 1;
+        sregs.cs = code_seg;
+        sregs.ds = data_seg;
+        sregs.es = data_seg;
+        sregs.fs = data_seg;
+        sregs.gs = data_seg;
+        sregs.ss = data_seg;
+        sregs.tr = tss_seg;
+        // PVH: 32-bit protected mode, paging OFF. CR0 = PE | ET; CR4 = 0; EFER untouched.
+        sregs.cr0 = X86_CR0_PE | 0x10; // PE | ET
+        sregs.cr4 = 0;
+        sregs.cr3 = 0;
+        sregs.efer &= !(EFER_LME | EFER_LMA);
+        vcpu.set_sregs(&sregs)?;
+
+        // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
+        let regs = kvm_bindings::kvm_regs {
+            rflags: 0x2,
+            rbx: PVH_START_INFO_ADDR,
+            rip: entry,
+            ..Default::default()
+        };
+        vcpu.set_regs(&regs)?;
+        tracing::info!(entry = format!("{:#x}", entry), start_info = format!("{:#x}", PVH_START_INFO_ADDR),
+            "PVH boot: 32-bit protected mode, %rbx=start_info (Firecracker parity)");
+        if std::env::var("EASYEMU_DUMP_SREGS").is_ok() {
+            if let Ok(sr) = vcpu.get_sregs() {
+                tracing::info!(cr0 = format!("{:#x}", sr.cr0), cr4 = format!("{:#x}", sr.cr4),
+                    cs = format!("sel={:#x} lim={:#x} type={:#x} db={} l={} g={}", sr.cs.selector, sr.cs.limit, sr.cs.type_, sr.cs.db, sr.cs.l, sr.cs.g),
+                    tr = format!("sel={:#x} lim={:#x} type={:#x} g={}", sr.tr.selector, sr.tr.limit, sr.tr.type_, sr.tr.g),
+                    "SREGS DUMP");
+            }
+        }
+        Ok(())
     }
 
     fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
@@ -409,41 +583,109 @@ impl MicroVm {
         // for -cpu host, but be explicit so kvm-clock never silently disables.
         for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
         if !raw_cpuid {
+        // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
+        // We do NOT pass the host CPU through. The host reports 128 logical processors and a cache /
+        // topology that NetBSD's x86_cpu_topology() turns into a divide-by-zero (a triple fault we
+        // measured at its `div %ecx`). We present a stable, well-defined Skylake-Client-v4 with a
+        // SINGLE vCPU topology, which is what this VMM actually runs. Feature bits are masked to the
+        // qemu model's set (v4 = IBRS + XSAVES, no TSX), so a guest sees exactly one known CPU.
+        //
+        // A KVM guest must still only advertise features KVM can actually emulate, so we start from
+        // the host-supported CPUID and AND the model bits with what KVM left enabled. The identity,
+        // topology and hypervisor leaves are set explicitly.
         let mut have_sig = false;
+        let mut have_max = false;
+        let mut have_ext_max = false;
+        let tsc_deadline = TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed);
         for e in entries.iter_mut() {
-            // CPUID leaf 1 ECX bit 31 = "hypervisor present". Without it the Linux guest does not
-            // believe it runs under a hypervisor and SKIPS kvm-clock entirely - MEASURED: the clock
-            // then freezes and systemd's coldplug hangs.
-            if e.function == 1 && e.index == 0 {
-                e.ecx |= 1 << 31;
+            if e.index != 0 || e.function >= 0x8000_0000 {
+                // Extended leaves handled below; ignore non-zero subleaves of basic leaves here.
             }
-            if e.function == KVM_CPUID_SIGNATURE && e.index == 0 {
-                have_sig = true;
-                // max basic leaf at least 0x40000001 so the guest reads the features leaf.
-                if e.eax < KVM_CPUID_FEATURES {
-                    e.eax = KVM_CPUID_FEATURES;
+            match e.function {
+                0x0 => {
+                    have_max = true;
+                    // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
+                    e.eax = 0xd;
+                    e.ebx = 0x756e_6547; // "Genu"
+                    e.ecx = 0x6c65_746e; // "ntel"
+                    e.edx = 0x4965_6e69; // "ineI"
                 }
-            }
-            if e.function == KVM_CPUID_FEATURES && e.index == 0 {
-                e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
-            }
-            // x2APIC topology leaves: EDX is the x2APIC ID. Our MADT declares LAPIC id 0, so every
-            // topology sub-leaf must report 0 too, or the guest logs
-            // `APIC ID mismatch. CPUID: 0x11 APIC: 0x0` and interrupt delivery goes wrong.
-            if e.function == 0x0B || e.function == 0x1F {
-                e.edx = 0;
-            }
-            // LEAF 1 EBX[31:24] = initial APIC ID. Force it to 0 so it agrees with the MADT.
-            if e.function == 1 && e.index == 0 {
-                if TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed) { e.ecx |= 1 << 24; }
-                e.ebx = (e.ebx & 0x00ff_ffff) | (0u32 << 24);
-                if std::env::var("EASYEMU_DUMP_CPUID").is_ok() {
-                    tracing::info!(ecx = format!("{:#x}", e.ecx),
-                        apic = e.ecx & (1<<9) != 0,
-                        tsc_deadline = e.ecx & (1<<24) != 0, "leaf1");
+                0x1 => {
+                    // EAX: stepping=3, model=0xE (extended), family=6, proc type=0.  -> 0x000506e3
+                    e.eax = 0x0005_06e3;
+                    // EBX: brand=0, CLFLUSH=8, logical processors=1, initial APIC id=0.
+                    e.ebx = 0x0001_0800;
+                    // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
+                    let model_ecx: u32 = 0x7ffa_3203
+                        & !(if tsc_deadline { 0 } else { 1 << 24 });
+                    e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
+                    if tsc_deadline { e.ecx |= 1 << 24; }
+                    // EDX: Skylake-Client set, AND'd with KVM's.
+                    e.edx &= 0x078b_fbff;
                 }
+                0x4 => {
+                    // Deterministic cache topology. MEASURED: NetBSD's x86_cpu_topology() reads
+                    // EAX[31:26] ("maximum addressable IDs for logical processors sharing this cache
+                    // - 1") and EAX[25:14] ("logical processors sharing this cache - 1"); the host's
+                    // 32-core values (0x3f / >0) made it compute a zero divisor and triple-fault in
+                    // `div`. Present every cache as shared by ONE logical processor (both fields 0)
+                    // so a single-vCPU guest derives a topology of exactly 1. Clear EAX entirely for
+                    // the terminating subleaf (cache type 0).
+                    if e.eax & 0x1f == 0 {
+                        e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                    } else {
+                        e.eax &= 0x0000_3fff; // keep type[4:0], level[7:5], self-init[8], fully-assoc[9], 0x3fff reserved bits 13:10; zero 31:14
+                    }
+                }
+                0x7 => {
+                    if e.index == 0 {
+                        // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's.
+                        e.ebx &= 0x001c_07a9;
+                    }
+                }
+                0xb | 0x1f => {
+                    // Single package/core/thread: one level. Subleaf 0 says "thread, type=1, shift=0,
+                    // 1 logical proc"; subleaf 1 (and beyond) is the end marker.
+                    if e.index == 0 {
+                        e.eax = 0;          // shift 0
+                        e.ebx = 1;          // 1 logical processor at this level
+                        e.ecx = (1 << 8) | 0; // level type = 1 (SMT)
+                        e.edx = 0;          // x2APIC id 0
+                    } else {
+                        e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                    }
+                }
+                KVM_CPUID_SIGNATURE => {
+                    have_sig = true;
+                    if e.eax < KVM_CPUID_FEATURES { e.eax = KVM_CPUID_FEATURES; }
+                }
+                KVM_CPUID_FEATURES => {
+                    e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
+                }
+                0x8000_0000 => {
+                    have_ext_max = true;
+                    e.eax = 0x8000_0008;
+                }
+                0x8000_0001 => {
+                    // EDX: LM | RDTSCP | NX | SYSCALL (AND'd with KVM's).
+                    e.edx &= 0x2810_0800;
+                    // ECX: ABM | LAHF_LM | 3DNOWPREFETCH (AND'd with KVM's).
+                    e.ecx &= 0x0000_0121;
+                }
+                0x8000_0008 => {
+                    // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
+                    e.eax = (48 << 8) | 39;
+                    e.ecx = 0;
+                }
+                0x8000_001e => {
+                    // AMD topology leaf: not an Intel CPU -> all zero (core id 0).
+                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                }
+                _ => {}
             }
         }
+        if !have_max { tracing::warn!("CPUID leaf 0 missing; CPU model may be incomplete"); }
+        if !have_ext_max { tracing::warn!("CPUID ext leaf 0x80000000 missing"); }
         if !have_sig {
             tracing::warn!("KVM signature CPUID leaf missing; kvm-clock may not arm");
         }
@@ -492,7 +734,10 @@ impl MicroVm {
                 }
             }
         }
-        self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
+        match self.kernel_format {
+            KernelFormat::BzImage => self.setup_long_mode(&vcpu, self.entry_rip)?,
+            KernelFormat::Pvh => self.setup_pvh_boot(&vcpu, self.entry_rip)?,
+        }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
         {
@@ -592,6 +837,30 @@ impl MicroVm {
                 });
             }
         }
+        // = RIP WATCHDOG (diagnostic): sample the guest RIP/CR0/EFER of a vCPU that never exits, so a
+        // guest spinning inside KVM_RUN can still be located. ==================================
+        if std::env::var("EASYEMU_RIP_WATCH").is_ok() {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let raw = vcpu.as_raw_fd();
+            let dupfd = unsafe { libc::dup(raw) };
+            if dupfd >= 0 {
+                std::thread::spawn(move || {
+                    let fd = unsafe { OwnedFd::from_raw_fd(dupfd) };
+                    for i in 0..8 {
+                        std::thread::sleep(std::time::Duration::from_millis(700));
+                        let mut r = [0u64; 18]; // kvm_regs is 17 u64s; over-allocate
+                        const KVM_GET_REGS: libc::c_ulong = 0x8090_ae81;
+                        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_REGS, r.as_mut_ptr()) };
+                        if rc < 0 { tracing::warn!("GET_REGS failed"); return; }
+                        // struct kvm_regs { rax,rbx,rcx,rdx,rsi,rdi,rsp,rbp,r8..r15,rip,rflags }
+                        let rip = r[16];
+                        tracing::info!(i, rip = format!("{:#x}", rip), rsp = format!("{:#x}", r[6]),
+                            rax = format!("{:#x}", r[0]), rbx = format!("{:#x}", r[1]),
+                            rcx = format!("{:#x}", r[2]), "RIP WATCHDOG");
+                    }
+                });
+            }
+        }
         // = EXIT PROFILER (diagnostic) ========================================================
         let profile = std::env::var("EASYEMU_PROFILE").is_ok();
         let mut cnt = [0u64; 8];
@@ -641,6 +910,9 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::MmioRead(addr, data) => {
+                    if std::env::var("EASYEMU_MMIO_ALL").is_ok() {
+                        tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
+                    }
                     let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
                     if std::env::var("EASYEMU_MMIO_LOG").is_ok() && off < VIRTIO_MMIO_LEN {
                         tracing::info!(off = format!("{:#x}", off), "MMIO READ");
@@ -676,7 +948,11 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::Shutdown => {
-                    tracing::info!("guest shutdown");
+                    if let Ok(r) = vcpu.get_regs() {
+                        tracing::warn!(rip = format!("{:#x}", r.rip), rsp = format!("{:#x}", r.rsp),
+                            rax = format!("{:#x}", r.rax), rbx = format!("{:#x}", r.rbx),
+                            rcx = format!("{:#x}", r.rcx), "guest shutdown (triple fault) at RIP");
+                    } else { tracing::info!("guest shutdown"); }
                     return Ok(());
                 }
                 VcpuExit::Hlt => {
