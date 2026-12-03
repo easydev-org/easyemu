@@ -179,7 +179,17 @@ impl VirtioBlkMmio {
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
             QUEUE_SEL => self.queue_sel = val,
             QUEUE_NUM => self.queue.num = val,
-            QUEUE_READY => self.queue.ready = val != 0,
+            QUEUE_READY => {
+                // virtio 1.2 4.2.3.4: writing 0 to QueueReady RESETS the queue (addresses and
+                // state), so a driver that re-programs a queue (e.g. on reset/rebind) starts clean.
+                // MEASURED with the Linux/NetBSD/FreeBSD drivers this is exercised on driver resets;
+                // the reference (qemu hw/virtio/virtio-mmio.c) resets queue state here.
+                if val == 0 {
+                    self.queue = Queue::default();
+                } else {
+                    self.queue.ready = true;
+                }
+            }
             QUEUE_DESC_LOW => self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64,
             QUEUE_DESC_HIGH => self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32),
             QUEUE_DRIVER_LOW => self.queue.avail = (self.queue.avail & !0xffff_ffff) | val as u64,
@@ -363,3 +373,92 @@ impl VirtioBlkMmio {
 
 /// Convenience: the whole device wrapped for shared access by the MMIO exit path.
 pub type SharedBlk = Arc<std::sync::Mutex<VirtioBlkMmio>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_memory::{GuestAddress, GuestMemoryMmap};
+
+    fn dev() -> VirtioBlkMmio {
+        // An empty temp file used as the backing disk; capacity is irrelevant to register semantics.
+        let f = std::fs::File::create(std::env::temp_dir().join(format!(
+            "easyemu-vblk-test-{}.img",
+            std::process::id()
+        )))
+        .unwrap();
+        VirtioBlkMmio::new(f, 12).unwrap()
+    }
+
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap()
+    }
+
+    fn wr(d: &mut VirtioBlkMmio, off: u64, v: u32, m: &GuestMemoryMmap) {
+        d.write(off, &v.to_le_bytes(), m);
+    }
+    fn rd(d: &VirtioBlkMmio, off: u64) -> u32 {
+        let mut b = [0u8; 4];
+        d.read(off, &mut b);
+        u32::from_le_bytes(b)
+    }
+
+    #[test]
+    fn magic_version_device_id() {
+        let d = dev();
+        assert_eq!(rd(&d, MAGIC), MAGIC_VIRT);
+        assert_eq!(rd(&d, VERSION), 2); // modern (spec 1.2) transport
+        assert_eq!(rd(&d, DEVICE_ID), DEVICE_ID_BLOCK);
+    }
+
+    #[test]
+    fn version_1_feature_offered_in_word1() {
+        let mut d = dev();
+        let m = mem();
+        wr(&mut d, DEVICE_FEATURES_SEL, 1, &m);
+        assert_eq!(rd(&d, DEVICE_FEATURES) & 1, 1, "VIRTIO_F_VERSION_1 (bit 32) offered");
+    }
+
+    #[test]
+    fn queue_ready_zero_resets_queue_state() {
+        let mut d = dev();
+        let m = mem();
+        // Program a queue fully.
+        wr(&mut d, QUEUE_DESC_LOW, 0x1000, &m);
+        wr(&mut d, QUEUE_DESC_HIGH, 0, &m);
+        wr(&mut d, QUEUE_DRIVER_LOW, 0x2000, &m);
+        wr(&mut d, QUEUE_DEVICE_LOW, 0x3000, &m);
+        wr(&mut d, QUEUE_NUM, 16, &m);
+        wr(&mut d, QUEUE_READY, 1, &m);
+        assert!(d.queue.ready);
+        assert_eq!(d.queue.desc, 0x1000);
+        // Writing 0 to QueueReady must reset addresses and ready state (spec 4.2.3.4).
+        wr(&mut d, QUEUE_READY, 0, &m);
+        assert!(!d.queue.ready, "ready cleared");
+        assert_eq!(d.queue.desc, 0, "desc address reset");
+        assert_eq!(d.queue.avail, 0, "avail address reset");
+        assert_eq!(d.queue.used, 0, "used address reset");
+        assert_eq!(d.queue.num, 0, "queue size reset");
+    }
+
+    #[test]
+    fn status_zero_resets_device() {
+        let mut d = dev();
+        let m = mem();
+        wr(&mut d, QUEUE_DESC_LOW, 0x1000, &m);
+        wr(&mut d, QUEUE_READY, 1, &m);
+        wr(&mut d, STATUS, 0x0f, &m); // ACK|DRIVER|DRIVER_OK|FEATURES_OK
+        assert_eq!(rd(&d, STATUS), 0x0f, "status reads back");
+        wr(&mut d, STATUS, 0, &m); // reset
+        assert_eq!(rd(&d, STATUS), 0, "status cleared");
+        assert!(!d.queue.ready, "queue reset on device reset");
+    }
+
+    #[test]
+    fn interrupt_ack_clears_status() {
+        let mut d = dev();
+        let m = mem();
+        d.interrupt_status = 1;
+        wr(&mut d, INTERRUPT_ACK, 1, &m);
+        assert_eq!(rd(&d, INTERRUPT_STATUS), 0);
+    }
+}
