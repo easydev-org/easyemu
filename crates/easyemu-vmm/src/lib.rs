@@ -511,6 +511,21 @@ impl MicroVm {
                 params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
                 params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
                 params.hdr.boot_flag = 0xAA55;
+                // Load the initrd (if any) high in RAM, page-aligned, and point the kernel at it. The
+                // bzImage protocol reads initrd at hdr.ramdisk_image/size. Place it just below the top
+                // of RAM (clear of the kernel at 1 MiB and the zero page / cmdline at low memory).
+                if let Some(ipath) = &config.initrd {
+                    let initrd = std::fs::read(ipath)
+                        .map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
+                    let size = initrd.len() as u64;
+                    let top = mem_size;
+                    let addr = ((top - size - 0x10_0000) & !0xFFFu64) & 0xFFFF_FFFFu64; // below 4G, page-aligned
+                    mem.write_slice(&initrd, GuestAddress(addr))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    params.hdr.ramdisk_image = addr as u32;
+                    params.hdr.ramdisk_size = size as u32;
+                    tracing::info!(addr = format!("{:#x}", addr), size, "loaded initrd");
+                }
                 // Point the kernel straight at our RSDP (Firecracker sets this too).
                 params.acpi_rsdp_addr = acpi::RSDP_ADDR;
                 // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.

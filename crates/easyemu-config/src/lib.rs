@@ -74,6 +74,8 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initrd: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline: Option<String>,
 
     // --- pc: UEFI -------------------------------------------------------------------
@@ -156,6 +158,7 @@ mod tests {
             memory_mib: 1536,
             vcpus: 4,
             kernel: Some("/k".into()),
+            initrd: None,
             cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
             firmware: None,
             disks: vec![Disk { path: "/d.raw".into(), overlay: true }],
@@ -178,6 +181,7 @@ mod tests {
             memory_mib: 2048,
             vcpus: 4,
             kernel: None,
+            initrd: None,
             cmdline: None,
             firmware: Some(Firmware { code: "/OVMF_CODE.fd".into(), vars: "/OVMF_VARS.fd".into() }),
             disks: vec![Disk { path: "/d.raw".into(), overlay: false }],
