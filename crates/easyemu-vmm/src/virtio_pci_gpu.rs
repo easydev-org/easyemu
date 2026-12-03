@@ -41,37 +41,44 @@ impl VirtioPciGpu {
     }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
+        // Build the full struct virtio_pci_common_cfg image and slice it, so EVERY field is at its real
+        // offset (u16/u8/u32/u64 fields do NOT line up with the 4-byte reads the old code assumed).
+        // Real layout (linux/virtio_pci.h): device_feature_select@0x00, device_feature@0x04,
+        // driver_feature_select@0x08, driver_feature@0x0c, msix_config@0x10 (u16), num_queues@0x12
+        // (u16), device_status@0x14 (u8), config_generation@0x15 (u8), queue_select@0x16 (u16),
+        // queue_size@0x18 (u16), queue_msix_vector@0x1a, queue_enable@0x1c, queue_notify_off@0x1e,
+        // queue_desc@0x20 (u64), queue_driver@0x28 (u64), queue_device@0x30 (u64), queue_notify_data@0x38,
+        // queue_reset@0x3a.
+        // MEASURED: reporting num_queues at 0x10 (instead of 0x12) made Linux read 0 at 0x12 -> 0 queues
+        // -> "failed to find virt queues" (-22), and OVMF's VirtioGpuDxe likewise.
         let q = self.core.queues[(self.queue_select as usize).min(1)];
-        let val: u32 = match off {
-            0x00 => self.core.device_features_sel,
-            0x04 => self.core.device_features(self.core.device_features_sel),
-            0x08 => self.core.driver_features_sel,
-            0x0c => if self.core.driver_features_sel == 0 {
-                (self.core.driver_features & 0xffff_ffff) as u32
-            } else {
-                (self.core.driver_features >> 32) as u32
-            },
-            0x0e => 0, // msix_config
-            0x10 | 0x11 => NUM_QUEUES as u32,
-            0x14 => self.core.status as u32,
-            0x15 => self.core.config_generation as u32,
-            0x16 | 0x17 => self.queue_select as u32,
-            0x18 | 0x19 => if q.num == 0 { QUEUE_MAX as u32 } else { q.num }, // queue_size: report max before the driver sets it
-            0x1a | 0x1b => 0,
-            0x1c | 0x1d => q.ready as u32,
-            0x1e | 0x1f => 0, // notify_off
-            0x20 => (q.desc & 0xFFFF_FFFF) as u32,
-            0x24 => (q.desc >> 32) as u32,
-            0x28 => (q.avail & 0xFFFF_FFFF) as u32,
-            0x2c => (q.avail >> 32) as u32,
-            0x30 => (q.used & 0xFFFF_FFFF) as u32,
-            0x34 => (q.used >> 32) as u32,
-            _ => 0,
+        let mut img = [0u8; 0x40];
+        img[0x00..0x04].copy_from_slice(&self.core.device_features_sel.to_le_bytes());
+        img[0x04..0x08].copy_from_slice(&self.core.device_features(self.core.device_features_sel).to_le_bytes());
+        img[0x08..0x0c].copy_from_slice(&self.core.driver_features_sel.to_le_bytes());
+        let df = if self.core.driver_features_sel == 0 {
+            (self.core.driver_features & 0xffff_ffff) as u32
+        } else {
+            (self.core.driver_features >> 32) as u32
         };
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() { *b = bytes.get(k).copied().unwrap_or(0); }
+        img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
+        img[0x10..0x12].copy_from_slice(&0u16.to_le_bytes()); // msix_config
+        img[0x12..0x14].copy_from_slice(&NUM_QUEUES.to_le_bytes()); // num_queues
+        img[0x14] = self.core.status as u8;
+        img[0x15] = self.core.config_generation as u8;
+        img[0x16..0x18].copy_from_slice(&self.queue_select.to_le_bytes());
+        let qsize = if q.num == 0 { QUEUE_MAX as u16 } else { q.num as u16 };
+        img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
+        img[0x1a..0x1c].copy_from_slice(&0u16.to_le_bytes()); // queue_msix_vector
+        img[0x1c..0x1e].copy_from_slice(&(q.ready as u16).to_le_bytes());
+        img[0x1e..0x20].copy_from_slice(&(self.queue_select).to_le_bytes()); // queue_notify_off
+        img[0x20..0x28].copy_from_slice(&q.desc.to_le_bytes());
+        img[0x28..0x30].copy_from_slice(&q.avail.to_le_bytes());
+        img[0x30..0x38].copy_from_slice(&q.used.to_le_bytes());
+        let o = off as usize;
+        for (k, b) in data.iter_mut().enumerate() { *b = img.get(o + k).copied().unwrap_or(0); }
         if std::env::var("EASYEMU_VGDBG").is_ok() {
-            tracing::info!(off=format!("{:#x}",off), val=format!("{:#x}",val), len=data.len(), "VGRD");
+            tracing::info!(off=format!("{:#x}",off), len=data.len(), "VGRD");
         }
     }
 
@@ -80,32 +87,31 @@ impl VirtioPciGpu {
             let v = data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32);
             tracing::info!(off=format!("{:#x}",off), val=format!("{:#x}",v), len=data.len(), "VGWR");
         }
+        let qi = (self.queue_select as usize).min(1);
+        // Fields are at their true struct offsets; writes are usually word/dword aligned to them.
+        let off = off as usize;
         match off {
             0x00 => self.core.device_features_sel = Self::u32_at(data),
             0x08 => self.core.driver_features_sel = Self::u32_at(data),
             0x0c => self.core.set_driver_features(self.core.driver_features_sel, Self::u32_at(data)),
             0x14 => {
-                let v = data[0];
-                self.core.set_status(v as u32);
+                if !data.is_empty() { self.core.set_status(data[0] as u32); }
             }
-            0x16 | 0x17 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
-            0x18 | 0x19 => {
-                // queue_size is read-only after the device is set up per spec, but drivers do write
-                // the (<= max) desired size; honor a sane value.
+            0x16 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
+            0x18 => {
                 let n = Self::u16_at(data);
-                self.core.queues[(self.queue_select as usize).min(1)].num = (n as u32).min(QUEUE_MAX);
+                self.core.queues[qi].num = (n as u32).min(QUEUE_MAX);
             }
-            0x1c | 0x1d => {
-                let qi = (self.queue_select as usize).min(1);
+            0x1c => {
                 let en = Self::u16_at(data) != 0;
                 if en { self.core.queues[qi].ready = true; } else { self.core.queues[qi] = Queue::default(); }
             }
-            0x20 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
-            0x24 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
-            0x28 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.avail = (q.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
-            0x2c => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.avail = (q.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
-            0x30 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.used = (q.used & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
-            0x34 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.used = (q.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            0x20 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
+            0x24 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            0x28 => { let q = &mut self.core.queues[qi]; q.avail = (q.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
+            0x2c => { let q = &mut self.core.queues[qi]; q.avail = (q.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            0x30 => { let q = &mut self.core.queues[qi]; q.used = (q.used & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
+            0x34 => { let q = &mut self.core.queues[qi]; q.used = (q.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
             _ => {}
         }
     }

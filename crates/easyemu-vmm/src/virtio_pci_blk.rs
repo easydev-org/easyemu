@@ -232,39 +232,40 @@ impl VirtioPciBlk {
     }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
-        // struct virtio_pci_common_cfg, byte offsets per linux/virtio_pci.h.
-        let val: u32 = match off {
-            0x00 => self.device_feature_select,
-            0x04 => self.device_features(),
-            0x08 => self.guest_feature_select,
-            0x0c => if self.guest_feature_select == 0 {
-                (self.driver_features & 0xffff_ffff) as u32
-            } else {
-                (self.driver_features >> 32) as u32
-            },
-            0x0e => 0, // msix_config (no MSI-X)
-            0x10 | 0x11 => 1, // num_queues = 1
-            0x14 => self.device_status as u32,
-            0x15 => self.config_generation as u32,
-            0x16 | 0x17 => 0u32, // queue_select (single queue)
-            0x18 | 0x19 => self.queue.num as u32,
-            0x1a | 0x1b => 0, // queue_msix_vector
-            0x1c | 0x1d => self.queue.ready as u32,
-            0x1e | 0x1f => self.queue.notify_off as u32,
-            0x20 => (self.queue.desc & 0xFFFFFFFF) as u32,
-            0x24 => (self.queue.desc >> 32) as u32,
-            0x28 => (self.queue.avail & 0xFFFFFFFF) as u32,
-            0x2c => (self.queue.avail >> 32) as u32,
-            0x30 => (self.queue.used & 0xFFFFFFFF) as u32,
-            0x34 => (self.queue.used >> 32) as u32,
-            _ => 0,
+        // struct virtio_pci_common_cfg, REAL byte offsets (linux/virtio_pci.h): msix_config@0x10(u16),
+        // num_queues@0x12(u16), device_status@0x14(u8), config_generation@0x15(u8),
+        // queue_select@0x16(u16), queue_size@0x18(u16), queue_msix_vector@0x1a, queue_enable@0x1c,
+        // queue_notify_off@0x1e, queue_desc@0x20(u64), queue_driver@0x28(u64), queue_device@0x30(u64).
+        // Build a full image so every field lands at its true offset (the old 4-byte-per-register
+        // assumption put num_queues at 0x10, so a driver reading 0x12 saw 0 queues and could not set up
+        // virtqueues).
+        let mut img = [0u8; 0x40];
+        img[0x00..0x04].copy_from_slice(&self.device_feature_select.to_le_bytes());
+        img[0x04..0x08].copy_from_slice(&self.device_features().to_le_bytes());
+        img[0x08..0x0c].copy_from_slice(&self.guest_feature_select.to_le_bytes());
+        let df = if self.guest_feature_select == 0 {
+            (self.driver_features & 0xffff_ffff) as u32
+        } else {
+            (self.driver_features >> 32) as u32
         };
-        let bytes = val.to_le_bytes();
-        for (k, b) in data.iter_mut().enumerate() { *b = bytes.get(k).copied().unwrap_or(0); }
+        img[0x0c..0x10].copy_from_slice(&df.to_le_bytes());
+        // msix_config@0x10 = 0 (no MSI-X); num_queues@0x12 = 1.
+        img[0x12..0x14].copy_from_slice(&1u16.to_le_bytes());
+        img[0x14] = self.device_status;
+        img[0x15] = self.config_generation as u8;
+        // queue_select@0x16 = 0 (single queue)
+        img[0x18..0x1a].copy_from_slice(&self.queue.num.to_le_bytes());
+        img[0x1c..0x1e].copy_from_slice(&(self.queue.ready as u16).to_le_bytes());
+        img[0x1e..0x20].copy_from_slice(&self.queue.notify_off.to_le_bytes());
+        img[0x20..0x28].copy_from_slice(&self.queue.desc.to_le_bytes());
+        img[0x28..0x30].copy_from_slice(&self.queue.avail.to_le_bytes());
+        img[0x30..0x38].copy_from_slice(&self.queue.used.to_le_bytes());
+        let o = off as usize;
+        for (k, b) in data.iter_mut().enumerate() { *b = img.get(o + k).copied().unwrap_or(0); }
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
-        match off {
+        match off as usize {
             0x00 => self.device_feature_select = Self::u32_at(data),
             0x08 => self.guest_feature_select = Self::u32_at(data),
             0x0c => {
@@ -275,12 +276,14 @@ impl VirtioPciBlk {
                 }
             }
             0x14 => {
-                self.device_status = data[0];
-                if self.device_status == 0 { self.queue = Queue { notify_off: 0, ..Default::default() }; }
+                if !data.is_empty() {
+                    self.device_status = data[0];
+                    if self.device_status == 0 { self.queue = Queue { notify_off: 0, ..Default::default() }; }
+                }
             }
-            0x16 | 0x17 => { /* queue_select: only queue 0 exists */ }
-            0x18 | 0x19 => self.queue.num = Self::u16_at(data).min(QUEUE_MAX),
-            0x1c | 0x1d => {
+            0x16 => { /* queue_select: only queue 0 exists */ }
+            0x18 => self.queue.num = Self::u16_at(data).min(QUEUE_MAX),
+            0x1c => {
                 let en = Self::u16_at(data) != 0;
                 if en { self.queue.ready = true; } else { self.queue = Queue { notify_off: 0, ..Default::default() }; }
             }
