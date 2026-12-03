@@ -23,12 +23,13 @@ Measured boot depth (this checkout):
 |---|---|---|
 | Linux | bzImage | `Run /sbin/init`, systemd to multi-user, `serial-getty@ttyS0`, virtio-blk `vda` |
 | NetBSD 11 (MICROVM) | ELF/PVH | `mainbus0: Intel MP Specification`, `ioapic0`, `virtio0 at pv0`, `root on ld0a` |
-| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `kvmclock`+`TSC` timecounters, `virtio_mmio0`/`vtblk0: 4096MB`, `mountroot` |
+| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `kvmclock`+`TSC` timecounters, `virtio_mmio0`/`vtblk0`, mounts root, reaches **`login:`** |
 
-FreeBSD reaches userspace and drives virtio-blk; the root mount fails only on the provided test image,
-whose UFS2 superblock sits at `fs_sblockloc 0x2000` instead of the standard `0x10000`
-(`SBLOCK_UFS2`) — a disk artifact, not a VMM issue (the qemu reference log for the same image never
-completes a mount either). A known-good UFS2 rootfs is needed to show the final `login:`.
+FreeBSD boots fully to the `login:` prompt on a UFS1 root filesystem built with
+`scripts/build-freebsd-ufs1-rootfs.sh` (Debian `makefs -o version=1`, the CI path): it mounts
+`/dev/vtbd0`, runs `/etc/rc`, and presents `FreeBSD/amd64 (easyemu-fbsd) (ttyu0) login:`. An earlier
+hand-made UFS2 test image failed only because its superblock sat at `fs_sblockloc 0x2000` instead of
+`SBLOCK_UFS2 0x10000` — a disk artifact, not a VMM issue.
 
 The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/macOS) are next.
 
