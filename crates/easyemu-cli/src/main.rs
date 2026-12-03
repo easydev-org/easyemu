@@ -63,7 +63,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     }
 
     let mut vm = match config.machine {
-        easyemu_config::MachineKind::Pc => easyemu_vmm::MicroVm::create_pc(&config)?,
+        easyemu_config::MachineKind::Pc => {
+            if config.kernel.is_some() {
+                easyemu_vmm::MicroVm::create_pc_kernel(&config)?
+            } else {
+                easyemu_vmm::MicroVm::create_pc(&config)?
+            }
+        }
         easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
     };
     tracing::info!("guest created; running until it halts (serial -> {:?})", config.serial_log);

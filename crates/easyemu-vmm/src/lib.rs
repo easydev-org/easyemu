@@ -769,6 +769,102 @@ impl MicroVm {
             uart: uart8250::Uart8250::new() })
     }
 
+    /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
+    /// virtio-gpu, ACPI (with MCFG so the kernel uses ECAM), ACPI PM block, serial, CMOS and DMA as
+    /// `create_pc`, but the vCPU starts at a bzImage's 64-bit entry with the caller's cmdline (+initrd).
+    /// This is the path that lets us inject arbitrary kernel parameters (e.g. systemd.log_target=console)
+    /// and directly observe the guest.
+    pub fn create_pc_kernel(config: &MachineConfig) -> Result<Self, VmmError> {
+        if config.machine != MachineKind::Pc {
+            return Err(VmmError::NotMicrovm(config.machine.clone()));
+        }
+        let kernel_path = config.kernel.as_ref()
+            .ok_or_else(|| VmmError::Load("create_pc_kernel needs `kernel`".into()))?;
+        let mem_size: u64 = (config.memory_mib as u64) << 20;
+        let mem = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
+                .map_err(|e| VmmError::Memory(e.to_string()))?,
+        );
+        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        setup_irqchip(&vm)?;
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 0, guest_phys_addr: 0, memory_size: mem_size,
+            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64, flags: 0,
+        };
+        unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+
+        const PC_ECAM_ADDR: u64 = 0xE000_0000;
+        let mut br = pci::PciBridge::new();
+        let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
+        br.add(0, 0, 0, Box::new(pci::HostBridge));
+        br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
+        if let Some(d) = config.disks.first() {
+            let file = open_disk(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
+                .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
+        }
+        if config.display.is_some() {
+            let gpu = virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI);
+            pc_display_fb = Some(gpu.shared_fb());
+            br.add(0, 3, 0, Box::new(gpu));
+        }
+        let pci_bridge = Some(br);
+
+        // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
+        // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
+        let pci_irqs: [(u8, u8, u32); 3] = [(2, 0, PCI_BLK_GSI), (3, 0, PCI_GPU_GSI), (4, 0, PCI_NVME_GSI)];
+        let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &[],
+            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs);
+        mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        // Load the bzImage at 1 MiB.
+        let mut image = std::fs::File::open(kernel_path)
+            .map_err(|e| VmmError::Load(format!("open kernel {kernel_path}: {e}")))?;
+        use linux_loader::loader::KernelLoader;
+        let loaded = linux_loader::loader::BzImage::load(
+            &*mem, Some(GuestAddress(KERNEL_LOAD_ADDR)), &mut image, Some(GuestAddress(0)),
+        ).map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+        let setup_header = loaded.setup_header.ok_or_else(|| VmmError::Load("bzImage missing setup header".into()))?;
+
+        let cmdline = config.cmdline.clone().unwrap_or_default();
+        let mut params = linux_loader::loader::bootparam::boot_params { hdr: setup_header, ..Default::default() };
+        params.hdr.type_of_loader = 0xff;
+        params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
+        params.hdr.boot_flag = 0xAA55;
+        params.acpi_rsdp_addr = acpi::RSDP_ADDR;
+        add_e820(&mut params, 0, 0x9_FC00, 1)?;
+        add_e820(&mut params, KERNEL_LOAD_ADDR, mem_size - KERNEL_LOAD_ADDR, 1)?;
+        if !cmdline.is_empty() {
+            mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64)).map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+        if let Some(ipath) = &config.initrd {
+            let initrd = std::fs::read(ipath).map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
+            let size = initrd.len() as u64;
+            let addr = ((mem_size - size - 0x20_0000) & !0xFFFu64) & 0xFFFF_FFFFu64;
+            mem.write_slice(&initrd, GuestAddress(addr)).map_err(|e| VmmError::Memory(e.to_string()))?;
+            params.hdr.ramdisk_image = addr as u32;
+            params.hdr.ramdisk_size = size as u32;
+            tracing::info!(addr = format!("{:#x}", addr), size, "loaded initrd");
+        }
+        mem.write_obj(params, GuestAddress(ZERO_PAGE_START)).map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
+        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
+        tracing::info!(mem_mib = config.memory_mib, ecam = PC_ECAM_ADDR,
+            "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
+            display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), serial_rx,
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
+            gpu_irqfd: None, pci_irqfd: None,
+            kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
+            uart: uart8250::Uart8250::new() })
+    }
+
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
     /// 32-bit protected mode (CR0 = PE|ET, CR4 = 0, no paging, no EFER.LME), a 4-entry GDT whose code
     /// descriptor has limit 0xffff_ffff, a real TSS (limit 0x67), %rbx = hvm_start_info, and NO rsp

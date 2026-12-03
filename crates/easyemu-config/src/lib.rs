@@ -126,11 +126,13 @@ impl MachineConfig {
                 }
             }
             MachineKind::Pc => {
-                if self.firmware.is_none() {
-                    anyhow::bail!("the pc machine needs `firmware` (OVMF code+vars)");
+                // The pc machine boots either via UEFI firmware (OVMF) or, for direct kernel boot (to
+                // inject a cmdline / observe early boot), a bzImage. Exactly one is required.
+                if self.firmware.is_none() && self.kernel.is_none() {
+                    anyhow::bail!("the pc machine needs either `firmware` (OVMF) or `kernel` (direct boot)");
                 }
-                if self.kernel.is_some() {
-                    anyhow::bail!("the pc machine boots via firmware; `kernel` is for microvm");
+                if self.firmware.is_some() && self.kernel.is_some() {
+                    anyhow::bail!("the pc machine takes `firmware` OR `kernel`, not both");
                 }
             }
         }
