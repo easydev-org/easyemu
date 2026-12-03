@@ -457,3 +457,22 @@ easyemu 合成 Skylake:leaf1 ebx=10800(logical=1)、leaf7 ecx/edx=0、80000001 e
 再次确认:AP `ioout` 在 ~13000 **停住(t8==t18 不再增长)**,即 AP 写完 4 段 WARN backtrace 后**在固定 RIP + IF=0 自旋(锁)**;且 `EASYEMU_RAW_CPUID`(宿主 CPUID,与 qemu 同源)仍触发该 WARN,而 qemu `-cpu host` 0 次。故差异不在 CPUID 内容(host vs host 应相同),而在**我们给 AP 施加的某个非 CPUID 内容的状态**或 qemu 对 CPUID 的额外规范化,导致 guest 7.3.7 内核在 AP 上判定某 feature 越界(WARN_ON(feature>=MAX_FEATURE_BITS))并自旋。
 
 已穷尽的可控项:AP MSR/SREGS/MP_STATE/LAPIC(等价 qemu)、leaf1 计数/HTT、IOAPIC0/PIT、TSC、latch、idle/nohz。剩余需对 guest 内核在 AP 上 `do_clear_cpu_cap` 的**确切 feature 号**做内核级定位(需对该内核反汇编/符号化,当前 bzImage 提取的 vmlinux 已 strip),或换裸机 KVM 验证。
+
+### CPUID 特征二分结果(2026-12,按任务方法实测)
+加了 env 掩码(`EASYEMU_MASK_7EBX/7ECX/7EDX/81ECX/81EDX/1ECX/1EDX`,十六进制位掩码清除对应 CPUID 位)
+在 2-vCPU split 下逐项二分 `do_clear_cpu_cap` 警告:
+```
+mask 7ECX=全清  -> warns=10 lines=409
+mask 7EDX=全清  -> warns=10 lines=409
+mask 81ECX=全清 -> warns=10 lines=409
+mask 7EBX=全清 + 前几项全清 -> warns=0 lines=0(把 leaf7 全清,客机直接不启动)
+用 qemu -cpu host 的精确 leaf7 (ebx=f1bf07ab ecx=415f4e edx=bc000410) -> warns=10 lines=398(更早卡)
+mask 1EDX=全清 -> warns=0 lines=129(破坏启动,leaf1 EDX 含 FPU/TSC/APIC 等必需位)
+mask 81EDX=全清 -> warns=0 lines=0(破坏长模式 LM bit29)
+```
+结论:**leaf7(EBX/ECX/EDX)、0x80000001 ECX 都不是该 WARN 的来源**(清掉后 warns 仍为 10);只有清掉
+**必需**的 leaf1 EDX / 0x80000001 EDX 才让 warns 归零,但会**破坏启动**。即该 `do_clear_cpu_cap` 是
+`WARN_ON(feature >= MAX_FEATURE_BITS)` 在**处理必需 feature 依赖图**时的越界告警——**不可通过屏蔽某个
+可选位消除**,且它是 **WARN(非致命)**。
+因此可确认:**该 WARN 不是 2-vCPU 卡死的直接原因**;AP 的真实卡点是**独立的 IF=0 自旋**(此前已证:AP 写完
+4 段 backtrace 后 ioout 冻结、固定 RIP、不响应 IPI)。CPUID 内容(含 qemu 的精确 leaf7)不能改变这一点。
