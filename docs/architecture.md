@@ -1,0 +1,286 @@
+# easyemu — Rust VMM 架构设计（基于 rust-vmm 生态）
+
+> 目标：一个 **x86_64-on-x86_64、KVM-only、Linux-only、现代 virtio、桌面交互优先** 的 VMM，替代当前 Go+QEMU 的 easyvm daemon。
+> 差异化：bhyve/Firecracker 是 headless 的；**easyemu 原生把「桌面交互」（virtio-gpu 显示 + 键鼠输入 + 帧缓冲/录屏 + noVNC）当一等公民**，并且**支持 UEFI 生态（OVMF 引导 Windows 与 OpenCore 引导 macOS）**，而 Firecracker/bhyve 都不做这两类 guest。
+
+> **两条机型线**：`microvm`（Linux 极简、virtio-mmio、-kernel 直启）与 `q35`（完整 PCIe + UEFI，Windows/macOS）。
+
+---
+
+## 0. 设计原则
+
+1. **复用 rust-vmm，而非重写**：KVM 层、virtio 队列/设备、vm-memory 全部用成熟 crate（Firecracker/Cloud Hypervisor 同源），把自研精力集中在**桌面交互线**（virtio-gpu + 显示/输入）。
+2. **drop-in 兼容现有 daemon**：REST 协议（`/api/command` 等）、`Request/Response/State` 的 JSON 形状保持不变，Go 客户端/CI 不用改。
+3. **单进程、单 VM、单 daemon**：一个 daemon 管一台机器（与现 daemon 的 slot 模型一致）；24 个桌面 = 24 个 daemon 进程/容器。
+4. **安全边界清晰**：`unsafe` 只出现在 KVM ioctl 与 mmap 封装层，业务逻辑纯 safe Rust。
+5. **Linux-only**：直接用 epoll/io_uring、signalfd、eventfd、memfd、`/dev/kvm`、`/dev/net/tun`、`/dev/dri`，不做跨平台兼容层。
+
+---
+
+## 1. 进程/线程模型
+
+```
+┌──────────────────────────────────────────────────────────┐
+│ easyemu daemon (1 process, 1 VM)                          │
+│                                                           │
+│  ┌──────────────┐   ┌──────────────┐   ┌───────────────┐  │
+│  │ api task      │   │ vmm task     │   │ console task  │  │
+│  │ (hyper/axum)  │   │ (KVM vCPU    │   │ (noVNC/VNC    │  │
+│  │ HTTP :8080    │   │  threads +   │   │  ws bridge,   │  │
+│  │ + noVNC page  │   │  device IO)  │   │  frame pump)  │  │
+│  └──────┬───────┘   └──────┬───────┘   └───────┬───────┘  │
+│         │  command channel (mpsc)   ▲           │          │
+│         └───────────────────────────┘           │          │
+│                     shared eventfd / epoll      │          │
+└──────────────────────────────────────────────────────────┘
+```
+
+- **tokio runtime**：API/console 用 async tokio。
+- **vCPU 线程**：每个 vCPU 一条 `std::thread`（KVM_RUN 是阻塞的，**不要放 tokio worker**），配 `kvm-ioctls`。
+- **设备线程**：virtio 队列处理可在 vCPU 线程内（同步 kick）或独立线程（多队列）。MVP 用「vCPU 线程内 poll 队列 + eventfd kick」。
+- **命令通道**：API task 通过 `mpsc::channel<Command>` 把 launch/click/key/stop 发给 vmm task；状态通过 `Arc<RwLock<State>>` 或 watch channel 回读。
+
+---
+
+## 2. Crate 选型（rust-vmm 生态）
+
+| 领域 | crate | 来源 | 用途 |
+|---|---|---|---|
+| KVM 系统调用 | `kvm-ioctls` | rust-vmm | `KVM_CREATE_VM/VCPU`、`KVM_RUN`、寄存器、ioeventfd/irqfd |
+| KVM 结构绑定 | `kvm-bindings` | rust-vmm | `kvm_userspace_memory_region`、`kvm_run`、cpuid 等 |
+| 客户内存 | `vm-memory` | rust-vmm | `GuestMemoryMmap`、`GuestAddress`、volatile 访问 |
+| virtio 队列 | `virtio-queue` | rust-vmm | split/packed ring、descriptor 链、feature negotiation |
+| virtio 设备实现 | `virtio-devices` (Cloud Hypervisor) 或自研 | cloud-hypervisor | blk/net/console/fs 可复用；**gpu/input 自研** |
+| 事件/异步 | `tokio` + `event-manager` (rust-vmm) | rust-vmm | epoll 事件循环、eventfd |
+| HTTP | `axum` + `hyper` + `tower` | tokio | `/api/*` REST |
+| WebSocket | `axum::extract::ws` 或 `tokio-tungstenite` | — | noVNC ↔ VNC 桥 |
+| VNC server | 自研（或 `vncserver` crate 起步） | — | 把 virtio-gpu 帧缓冲编码成 RFB 协议 |
+| 日志/指标 | `tracing` + `metrics` | — | 结构化日志（替代 Go 的 journal） |
+| 序列化 | `serde` + `serde_json` | — | 协议 JSON |
+| TUN/TAP | `tun` 或直接 `libc` ioctl | — | 网络 |
+| io_uring（可选） | `io-uring` | — | 块设备高性能路径（后期） |
+| **ACPI 表生成** | `acpi_tables` | cloud-hypervisor | DSDT/SSDT/MADT 生成（q35/Windows/macOS 必需） |
+| **UEFI 固件** | 预编译 OVMF（不重写） | EDK2 | `/usr/share/OVMF/*.fd` 当 pflash 加载 |
+| **TPM** | `swtpm`（外部进程） | — | Windows 11 需要；VMM 只连它的 socket |
+
+**关键决策**：virtio-blk / virtio-net / virtio-console / virtio-vsock 用 `virtio-devices` 的成熟实现；**virtio-gpu + virtio-input 自研**（这正是 easyemu 的差异化，也是 rust-vmm 没有的）。
+
+---
+
+## 3. 模块划分
+
+```
+easyemu/
+├── crates/
+│   ├── easyemu-api/        # HTTP + noVNC 页 + /api/*  (axum)
+│   ├── easyemu-protocol/   # Request/Response/State (serde, 兼容现有 JSON)
+│   ├── easyemu-vmm/        # KVM 初始化、内存布局、vCPU 线程、机型(microvm)
+│   ├── easyemu-devices/    # virtio 设备装配 (复用 virtio-devices + 自研 gpu/input)
+│   ├── easyemu-console/    # 帧缓冲采集 + VNC(RFB) 编码 + ws 桥
+│   ├── easyemu-input/      # click/key/drag/type → virtio-input 事件注入
+│   ├── easyemu-net/        # tap 创建、vhost 可选
+│   ├── easyemu-block/      # raw/qcow2 后端 (qemu-img 兼容 qcow2), overlay 支持
+│   └── easyemu-cli/        # 二进制入口 `easyemu serve --work ... --http :8080`
+└── Cargo.toml (workspace)
+```
+
+### 3.1 easyemu-vmm（核心）
+- `Vm::new(kvm, config)`：`KVM_CREATE_VM`，内存 region 映射（`vm-memory`），IRQ chip（`KVM_CREATE_IRQCHIP`，microvm 用 IOAPIC/PIC 视需要）。
+- `Vcpu::run()`：注册 `kvm_run` mmap，`KVM_RUN` 循环，处理 `KVM_EXIT_IO`（PIO）、`KVM_EXIT_MMIO`、`KVM_EXIT_IRQ_WINDOW_OPEN`、`KVM_EXIT_SHUTDOWN`。
+- **microvm 机型**：只实现 `-machine microvm` 这一种（virtio-mmio 总线），不做 q35/i440fx/ISA/PCI 全集。桌面需要 PCIe（virtio-vga 是 PCI 设备）→ 实现 **PCIe host bridge 的最小集** 或直接用 `virtio-gpu` over MMIO+qemu 的 `virtio-vga` 等价物。**MVP 先用 virtio-mmio（无 GPU），桌面阶段加最小 PCIe**。
+- **ACPI**：microvm 用最小 ACPI 表（RSDP/XSDT/MADT，可参考 Firecracker/Cloud Hypervisor 的实现），或 `acpi_tables` crate。
+
+### 3.2 easyemu-devices
+- `virtio-blk`：`virtio-devices` 的 `Block`（mmap 后端 + 可选 io_uring）。
+- `virtio-net`：`virtio-devices` 的 `Net` + tap（`easyemu-net`）。MVP 可先 no-net。
+- `virtio-console` / `virtio-serial`：guest agent、串口日志（CI walks 依赖 `console.log`）。
+- `virtio-gpu`（自研）：virtio-gpu 规范 1.0+，2D 资源 + 帧缓冲；virgl/3D 后期。
+- `virtio-input`（自研）：键盘/鼠标/tablet 事件注入（桌面交互）。
+
+### 3.25 UEFI / Windows / macOS 支持（新增，重大扩展）
+
+**核心认知：macOS 和 Windows 都不走 `-kernel` 直启，而是走完整 PC 固件 + ACPI + PCIe + 一整套设备。**
+
+| 生态 | 启动链 | 必需件 |
+|---|---|---|
+| Linux microvm | `-kernel microvm-bzImage` + virtio-mmio | 内核直启（已设计） |
+| **Windows** | **OVMF(UEFI) → Windows Boot Manager → SATA/NVMe** | UEFI 固件、q35 PCIe、AHCI 或 NVMe、TPM2(Win11)、XHCI(USB)、stdvga/bochs 或 virtio-gpu、完整 ACPI(DSDT/SSDT)、HPET/RTC、Hyper-V enlightenments |
+| **macOS** | **OpenCore(UEFI 引导器, 当 ISO/盘) → macOS** | UEFI 固件、q35、AHCI/NVMe、**AppleSMC + OSK**、XHCI、完整 ACPI、stdvga、精确的 CPU 特性/cpuid 伪装 |
+
+**关键事实（实测）**：
+1. **OVMF 不需要重写**——它是 EDK2 的**预编译固件**（`/usr/share/OVMF/OVMF_CODE_4M*.fd` + `OVMF_VARS_4M*.fd`）。Rust VMM 只需把它**当 pflash 加载并执行**（`-drive if=pflash`）。EDK2 是数百万行 C 的独立项目，绝不自研。
+2. **OpenCore** 同样是**一个 UEFI 应用/盘镜像**，由 OVMF 加载后运行——VMM 只需提供 UEFI 环境，不需要理解 OpenCore。
+3. **macOS 专属代码极小**：`hw/misc/applesmc.c` 仅 407 行（SMC 键值模拟）+ OSK（64 字节密钥，由 VMM 通过 fw_cfg 或 SMC 暴露）。
+
+**新增子系统（从 QEMU 实测行数，Rust 版可压到 40–60%）**：
+
+| 子系统 | QEMU C 行数 | 说明 |
+|---|---|---|
+| q35 + PCIe + PCI bridge | 6.2k（+hw/pci core ~3k）| Windows/macOS 必须完整 PCIe，microvm 的 MMIO 不够 |
+| ACPI（DSDT/SSDT/AML build）| 2.4k（acpi-build）+ 4.5k（acpi core）| 生成 AML 表，UEFI/Windows/macOS 靠它发现设备 |
+| AHCI(SATA) | 6.4k | Windows/macOS 的系统盘常见 |
+| NVMe | 13.1k | 高性能盘，macOS/Windows 都支持；**可选其一（先 AHCI 后 NVMe）** |
+| XHCI(USB3) | 5.6k | Windows/macOS 的输入/外设；**键鼠走这里而非 virtio-input** |
+| TPM2(CRB/TIS) | 1.5k | Windows 11 强制要求 |
+| stdvga/bochs-display | 3.2k | UEFI 早期要 VGA 兼容；或 navi/bochs |
+| HPET/RTC/i8254 | 1.2k | 计时器 |
+| AppleSMC | 0.4k | macOS |
+| pflash(OVMF varstore) | 2.1k | 可写 NVRAM |
+| **新增合计** | **~4.5–5.5 万 C**，**Rust ~2.5–3 万** | 不含 OVMF/OpenCore 本身（预编译件） |
+
+**架构影响：需要「两种机型」而不是一种**
+- **microvm 机型**：virtio-mmio、无 PCIe、无 UEFI、`-kernel` 直启 → Linux 桌面/极简（现有一条线的优势，保留）。
+- **q35 机型**：完整 PCIe、ACPI、UEFI(OVMF)、AHCI/NVMe、XHCI、TPM、stdvga → Windows/macOS。
+- **还有第三个过渡机型 pc-i440fx**：老 Windows/某些镜像需要（可后期，或 q35 覆盖绝大多数）。
+
+**新增 crate / 依赖**：
+- `acpi_tables`（rust-vmm/cloud-hypervisor）生成 ACPI 表。
+- 自研 `easyemu-firmware`（加载 OVMF CODE+VARS 到 pflash、注入 OSK 到 fw_cfg）。
+- 自研 q35 最小 PCIe（或用 cloud-hypervisor 的 `pci` 模块参考）。
+- TPM：接 `swtpm`（外部进程，qemu 也这么做），不内嵌 TPM 实现。
+
+**新增里程碑**（在桌面线之后或并行）：
+- **M6 — UEFI + q35 + Windows**：OVMF 加载、q35 PCIe、AHCI、TPM2、stdvga，boot Windows 到桌面，noVNC 可见。约 6–8 周。
+- **M7 — macOS/OpenCore**：AppleSMC + OSK + cpuid 伪装 + NVMe，OpenCore 引导 macOS。约 6–10 周（macOS 对 CPU/ACPI 极敏感，调试成本高）。
+
+### 3.3 easyemu-console（桌面交互的核心）
+- 从 virtio-gpu 输出采集帧（共享内存/scanout buffer）。
+- 编码成 **RFB (VNC) 协议** 供 noVNC 页显示（替代 qemu 的 `-vnc` + websockify）。
+- 复用现有 `/usr/share/novnc` 静态页 + `/websockify` ws 桥。
+- 录屏：定时采样帧 → ffmpeg（`-f rawvideo`）或直接编 mp4。
+
+### 3.4 easyemu-input
+- 把 `/api/click` `{x,y}`、`/api/key` `{key}`、`/api/type` `{text}`、`/api/drag` 翻译成 virtio-input（evdev）事件，注入 guest。
+- **这是 easyemu 的卖点**：不只是「能显示」，而是「能像人一样操作」。
+
+---
+
+## 4. API 兼容层（drop-in）
+
+保持与现 daemon 完全一致的 JSON 与路径（客户端零改动）：
+
+**命令（`POST /api/command`，`Request`）**：
+```
+launch  {disk, args[], overlay?, os?, timeout_sec?, ssh?}
+create  {}                          # 启动机器不跑 steps
+destroy / stop {}                   # 停机器
+state   {}                          # 返回 State
+screenshot {}                       # 返回 Screen(帧)
+click {x,y}  double {x,y}  drag {x,y,x2,y2}  move {x,y}
+key {key}  type {text}
+startrecording {path?,fps}  stoprecording {}
+qga {text}  ssh {...}  acpi {what}  facts {}
+```
+
+**HTTP 面**：
+```
+GET  /                      → noVNC /vnc.html 静态页
+GET  /websockify            → VNC ws 桥
+GET  /api/state             → State JSON
+GET  /api/screen            → 帧元数据
+GET  /screen.png            → 当前 PNG
+POST /api/command           → 上述命令
+POST /api/click|key|type... → 交互直连端点
+GET  /healthz
+```
+
+> 注意：现 daemon 的 `Request` **拒绝未知字段**（`json: unknown field`）——Rust 版用 `#[serde(deny_unknown_fields)]` 保持一致的严格性，避免「发了没生效却 200」。
+
+---
+
+## 5. 里程碑（MVP → 生产）
+
+### M0 — 骨架（1 周）
+- workspace + crate 划分；`easyemu serve --work/--http` 起 axum；`/healthz`、`/api/state`。
+- `easyemu-protocol` 完整 serde 定义 + 单测（与 Go 的 JSON 对拍）。
+
+### M1 — 能 boot（2–3 周）
+- KVM + `vm-memory` + 内存布局 + `KVM_RUN` 循环（PIO/MMIO）。
+- microvm 机型（virtio-mmio）+ 最小 ACPI + 串口（`console.log`）。
+- virtio-blk（raw 后端）+ 内核 bzImage boot 到 login。
+- **验收**：用现成的 `arch-minimal` 盘 + `microvm-bzImage` 从 Rust daemon 启动到 `login:`。
+
+### M2 — 网络与 API 完整（2 周）
+- virtio-net + tap；`launch/destroy/state/screenshot` 走通；overlay(qcow2) 支持。
+- Go 客户端 `AsyncEasyVM` 对 Rust daemon 全绿（复用现有 CI 的 walkthrough）。
+
+### M3 — 桌面交互（最重，4–6 周）
+- 最小 PCIe host bridge（或 virtio-gpu over mmio）。
+- virtio-gpu（2D 帧缓冲）+ VNC(RFB) 编码 + noVNC ws 桥 → `/vnc.html` 能看画面。
+- virtio-input（键鼠/tablet）+ `/api/click/key/type/drag` 注入。
+- **验收**：boot `arch-i3` 盘，noVNC 看到 i3 桌面、能点击/打字。
+
+### M4 — 3D / virgl / llvmpipe（3–4 周）
+- virtio-gpu 3D（virgl 命令流，宿主 `virglrenderer` + llvmpipe 软件回退）。
+- 让 GNOME Wayland 有 render node（补齐「无 GPU headless runner 上跑 mutter」）。
+- **验收**：`arch-gnome` 的 GDM 输出 `gdm-capture: socket=wayland-0`。
+
+### M5 — 生产化（3–4 周）
+- 录屏、journal、错误恢复、并发保护、fuzz/集成测试、性能（io_uring 块路径）。
+- 替换 CI 的 daemon 镜像 tag，全 35 个 artifact 用 Rust daemon 跑绿。
+
+**合计**：MVP(M0–M2) ~6–8 周；桌面交互(M3) ~4–6 周；3D(M4) ~3–4 周；生产(M5) ~3–4 周。**1 人全职约 5–6 个月到生产可用**（与前一估算一致），但 M1 结束就能 boot，M3 结束就能看桌面。
+
+### 追加：Windows / macOS 生态（M6–M7，独立赛道）
+
+### M6 — UEFI + q35 + Windows（6–8 周）
+- OVMF(CODE+VARS) 以 pflash 加载；q35 最小 PCIe；完整 ACPI(DSDT/SSDT via `acpi_tables`)。
+- AHCI(SATA) 或 NVMe；TPM2（经 `swtpm`）；XHCI 键鼠；stdvga/bochs。
+- Windows 11 需 TPM2 + Secure Boot（OVMF secboot 变体）。
+- **验收**：安装/引导 Windows，noVNC 见桌面、键鼠可用。
+
+### M7 — macOS / OpenCore（6–10 周）
+- AppleSMC（~400 行）+ OSK 注入（fw_cfg）；q35；NVMe/AHCI；XHCI。
+- CPU cpuid 伪装（macOS 认特定 CPU model）、精确 ACPI（macOS 对设备树极敏感）。
+- OpenCore 作为 UEFI 应用/盘，由 OVMF 加载（VMM 不需理解 OpenCore）。
+- **验收**：OpenCore 引导 macOS 到桌面，noVNC 可见。
+- 风险：macOS 对 CPU/ACPI/时序极敏感，调试成本高；且 macOS 许可/分发合规需你方把关。
+
+**全量合计（Linux 桌面线 + Windows + macOS）**：M0–M5 ~5–6 个月 → **再加 M6–M7 约 3–4 个月**，**1 人全职约 8–10 个月**到「三条线都可用」。若并行 2–3 人可压到 ~5–6 个月。
+
+### 代码量总结（Rust 行数估计）
+
+| 线 | Rust 行数 |
+|---|---|
+| 核心 VMM（KVM + microvm + virtio-blk/net/console）| 1.5–2.5 万 |
+| 桌面交互（virtio-gpu + input + VNC/RFB + 录屏）| +1–2 万 |
+| 3D/virgl/llvmpipe | +0.5–1 万 |
+| **Linux microvm 小计** | **3–5.5 万** |
+| UEFI/q35/Windows（PCIe+AHCI/NVMe+TPM+XHCI+ACPI+stdvga）| +2.5–3 万 |
+| macOS（AppleSMC+OSK+cpuid 伪装+收尾）| +0.5–1 万 |
+| **全量合计** | **6–9.5 万行 Rust** |
+
+> 对比：Firecracker（headless microvm，无 GPU/无 UEFI/无 Windows/macOS）~5–6 万行 Rust。easyemu 在它之上加了**桌面交互 + UEFI/Windows/macOS**，多出约 1–3 万行是合理的。
+
+
+---
+
+## 6. 风险与对策
+
+| 风险 | 影响 | 对策 |
+|---|---|---|
+| virtio-gpu 状态机复杂（2D/3D/命令流） | M3/M4 延期 | 先只做 2D + `RESOURCE_FLUSH`，3D 用 virgl 但允许 llvmpipe 软回退；参考 qemu `hw/display/virtio-gpu*.c`(5.4k) 与 virgl 协议 |
+| 最小 PCIe 实现 | 桌面 virtio-vga 需要 PCI | 先 virtio-gpu-mmio；若 guest 必须 PCI 设备，实现最小 PCIe ECAM + virtio-pci |
+| KVM 边界/稳定性（306 ioctl） | 崩溃/数据损坏 | 全用 `kvm-ioctls` 封装；`unsafe` 集中；fuzz guests |
+| ACPI 正确性 | boot 失败 | 用 `acpi_tables` crate；参考 Cloud Hypervisor x86 |
+| RFB/VNC 编码性能 | 桌面卡顿 | 增量帧 + 区域编码（RFB dirty rect）；或先用 `egl-headless`+自研帧转发 |
+| 与现有 CI 兼容 | 迁移风险 | JSON 对拍 + 同一套 walkthrough 跑 Rust daemon |
+
+---
+
+## 7. 与现有架构的关系
+
+- **保留**：发行版构建（`sd-microvm` 的 nixos/arch/bootdistro 等）、盘/内核产物、CI walkthrough、easyvm-client 的 `easyvm` Python 包（它只调 HTTP API，Rust 版协议兼容即可）。
+- **替换**：只替换 **daemon 进程**（Go+QEMU 的 `easyvm serve`）为 `easyemu serve`。镜像 tag 换新即可。
+- **收益**：单二进制、无 qemu 依赖、原生桌面交互、Rust 内存安全、更小的攻击面/体积；且 virgl/llvmpipe 直接内置，解决 GNOME Wayland 的 render node 问题。
+
+---
+
+## 8. 下一步（可执行 PoC）
+
+1. 建 workspace + `easyemu-protocol`（serde 对拍现 daemon JSON）。
+2. `easyemu-vmm` 起 KVM microvm，`KVM_RUN` 循环打印 `KVM_EXIT_*`。
+3. virtio-blk + 串口，boot `microvm-bzImage` 到 login（**第一里程碑证明**）。
+4. 然后 M3 桌面线。
+
+> 建议 PoC 先做 1–3（约 2–3 周），拿到「Rust 能 boot 我们的盘」这个硬证明，再投入桌面交互。

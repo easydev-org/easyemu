@@ -1,0 +1,22 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/easyemu-protocol",
+    "crates/easyemu-vmm",
+    "crates/easyemu-cli",
+]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "Apache-2.0"
+repository = "https://github.com/easydev-org/easyemu"
+rust-version = "1.80"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }

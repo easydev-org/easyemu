@@ -1,0 +1,13 @@
+[package]
+name = "easyemu-protocol"
+description = "The wire protocol shared by the easyemu daemon and its clients: Request, Response, State."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+
+[dev-dependencies]
+serde_json = { workspace = true }
