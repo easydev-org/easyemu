@@ -1154,6 +1154,14 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::IoOut(addr, data) => {
+                    // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
+                    if addr == 0x402 {
+                        if let Some(f) = self.serial.as_mut() {
+                            let _ = f.write_all(data);
+                            let _ = f.flush();
+                        }
+                        continue;
+                    }
                     // = ISA DMA controller (8237) ==========================================
                     if dma::Dma8237::owns(addr) {
                         for &b in data { self.dma.write(addr, b); }
