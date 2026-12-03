@@ -882,6 +882,35 @@ impl MicroVm {
         Ok(())
     }
 
+    /// Deliver any MSI a PCI device raised (e.g. NVMe completing a command) by injecting it into the
+    /// guest via KVM's signal_msi. This models the device's MSI interrupt without needing ACPI _PRT or
+    /// a level-triggered GSI wire: the driver programmed the MSI address (LAPIC) + data (vector) into
+    /// the device's MSI capability, and we reproduce exactly that message.
+    fn drain_pci_msi(&mut self) {
+        let mut msgs: Vec<(u64, u32)> = Vec::new();
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                if let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
+                    msgs.push((addr, data));
+                }
+            }
+        }
+        for (addr, data) in msgs {
+            let msi = kvm_bindings::kvm_msi {
+                address_lo: (addr & 0xffff_ffff) as u32,
+                address_hi: (addr >> 32) as u32,
+                data,
+                flags: 0,
+                devid: 0,
+                pad: [0; 12],
+            };
+            match self.vm.signal_msi(msi) {
+                Ok(_) => {}
+                Err(e) => tracing::warn!(err = %e, "signal_msi failed"),
+            }
+        }
+    }
+
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
         let mut vcpu = self.vm.create_vcpu(0)?;
@@ -1550,6 +1579,9 @@ impl MicroVm {
                         if std::env::var("EASYEMU_PCIDBG").is_ok() {
                             tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
                         }
+                        // A BAR write can complete a device command and raise an MSI (e.g. NVMe
+                        // doorbell -> command done). Inject it now.
+                        self.drain_pci_msi();
                         continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);

@@ -85,6 +85,14 @@ pub struct Nvme {
     /// Set when a completion has been posted (drive INTx).
     pub irq_pending: bool,
     initiated: bool,
+    /// MSI state: whether MSI is enabled (config MSI cap Message Control bit0), and the address/data
+    /// the driver programmed. When a command completes and MSI is enabled, we deliver via KVM
+    /// signal_msi (address/data captured here).
+    msi_enabled: bool,
+    msi_addr: u64,
+    msi_data: u32,
+    /// Pending MSI to deliver (set on completion, drained by the run loop via take_pending_msi).
+    pending_msi: Option<(u64, u32)>,
 }
 
 impl Nvme {
@@ -98,6 +106,7 @@ impl Nvme {
             capacity_sectors: len / SECTOR,
             cc: 0, csts: 0, aqa: 0, asq: 0, acq: 0,
             sqs, cqs, int_mask: 0, irq_pending: false, initiated: false,
+            msi_enabled: false, msi_addr: 0, msi_data: 0, pending_msi: None,
         })
     }
 
@@ -121,6 +130,50 @@ impl PciDevice for Nvme {
     fn class(&self) -> (u8, u8, u8) { (0x01, 0x08, 0x02) } // mass storage / non-volatile memory / NVMHCI
 
     fn bars(&self) -> Vec<Bar> { vec![Bar::mem(BAR0_SIZE)] }
+
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        // A single MSI capability (PCI 3.0 6.8.1) at 0x40, 64-bit address capable:
+        //   byte0 cap_id=0x05, byte1 next=0, byte2-3 message control, byte4-7 msg addr lo,
+        //   byte8-11 msg addr hi (64-bit), byte12-13 msg data.
+        let mut c = vec![0u8; 14];
+        c[0] = 0x05; // PCI_CAP_ID_MSI
+        c[1] = 0x00; // next cap
+        // Message Control: bit7 = 64-bit capable, bits 6:4 = multiple message enable (0 = 1 vector),
+        // bits 3:1 = multiple message capable (0 = 1 vector), bit0 = MSI enable (driver sets).
+        let ctrl: u16 = 0x0080;
+        c[2..4].copy_from_slice(&ctrl.to_le_bytes());
+        Some(c)
+    }
+
+    fn config_read(&self, off: u8) -> Option<u8> {
+        // MSI cap bytes at 0x40..0x4E (mirrors config_caps, but with live enable bit + addr/data).
+        if !(0x40..0x4E).contains(&off) { return None; }
+        let mut c = vec![0u8; 14];
+        c[0] = 0x05; c[1] = 0x00;
+        let mut ctrl: u16 = 0x0080;
+        if self.msi_enabled { ctrl |= 0x0001; }
+        c[2..4].copy_from_slice(&ctrl.to_le_bytes());
+        c[4..12].copy_from_slice(&self.msi_addr.to_le_bytes()); // msg addr lo+hi
+        c[12..14].copy_from_slice(&(self.msi_data as u16).to_le_bytes());
+        Some(c[(off - 0x40) as usize])
+    }
+
+    fn config_write(&mut self, off: u8, val: u8) {
+        if !(0x40..0x4E).contains(&off) { return; }
+        let mut c = vec![0u8; 14];
+        let mut ctrl: u16 = 0x0080;
+        if self.msi_enabled { ctrl |= 0x0001; }
+        c[2..4].copy_from_slice(&ctrl.to_le_bytes());
+        c[4..12].copy_from_slice(&self.msi_addr.to_le_bytes());
+        c[12..14].copy_from_slice(&(self.msi_data as u16).to_le_bytes());
+        c[(off - 0x40) as usize] = val;
+        let nctrl = u16::from_le_bytes([c[2], c[3]]);
+        self.msi_enabled = nctrl & 0x0001 != 0;
+        self.msi_addr = u64::from_le_bytes(c[4..12].try_into().unwrap());
+        self.msi_data = u16::from_le_bytes([c[12], c[13]]) as u32;
+    }
+
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> { self.pending_msi.take() }
 
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         // Serve a byte range that may start inside a register: firmware reads CAP as two 32-bit
@@ -241,13 +294,18 @@ impl Nvme {
                     buf[2..4].copy_from_slice(&0x0010u16.to_le_bytes());
                     buf[4..24].copy_from_slice(b"EASYEMU NVME CTRL   ");
                     buf[24..44].copy_from_slice(b"EASYEMU0000000000001");
+                    // FR (firmware revision) at 64, RAB at 72, IEEE at 73..76.
+                    buf[73..76].copy_from_slice(&[0x00, 0x1b, 0x36]);
                     // OACS/MDTS at 256... leave 0. SGLS at 536: 0 (PRP only). SQES/CQES at 512:
                     // SQES = (max<<4)|min, CQES = (max<<4)|min => 0x66.
                     buf[512] = 0x66; // SQES
                     buf[513] = 0x44; // CQES (16-byte completion)
                     // NN at 516 (number of namespaces) = 1.
                     buf[516..520].copy_from_slice(&1u32.to_le_bytes());
-                    // VWC etc zero. Fill LBAF at 528 (Identify NS is separate; this is ctrl).
+                    // SUBNQN at offset 768 (256 bytes): a valid NQN so Linux doesn't warn
+                    // "missing or invalid SUBNQN field". Format: nqn.<domain>:<identifier>.
+                    let nqn = b"nqn.2014-08.org.nvmexpress:EASYEMU-NVME0";
+                    buf[768..768 + nqn.len()].copy_from_slice(nqn);
                     let _ = mem.write_slice(&buf, GuestAddress(prp1));
                 } else if cns == 0 {
                     // Identify Namespace: NSZE/NCAP/NUSE at 0,8,16 (in LBAs), FLBAS at 26,
@@ -264,6 +322,25 @@ impl Nvme {
                     buf[129] = 0; // Ms high
                     buf[130] = 9; // Lbads
                     buf[131] = 0; // Rp
+                    let _ = mem.write_slice(&buf, GuestAddress(prp1));
+                } else if cns == 2 {
+                    // Identify Active Namespace ID List (CNS 0x02): a u32 array of active NSIDs,
+                    // terminated by 0. MEASURED: Linux nvme_scan_ns issues this (cdw10=0x2); without
+                    // handling it returned an all-zero list, so no nvme0n1 was created. We expose one
+                    // namespace, NSID 1.
+                    buf[0..4].copy_from_slice(&1u32.to_le_bytes()); // NSID 1
+                    // rest is 0 terminator
+                    let _ = mem.write_slice(&buf, GuestAddress(prp1));
+                } else if cns == 3 {
+                    // Identify Namespace Identification Descriptor List (CNS 0x03): for a single NS,
+                    // one NID (type 0x01 EUI64 or type 0x04 UUID). Linux tolerates an empty list but
+                    // some paths want at least the UUID. Emit a UUID type descriptor.
+                    // struct nvme_ns_id_desc { u8 nidt; u8 nid[3]; u32 nidl; u8 nid[16] } ... use 0x01.
+                    let mut off = 0usize;
+                    // Type 0x03 = NID_CSI? Use NIDT=0x01 (EUI64), len 8.
+                    buf[off] = 0x01; off += 4; // nidt + reserved
+                    buf[off..off + 4].copy_from_slice(&8u32.to_le_bytes()); off += 4;
+                    buf[off..off + 8].copy_from_slice(&[0x01,0,0,0,0,0,0,0u8]); // eui64 = 1
                     let _ = mem.write_slice(&buf, GuestAddress(prp1));
                 }
                 (0, 0, None)
@@ -416,6 +493,9 @@ impl Nvme {
             self.cqs[cqi].phase ^= 1;
         }
         self.irq_pending = true;
+        if self.msi_enabled {
+            self.pending_msi = Some((self.msi_addr, self.msi_data));
+        }
     }
 }
 

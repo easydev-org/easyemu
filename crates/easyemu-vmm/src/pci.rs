@@ -119,6 +119,9 @@ pub trait PciDevice {
     /// capability-list bytes (a chain of `virtio_pci_cap` structs); the status register's
     /// CAPABILITIES_LIST bit is synthesized by the bridge when this is non-empty.
     fn config_caps(&self) -> Option<Vec<u8>> { None }
+    /// If the device has a pending MSI to deliver (address, data), return and clear it. The run loop
+    /// calls `Kvm::signal_msi` with it. Used by the NVMe controller, which needs a real interrupt.
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> { None }
 }
 
 /// A registered device at (bus, dev, fn).
