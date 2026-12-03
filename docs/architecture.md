@@ -306,3 +306,23 @@ input.reset
 4. 然后 M3 桌面线。
 
 > 建议 PoC 先做 1–3（约 2–3 周），拿到「Rust 能 boot 我们的盘」这个硬证明，再投入桌面交互。
+
+---
+
+## 9. SMP (多 vCPU) 现状与环境限制 (2026-12)
+
+microvm 单 vCPU 可完整启动到 systemd/登录。多 vCPU(`EASYEMU_SMP=1`)已能创建 AP 并经 INIT/SIPI
+拉起(客机 `smp: Brought up N CPUs`),但随后 **BSP 在 `kernel_init_freeable`(约 `clk: Disabling unused
+clocks` 后)park 在 KVM_RUN**,只有 1 次 blk notify,BSP 心跳冻结,未到达用户态。
+
+**关键证据(同 pod 用真机 qemu 复现)**:安装 `qemu-system-x86_64`,用**完全相同**的 `microvm-bzImage`
++ 磁盘跑:
+- `qemu -M microvm,accel=kvm,kernel-irqchip=on -smp 2` 也在 **`clk: Disabling unused clocks` 处停住**
+  (286 行、120 秒内 0 次 systemd),与我们的停点**完全一致**。
+- 甚至 `-smp 1` 的 qemu microvm 在本 pod 也停在 `clk`;而我们的 VMM 1-vCPU 却能手到 systemd —— 因为我们
+  的 virtio-blk 走**用户态 IOAPIC2 + KVM_SIGNAL_MSI**,绕开了本 pod 里不工作的内核 IOAPIC 中断投递。
+
+**结论**:本 pod 的嵌套 KVM 无法经"内核 IOAPIC/LAPIC"路径把 microvm 启动推过 `clk`(**qemu 同样如此**,
+与 CPU 数无关)。我们的用户态 MSI 让 1-vCPU 可用;但 >1-vCPU 需要每 vCPU 的 LAPIC timer/IPI 广播,在本环境
+内存取不到,故 SMP 仍为实验性(`EASYEMU_SMP=1`),默认单 vCPU 可用。这不是可在此环境内修复的 VMM 缺陷,
+而是宿主/嵌套虚拟化的中断投递限制;要在裸机 KVM 上验证 SMP 才更有意义。
