@@ -382,3 +382,19 @@ AP 走内核 INIT/SIPI——与 easyemu 相同。故"缺 AP LAPIC seed"假设**�
 实测复核:2-vCPU split 稳定到 `Hostname set` 后 BSP+AP 双 park(非偶发:vda 每次都出现,hostname 大多数到)。
 已排除的全部方向:IOAPIC0/PIT(回归)、MSI latch(正常循环)、RAM/注入时机、TSC/TSD/nohz/idle/APICBASE/
 MTRR/xAPIC/CPUID。**剩余需 qemu 运行期 AP 状态对照,而该构建在本 pod 被缺 bios blobs 阻塞**;或换裸机 KVM。
+
+### 决定性证据(2026-12):AP 不响应跨 CPU IPI
+2-vCPU split 稳定卡在 `Hostname set` 后,`dmesg` 出现:
+```
+[16.470539] clocksource: Watchdog remote CPU 1 read timed out.
+```
+即**BSP 向 CPU1(AP)发起的跨 CPU 读 IPI 超时**——AP **不响应 IPI**。同时插桩显示 AP **并非 park,而是在 COM1 串口
+I/O(0x3f8/0x3f9/0x3fd)上自旋约 15000 次**(在跑用户态 serial/getty 代码却不被抢占)。
+
+已试并排除:直接 `KVM_SET_LAPIC` 给 AP 编程 SVR+周期性 LVT timer(AP_LAPIC)——反而更早卡;`tsc=nowatchdog`
+仅消除告警、仍 409;`idle=poll` 仍卡。综合:本嵌套 KVM 下 **AP 的中断/LAPIC 抢占投递失效**,AP 一旦进用户态
+串口循环就再不能被 IPI 抢占/唤醒,导致 systemd 跨 CPU 同步死锁。
+
+这与 qemu 的差异无法在本 pod 用运行期对照确定:打桩 qemu 源码构建被缺 pc-bios blobs 阻塞;而静态阅读 qemu
+源码确认它在正常 AP 启动时**不调用 `KVM_SET_LAPIC`**(与 easyemu 相同)。故根因指向**宿主/嵌套 KVM 对二级
+vCPU 的中断投递**,而非 easyemu 缺少某段初始化。
