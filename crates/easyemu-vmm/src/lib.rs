@@ -1124,7 +1124,8 @@ impl MicroVm {
                         let rip = r[16];
                         tracing::info!(i, rip = format!("{:#x}", rip), rsp = format!("{:#x}", r[6]),
                             rax = format!("{:#x}", r[0]), rbx = format!("{:#x}", r[1]),
-                            rcx = format!("{:#x}", r[2]), "RIP WATCHDOG");
+                            rcx = format!("{:#x}", r[2]), rdx = format!("{:#x}", r[3]),
+                            r12 = format!("{:#x}", r[12]), "RIP WATCHDOG");
                     }
                 });
             }
