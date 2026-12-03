@@ -367,6 +367,7 @@ impl GpuCore {
     fn raise_interrupt(&mut self) {
         self.interrupt_status |= 1;
         self.irq_pending = true;
+        self.deassert = false;
     }
 
     fn read_cmd(&self, mem: &GuestMemoryMmap, chain: &[Desc]) -> Vec<u8> {
@@ -476,10 +477,6 @@ impl GpuCore {
                     let rid = u32::from_le_bytes(cmd[48..52].try_into().unwrap());
                     if let Some(r) = self.resources.get_mut(&rid) {
                         copy_backing_to_pixels(mem, r);
-                        if std::env::var("EASYEMU_GPUDBG").is_ok() {
-                            let nz = r.pixels.iter().filter(|&&b| b != 0).count();
-                            tracing::info!(rid, w = r.width, h = r.height, backing = r.backing.len(), nz, "gpu xfer");
-                        }
                         RESP_OK_NODATA
                     } else {
                         RESP_ERR_INVALID_RESOURCE_ID

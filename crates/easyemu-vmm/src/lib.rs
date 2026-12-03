@@ -1376,6 +1376,14 @@ impl MicroVm {
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
         loop {
+            // Drive the level-triggered virtio IRQ lines BEFORE entering the guest. Doing this at the
+            // TOP of the iteration is essential: an MMIO ISR read acks the interrupt and marks the line
+            // for deassert, but the MMIO arms `continue` straight back to vcpu.run(), skipping any
+            // bottom-of-loop drive. With the drive only at the bottom, the still-high level INTx was
+            // re-injected on the very next KVM_RUN before we ever dropped it -> an endless spurious
+            // interrupt storm (~100k ISR reads, 99.9% isr=0, for a few hundred real notifications), and
+            // guests crashed at random kernel addresses. Drive here so the deassert lands first.
+            self.drive_irq_lines();
             let ex = vcpu.run()?;
             let is_internal_err = matches!(&ex, VcpuExit::InternalError);
             let kind = if profile {
@@ -1846,37 +1854,45 @@ impl MicroVm {
                     cnt = [0u64; 8]; last_report = std::time::Instant::now();
                 }
             }
-            // drive the level-triggered virtio IRQ line from the device state each iteration.
-            if let Some(blk) = self.blk.as_mut() {
-                if std::mem::take(&mut blk.deassert) {
-                    let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
-                } else if blk.irq_pending {
-                    let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
-                }
+            // Also drive at the bottom so device work done during this exit (e.g. a queue notify that
+            // raised a new interrupt) is asserted before the next iteration's top-of-loop drive.
+            self.drive_irq_lines();
+        }
+    }
+
+    /// Apply pending assert/deassert actions for every interrupt-capable device to the KVM irq lines.
+    /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
+    /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
+    fn drive_irq_lines(&mut self) {
+        if let Some(blk) = self.blk.as_mut() {
+            if std::mem::take(&mut blk.deassert) {
+                let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
+            } else if blk.irq_pending {
+                let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
             }
-            if let Some(net) = self.net.as_mut() {
-                if std::mem::take(&mut net.deassert) {
-                    let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, false);
-                } else if net.irq_pending {
-                    let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, true);
-                }
+        }
+        if let Some(net) = self.net.as_mut() {
+            if std::mem::take(&mut net.deassert) {
+                let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, false);
+            } else if net.irq_pending {
+                let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, true);
             }
-            if let Some(gpu) = self.gpu.as_mut() {
-                if std::mem::take(&mut gpu.core.deassert) {
-                    let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, false);
-                } else if gpu.core.irq_pending {
-                    let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, true);
-                }
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            if std::mem::take(&mut gpu.core.deassert) {
+                let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, false);
+            } else if gpu.core.irq_pending {
+                let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, true);
             }
-            if let Some(br) = self.pci.as_mut() {
-                for slot in br.slots.iter_mut() {
-                    let (assert, deassert) = slot.dev_obj.irq_actions();
-                    let gsi = slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI);
-                    if deassert {
-                        let _ = self.vm.set_irq_line(gsi, false);
-                    } else if assert {
-                        let _ = self.vm.set_irq_line(gsi, true);
-                    }
+        }
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                let (assert, deassert) = slot.dev_obj.irq_actions();
+                let gsi = slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI);
+                if deassert {
+                    let _ = self.vm.set_irq_line(gsi, false);
+                } else if assert {
+                    let _ = self.vm.set_irq_line(gsi, true);
                 }
             }
         }
