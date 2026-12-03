@@ -384,6 +384,17 @@ impl MicroVm {
             }
         };
 
+        // = INTR3 PROBE (diagnostic): write an int3 (0xCC) at a guest PHYSICAL address given in
+        // EASYEMU_BP_PHYS, so a guest that never produces exits reveals whether it reached that code
+        // (a hit becomes #BP -> triple fault -> KVM_EXIT_SHUTDOWN).
+        if let Ok(v) = std::env::var("EASYEMU_BP_PHYS") {
+            if let Ok(addr) = u64::from_str_radix(v.trim_start_matches("0x"), 16) {
+                let mut orig = [0u8; 1];
+                let _ = mem.read_slice(&mut orig, GuestAddress(addr));
+                let _ = mem.write_obj(0xCCu8, GuestAddress(addr));
+                tracing::info!(addr = format!("{:#x}", addr), orig = orig[0], "int3 probe placed");
+            }
+        }
         let serial = config
             .serial_log
             .as_ref()
