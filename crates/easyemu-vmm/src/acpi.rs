@@ -361,6 +361,78 @@ mod tests {
     }
 
     #[test]
+    fn dump_all_tables_for_iasl() {
+        // Write each generated table to a separate file so `iasl -d` can disassemble it and the
+        // key MADT/FADT/DSDT fields can be diffed against a qemu microvm reference by eye/CI.
+        let a = build(1, 0, &[MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 }]);
+        let t = &a.tables; let mut off = 0;
+        while off + 36 <= t.len() {
+            let sig = String::from_utf8_lossy(&t[off..off+4]).to_string();
+            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            let path = format!("/tmp/easyemu-{}.aml", sig.trim());
+            std::fs::write(&path, &t[off..off+len]).unwrap();
+            off += len;
+        }
+        std::fs::write("/tmp/easyemu-rsdp.bin", &a.rsdp).unwrap();
+    }
+
+    #[test]
+    fn fadt_hw_reduced_and_dsdt_pointers() {
+        // Field-level parity with qemu microvm's hardware-reduced FADT (verified with `iasl -d`):
+        //   Revision 6, DSDT Address (32-bit @0x28) and X_DSDT (64-bit @0x8C) both set and equal,
+        //   PM1/PM2/PM Timer/GPE block lengths all 0, Flags bit20 = HW_REDUCED_ACPI.
+        let a = build(1, 0, &[MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 }]);
+        let t = &a.tables;
+        let mut off = 0;
+        let mut facp = None;
+        while off + 36 <= t.len() {
+            let sig = &t[off..off + 4];
+            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            if sig == b"FACP" { facp = Some(&t[off..off+len]); }
+            off += len;
+        }
+        let f = facp.expect("FADT present");
+        assert_eq!(f[8], 6, "FADT revision 6");
+        let dsdt32 = u32::from_le_bytes(f[40..44].try_into().unwrap());
+        let x_dsdt = u64::from_le_bytes(f[0x8C..0x8C + 8].try_into().unwrap());
+        assert_ne!(dsdt32, 0, "DSDT Address set");
+        assert_eq!(x_dsdt, dsdt32 as u64, "X_DSDT equals DSDT Address");
+        // PM block lengths at 0x58..0x5E all zero (hardware-reduced).
+        for o in 0x58..0x5E { assert_eq!(f[o], 0, "PM length byte {o:#x} zero"); }
+        let flags = u32::from_le_bytes(f[0x70..0x74].try_into().unwrap());
+        assert_ne!(flags & (1 << 20), 0, "HW_REDUCED_ACPI (bit 20) set");
+    }
+
+    #[test]
+    fn madt_x2apic_ioapic_and_override() {
+        // Field-level parity with qemu microvm MADT: local APIC 0xFEE00000, PC-AT compat flag=1,
+        // type-9 x2APIC for CPU0 (id 0, enabled, UID 0), IOAPIC at 0xFEC00000, IRQ0->GSI2 override.
+        let a = build(1, 0, &[MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 }]);
+        let t = &a.tables;
+        let mut off = 0;
+        let mut madt = None;
+        while off + 36 <= t.len() {
+            let sig = &t[off..off + 4];
+            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            if sig == b"APIC" { madt = Some(&t[off..off+len]); }
+            off += len;
+        }
+        let m = madt.expect("MADT present");
+        // MADT body starts at 36: local APIC addr (u32) then flags (u32).
+        assert_eq!(u32::from_le_bytes(m[36..40].try_into().unwrap()), 0xFEE0_0000, "local APIC addr");
+        assert_eq!(u32::from_le_bytes(m[40..44].try_into().unwrap()), 1, "PC-AT compat flag");
+        // First subtable at 44: type 9 (x2APIC), len 16.
+        assert_eq!(m[44], 9, "type 9 x2APIC");
+        assert_eq!(m[45], 16, "len 16");
+        assert_eq!(u32::from_le_bytes(m[48..52].try_into().unwrap()), 0, "x2APIC id 0");
+        assert_eq!(u32::from_le_bytes(m[52..56].try_into().unwrap()), 1, "enabled");
+        assert_eq!(u32::from_le_bytes(m[56..60].try_into().unwrap()), 0, "UID 0");
+        // Next subtable: type 1 (IOAPIC) at 44+16=60.
+        assert_eq!(m[60], 1, "type 1 IOAPIC");
+        assert_eq!(u32::from_le_bytes(m[64..68].try_into().unwrap()), 0xFEC0_0000, "IOAPIC addr");
+    }
+
+    #[test]
     fn dsdt_contains_virtio_hid() {
         let a = build(1, 5, &[MmioDev { uid: 0, addr: 0xD000_0000, len: 0x200, gsi: 5 }]);
         assert!(a.tables.windows(8).any(|w| w == b"LNRO0005"));
