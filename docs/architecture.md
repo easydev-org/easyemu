@@ -369,3 +369,16 @@ IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 
 - 用户态 IOAPIC0+PIT 反而回归到 386(见上)。
 
 所以此前"virtio-blk 完成中断楔死"的判断也被证伪。2-vCPU 卡在 `Hostname set` 后是 **BSP+AP 同时 park**,且 1-vCPU 全好、时钟/IOAPIC/TSD/split 都已在 1-vCPU 验证可用。剩余只能靠**给 qemu 打桩导出其 AP 首次运行时的 KVM_GET_LAPIC/SREGS/MSR**,逐字段对比我们的 AP 初始化——需要在 pod 内拉 qemu 源码并重编译(较重),或换裸机 KVM。这是当前唯一未做、有据可依的路径。
+
+### qemu-source 调查与最终阻塞(2026-12)
+拉取 Debian qemu 源码(`apt-get source qemu` → `/tmp/qemu-10.0.13+ds`)并打桩(在 `kvm_arch_put_registers`
+里对 AP 做 `KVM_GET_MSRS` dump)以对照 AP 初值。**但 qemu 源码构建被环境阻塞**:Debian 源码树**缺少
+`pc-bios/*.bin`(bios.bin/efi 等)**,`meson` 报 `pc-bios/meson.build: File bios.bin does not exist`,无法生成
+可运行 qemu。
+
+同时静态阅读 qemu 源码确认:**qemu 在正常 AP 启动时并不调用 `KVM_SET_LAPIC`**(只在迁移/状态加载时),
+AP 走内核 INIT/SIPI——与 easyemu 相同。故"缺 AP LAPIC seed"假设**不成立**。
+
+实测复核:2-vCPU split 稳定到 `Hostname set` 后 BSP+AP 双 park(非偶发:vda 每次都出现,hostname 大多数到)。
+已排除的全部方向:IOAPIC0/PIT(回归)、MSI latch(正常循环)、RAM/注入时机、TSC/TSD/nohz/idle/APICBASE/
+MTRR/xAPIC/CPUID。**剩余需 qemu 运行期 AP 状态对照,而该构建在本 pod 被缺 bios blobs 阻塞**;或换裸机 KVM。
