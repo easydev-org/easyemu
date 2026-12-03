@@ -61,10 +61,12 @@ pub struct Ecam {
 }
 
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
-    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None)
+    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None, &[])
 }
 
-pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>) -> BuiltAcpi {
+/// `pci_irqs` lists (device, INTx pin 0..3, GSI) for the _PRT routed from the PCI root. Only the pc
+/// machine supplies entries; microvm passes an empty slice.
+pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)]) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
@@ -111,7 +113,7 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         // machine HAS a PCI bus (ecam present), even with no virtio-mmio devices - the pc machine
         // passes an empty mmio list but still needs PCI0, or PCI enumeration deadloops.
         if ecam.is_some() {
-            inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap()));
+            inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap(), pci_irqs));
         }
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
@@ -219,11 +221,11 @@ fn put_name(dst: &mut [u8], name: &str) {
 }
 
 /// Build the tables + table-loader + RSDP for the qemu ACPI loader interface.
-pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>) -> LoaderAcpi {
+pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)]) -> LoaderAcpi {
     // Reuse the existing builder but with *relative* internal pointers. We build the tables with
     // absolute addresses, then subtract TABLES_ADDR to turn every internal pointer into a relative
     // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
-    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr);
+    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs);
     let mut tables = built.tables;
     // Walk the XSDT: its entries (8-byte, at offset 36..) are absolute table addresses; convert to
     // offsets relative to the blob start (offset 0 = XSDT itself, which is TABLES_ADDR).
@@ -436,7 +438,7 @@ fn build_rsdp(oem_id: &[u8; 6], xsdt_addr: u64) -> Vec<u8> {
 /// A PCI host bridge Device (\_SB.PCI0) with _HID PNP0A03 and a _CRS of bus range + MMIO/IO windows.
 /// Linux's ACPI PCI root driver instantiates the root bus from this device; without it the kernel
 /// prints "PCI: System does not support PCI" and never enumerates even with a valid MCFG.
-fn aml_pci_host_bridge(ecam: &Ecam) -> Vec<u8> {
+fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     // _CRS: BusNumber(0,0), WordBusNumber resource (large item 0x88), Memory32Fixed windows for MMIO,
     // and an I/O port range. A minimal but valid set that Linux accepts:
     //   QWordMemory? use Memory32Fixed for the 32-bit PCI MMIO window (0xC0000000, 256MiB) and the
@@ -521,6 +523,12 @@ fn aml_pci_host_bridge(ecam: &Ecam) -> Vec<u8> {
     body.push(0x08); body.extend_from_slice(b"_UID"); push_aml_int(&mut body, 0);
     // Name(_CRS, Buffer)
     body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+    // Name(_PRT, Package) - PCI IRQ routing table. Each entry is a Package of 4 integers:
+    //   { Address(dev<<16|fn), Pin (0=INTA..3=INTD), Source (0 = routed to GSI directly), SourceIndex(GSI) }
+    // MEASURED: without _PRT Linux logs "acpi PNP0A03:00: Bus 0000:00 not present in PCI namespace"
+    // and devices probe with -EINVAL / stale IRQs. _PRT gives each PCI function its INTx->GSI mapping.
+    body.push(0x08); body.extend_from_slice(b"_PRT");
+    body.extend_from_slice(&aml_pci_prt(pci_irqs));
 
     let name = b"PCI0";
     let content_len = name.len() + body.len();
@@ -532,8 +540,49 @@ fn aml_pci_host_bridge(ecam: &Ecam) -> Vec<u8> {
     dev
 }
 
-fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {
-    // ---- _CRS resource template body ----
+/// Build the `_PRT` Package: Package { Package{ dev/pin/src/srcidx } ... }.
+/// Each inner Package is a 4-element Package (AML PackageOp 0x12, one BytePrefix element count).
+fn aml_pci_prt(pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
+    // Build each entry Package{Address, Pin, Source(0), SourceIndex(GSI)}.
+    let mut entries = Vec::new();
+    for &(dev, pin, gsi) in pci_irqs {
+        let mut e = Vec::new();
+        let address: u32 = (dev as u32) << 16; // function 0
+        push_aml_int(&mut e, address as u64);
+        push_aml_int(&mut e, pin as u64);
+        push_aml_int(&mut e, 0); // Source = 0: route to the GSI in SourceIndex
+        push_aml_int(&mut e, gsi as u64);
+        // Package(4): 0x12, PkgLength, NumElements=4, body
+        let mut pkg = Vec::new();
+        pkg.push(0x12);
+        let mut pkg_len_content = 1 /*NumElements*/ + e.len();
+        let pl = aml_pkg_length(pkg_len_content);
+        pkg.extend_from_slice(&pl);
+        // aml_pkg_length includes the length of its own bytes; recompute body: NumElements + e
+        pkg.push(0x04); // 4 elements
+        pkg.extend_from_slice(&e);
+        let _ = &mut pkg_len_content;
+        entries.extend_from_slice(&pkg);
+    }
+    // Outer Package: 0x12, PkgLength, NumElements, entries...
+    let mut out = Vec::new();
+    out.push(0x12);
+    let n = pci_irqs.len();
+    // PkgLength for outer: NumElements byte (1 if n<256) + entries
+    let nelem_bytes = if n < 256 { 1 } else { 2 };
+    let outer_content = nelem_bytes + entries.len();
+    out.extend_from_slice(&aml_pkg_length(outer_content));
+    if n < 256 {
+        out.push(n as u8);
+    } else {
+        out.push(0xFF);
+        out.push((n - 256) as u8);
+    }
+    out.extend_from_slice(&entries);
+    out
+}
+
+fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template body ----
     let mut res = Vec::new();
     // Memory32Fixed (LARGE resource item, tag 0x86): tag, LENGTH u16 LE (=9), info u8, base u32, len u32
     res.push(0x86);
@@ -796,7 +845,7 @@ mod tests {
     #[test]
     fn dump_pci_dsdt() {
         let a = build_with_pci(1, 0, &[MmioDev{uid:0,addr:0xFEB0_0E00,len:0x200,gsi:12}],
-            Some(Ecam{base:0xB000_0000, bus_end:0}), None);
+            Some(Ecam{base:0xB000_0000, bus_end:0}), None, &[]);
         let t=&a.tables; let mut off=0;
         while off+36<=t.len(){ let sig=&t[off..off+4];
             let len=u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
@@ -813,7 +862,7 @@ mod loader_tests {
 
     #[test]
     fn loader_script_and_tables_are_consistent() {
-        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608));
+        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[]);
         // Simulate the loader: allocate base 0x40000000, apply AddPointer, AddChecksum, WritePointer.
         let mut mem = la.tables.clone();
         let base: u64 = 0x4000_0000;
@@ -870,7 +919,7 @@ mod facp_check {
     fn sum8(b: &[u8]) -> u8 { b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) }
     #[test]
     fn facp_valid_after_full_load() {
-        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608));
+        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[]);
         let mut mem = la.tables.clone();
         let base: u64 = 0x3F000000;
         let mut i = 0usize;
@@ -914,7 +963,7 @@ mod loader_dump {
     use super::*;
     #[test]
     fn dump_loader_cmds() {
-        let la = build_loader(1, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0}), Some(0x608));
+        let la = build_loader(1, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0}), Some(0x608), &[]);
         let mut i=0; let mut n=0;
         while i+QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
             let e=&la.loader[i..i+QEMU_LOADER_ENTRY_SIZE];
@@ -933,4 +982,5 @@ mod loader_dump {
         eprintln!("total entries {}", n);
     }
 }
+
 

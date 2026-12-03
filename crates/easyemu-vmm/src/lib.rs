@@ -25,6 +25,7 @@ pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod pci;
+pub mod smbios;
 pub mod virtio_pci_blk;
 pub mod virtio_pci_gpu;
 /// The guest memory type used throughout the device models.
@@ -86,6 +87,8 @@ const PCI_ECAM_SIZE: u64 = 0x1000_0000; // 256 MiB = 256 buses * 1MiB (ECAM cove
 const PCI_BLK_GSI: u32 = 15;
 /// IRQ line for the pc machine's virtio-gpu (PCI function) so the firmware/OS sees its completion.
 const PCI_GPU_GSI: u32 = 16;
+/// Legacy INTx GSI advertised in _PRT for the NVMe controller (it additionally uses MSI).
+const PCI_NVME_GSI: u32 = 17;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -444,7 +447,7 @@ impl MicroVm {
             let ecam = if pci_bridge.is_some() {
                 Some(acpi::Ecam { base: PCI_ECAM_ADDR, bus_end: 0 })
             } else { None };
-            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam, None);
+            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam, None, &[]);
             mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
             mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
@@ -655,8 +658,16 @@ impl MicroVm {
         // etc/table-loader (allocate + AddPointer + AddChecksum + WritePointer), etc/acpi/rsdp.
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         let _ = &mut mmio_devs;
+        // PCI IRQ routing table (_PRT): (dev, INTx pin, GSI). virtio-blk @dev2 -> 15,
+        // virtio-gpu @dev3 -> 16, NVMe @dev4 -> 17 (legacy INTx; it also uses MSI). This lets Linux
+        // route IRQs and resolves "Bus 0000:00 not present in PCI namespace".
+        let pci_irqs: [(u8, u8, u32); 3] = [
+            (2, 0, PCI_BLK_GSI),
+            (3, 0, PCI_GPU_GSI),
+            (4, 0, PCI_NVME_GSI),
+        ];
         let lacpi = acpi::build_loader(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
-            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608));
+            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs);
         // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
         let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
         let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
@@ -679,9 +690,13 @@ impl MicroVm {
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
         ]);
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
+        // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
+        // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
+        let smbios_tables = smbios::build_table();
+        fwc.add_file("etc/smbios/smbios-anchor", smbios::build_anchor(smbios_tables.len()));
+        fwc.add_file("etc/smbios/smbios-tables", smbios_tables);
         fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
         fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
-        fwc.add_file("etc/table-loader", lacpi.loader.clone());
         fwc.add_file("etc/table-loader", lacpi.loader.clone());
         let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
