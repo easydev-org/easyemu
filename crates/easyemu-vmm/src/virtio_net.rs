@@ -73,11 +73,36 @@ const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 
-const QUEUE_MAX: u32 = 256;
+pub(crate) const QUEUE_MAX: u32 = 256;
 /// The 12-byte virtio-net header (struct virtio_net_hdr_v1, num_buffers omitted for non-MRG).
 const NET_HDR_LEN: usize = 12;
 /// Default MAC (locally administered), matching the shape qemu gives a microvm NIC.
 const MAC: [u8; 6] = [0x52, 0x54, 0x00, 0x56, 0x4d, 0x01];
+
+// qemu's slirp default network: guest 10.0.2.15/24, gateway 10.0.2.2, DNS 10.0.2.3. Serving DHCP on
+// these addresses makes systemd-networkd (default DHCP=yes) bring enp0s5 up, so
+// systemd-networkd-wait-online completes without masking — matching the qemu reference's behavior.
+const NET_GUEST_IP: [u8; 4] = [10, 0, 2, 15];
+const NET_GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+const NET_DNS_IP: [u8; 4] = [10, 0, 2, 3];
+const NET_NETMASK: [u8; 4] = [255, 255, 255, 0];
+
+/// Internet checksum (RFC 1071) over a byte slice, zero-padding a trailing odd byte.
+fn checksum(data: &[u8]) -> u16 {
+    let mut sum: u32 = 0;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u16::from_be_bytes([data[i], data[i + 1]]) as u32;
+        i += 2;
+    }
+    if i < data.len() {
+        sum += (data[i] as u32) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
 
 #[derive(Clone, Copy)]
 struct Desc {
@@ -88,27 +113,27 @@ struct Desc {
 }
 
 #[derive(Default, Clone, Copy)]
-struct Queue {
-    num: u32,
-    ready: bool,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    last_avail: u16,
+pub(crate) struct Queue {
+    pub(crate) num: u32,
+    pub(crate) ready: bool,
+    pub(crate) desc: u64,
+    pub(crate) avail: u64,
+    pub(crate) used: u64,
+    pub(crate) last_avail: u16,
 }
 
 pub struct VirtioNetMmio {
-    device_features_sel: u32,
-    driver_features: u64,
-    driver_features_sel: u32,
-    queue_sel: u32,
+    pub(crate) device_features_sel: u32,
+    pub(crate) driver_features: u64,
+    pub(crate) driver_features_sel: u32,
+    pub(crate) queue_sel: u32,
     /// queue 0 = receive, queue 1 = transmit.
-    queues: [Queue; 2],
-    interrupt_status: u32,
-    status: u32,
-    config_generation: u32,
+    pub(crate) queues: [Queue; 2],
+    pub(crate) interrupt_status: u32,
+    pub(crate) status: u32,
+    pub(crate) config_generation: u32,
     /// Loopback frames waiting to be delivered on the receive queue.
-    rx_pending: VecDeque<Vec<u8>>,
+    pub(crate) rx_pending: VecDeque<Vec<u8>>,
     pub gsi: u32,
     pub irq_pending: bool,
     pub deassert: bool,
@@ -218,7 +243,7 @@ impl VirtioNetMmio {
         false
     }
 
-    fn device_features(&self) -> u32 {
+    pub(crate) fn device_features(&self) -> u32 {
         match self.device_features_sel {
             0 => {
                 (1u32 << NET_F_MAC)
@@ -233,7 +258,7 @@ impl VirtioNetMmio {
         }
     }
 
-    fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
+    pub(crate) fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
         let mut c = [0u8; CFG_LEN as usize];
         c[CFG_MAC as usize..CFG_MAC as usize + 6].copy_from_slice(&MAC);
         c[CFG_STATUS as usize..CFG_STATUS as usize + 2]
@@ -336,7 +361,18 @@ impl VirtioNetMmio {
                 }
             }
             if !frame.is_empty() {
-                self.rx_pending.push_back(frame);
+                if std::env::var("EASYEMU_NETDBG").is_ok() {
+                    let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
+                    tracing::info!(len = frame.len(), ethertype = format!("{:#x}", et), "NET TX frame");
+                }
+                // Respond like qemu's slirp: answer DHCP so the guest gets a lease, answer ARP for the
+                // gateway, otherwise drop (we are not a full NAT). This is what makes networkd come up.
+                if let Some(reply) = self.respond(&frame) {
+                    if std::env::var("EASYEMU_NETDBG").is_ok() {
+                        tracing::info!(len = reply.len(), "NET reply queued");
+                    }
+                    self.rx_pending.push_back(reply);
+                }
             }
             self.post_used(mem, &q, head, 0);
             self.queues[1].last_avail = self.queues[1].last_avail.wrapping_add(1);
@@ -345,6 +381,130 @@ impl VirtioNetMmio {
         // Try to deliver any queued RX frames now that we may have data.
         self.process_rx(mem);
         self.raise_interrupt();
+    }
+
+    /// Produce a reply frame for a frame the guest transmitted, emulating qemu/slirp's minimal network
+    /// services: DHCP (OFFER/ACK so networkd gets a lease) and ARP (gateway resolution). Everything else
+    /// is dropped (no NAT/forwarding).
+    fn respond(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
+        // Need Ethernet(14) + IPv4(20) minimum for both ARP and DHCP.
+        if frame.len() < 14 { return None; }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        match ethertype {
+            0x0806 => self.arp_reply(frame),          // ARP
+            0x0800 => self.ipv4_reply(frame),         // IPv4 (DHCP)
+            _ => None,
+        }
+    }
+
+    /// Answer ARP requests for the gateway/DNS addresses (and any address in 10.0.2.0/24) with our MAC.
+    fn arp_reply(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < 42 { return None; } // Ethernet(14)+ARP(28)
+        let arp = &frame[14..];
+        if u16::from_be_bytes([arp[6], arp[7]]) != 0x0001 { return None; } // Ethernet
+        if u16::from_be_bytes([arp[8], arp[9]]) != 0x0800 { return None; } // IPv4
+        if arp[10] != 0 || arp[11] != 1 { return None; } // opcode 1 = request
+        let target_ip = [arp[24], arp[25], arp[26], arp[27]];
+        // Reply for any 10.0.2.x address the guest asks about (gateway, dns, etc).
+        if target_ip[0..3] != NET_GUEST_IP[0..3] { return None; }
+        let sender_ip = [arp[14], arp[15], arp[16], arp[17]]; // who is asking
+        let sender_mac = &arp[8..14]; // requester MAC (arp[8..14] is SHA)
+        let mut r = vec![0u8; 42];
+        r[0..6].copy_from_slice(sender_mac);          // dst = requester MAC
+        r[6..12].copy_from_slice(&MAC);               // src = our MAC
+        r[12] = 0x08; r[13] = 0x06;                    // ARP
+        r[14..16].copy_from_slice(&1u16.to_be_bytes());  // htype Ethernet
+        r[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype IPv4
+        r[18] = 6; r[19] = 4;                          // hlen, plen
+        r[20..22].copy_from_slice(&2u16.to_be_bytes());  // opcode 2 = reply
+        r[22..28].copy_from_slice(&MAC);               // SHA = our MAC
+        r[28..32].copy_from_slice(&target_ip);         // SPA = the address asked about
+        r[32..38].copy_from_slice(sender_mac);         // THA = requester MAC
+        r[38..42].copy_from_slice(&sender_ip);         // TPA = requester IP
+        Some(r)
+    }
+
+    /// Answer DHCP DISCOVER/REQUEST with OFFER/ACK, granting 10.0.2.15/24 + gateway + DNS (slirp-like).
+    fn ipv4_reply(&self, frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < 14 + 20 + 8 + 240 { return None; } // eth+ip+udp+dhcp
+        let ip = &frame[14..];
+        if ip[9] != 17 { return None; } // UDP
+        let ihl = ((ip[0] & 0x0f) as usize) * 4;
+        if frame.len() < 14 + ihl + 8 + 240 { return None; }
+        let udp = &frame[14 + ihl..];
+        let dport = u16::from_be_bytes([udp[2], udp[3]]);
+        if dport != 67 { return None; } // DHCP server port
+        let dhcp = &frame[14 + ihl + 8..];
+        if dhcp.len() < 240 { return None; }
+        // BOOTP: op=1 request, xid at 4..8, chaddr at 28..34, magic cookie at 236..240.
+        if dhcp[0] != 1 { return None; }
+        if dhcp[236..240] != [0x63, 0x82, 0x53, 0x63] { return None; }
+        // Parse DHCP message type option (53) from options (starting at 240).
+        let mut msg_type = 0u8;
+        let mut i = 240;
+        while i < dhcp.len() {
+            let opt = dhcp[i];
+            if opt == 255 { break; }
+            if opt == 0 { i += 1; continue; }
+            let l = dhcp.get(i + 1).copied().unwrap_or(0) as usize;
+            if opt == 53 && l >= 1 { msg_type = dhcp.get(i + 2).copied().unwrap_or(0); }
+            i += 2 + l;
+        }
+        let reply_type = match msg_type {
+            1 => 2, // DISCOVER -> OFFER
+            3 => 5, // REQUEST  -> ACK
+            _ => return None,
+        };
+        Some(self.build_dhcp_reply(&dhcp[..240], &dhcp[4..8], reply_type))
+    }
+
+    fn build_dhcp_reply(&self, req: &[u8], xid: &[u8], msg_type: u8) -> Vec<u8> {
+        // Ethernet header: dst = guest MAC (req chaddr), src = our MAC, IPv4.
+        let mut f = vec![0u8; 14];
+        let chaddr = &req[28..34];
+        f[0..6].copy_from_slice(chaddr);
+        f[6..12].copy_from_slice(&MAC);
+        f[12] = 0x08; f[13] = 0x00;
+        // BOOTP/DHCP payload (240 bytes fixed + options).
+        let mut dhcp = vec![0u8; 240];
+        dhcp[0] = 2; // BOOTREPLY
+        dhcp[1] = 1; // Ethernet
+        dhcp[2] = 6; dhcp[3] = 0;
+        dhcp[4..8].copy_from_slice(xid);
+        dhcp[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
+        dhcp[16..20].copy_from_slice(&NET_GUEST_IP); // yiaddr
+        dhcp[20..24].copy_from_slice(&NET_GATEWAY_IP); // siaddr
+        dhcp[28..34].copy_from_slice(chaddr); // chaddr
+        dhcp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]); // magic cookie
+        // Options.
+        dhcp.push(53); dhcp.push(1); dhcp.push(msg_type);           // message type
+        dhcp.push(54); dhcp.push(4); dhcp.extend_from_slice(&NET_GATEWAY_IP); // server id
+        dhcp.push(51); dhcp.push(4); dhcp.extend_from_slice(&86400u32.to_be_bytes()); // lease time
+        dhcp.push(1); dhcp.push(4); dhcp.extend_from_slice(&NET_NETMASK);  // subnet mask
+        dhcp.push(3); dhcp.push(4); dhcp.extend_from_slice(&NET_GATEWAY_IP); // router
+        dhcp.push(6); dhcp.push(4); dhcp.extend_from_slice(&NET_DNS_IP);   // dns
+        dhcp.push(255); // end
+        // UDP header.
+        let udp_len = 8 + dhcp.len();
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&67u16.to_be_bytes()); // src port
+        udp[2..4].copy_from_slice(&68u16.to_be_bytes()); // dst port
+        udp[4..6].copy_from_slice(&(udp_len as u16).to_be_bytes());
+        // IPv4 header.
+        let total_len = 20 + udp_len;
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(total_len as u16).to_be_bytes());
+        ip[8] = 64; // TTL
+        ip[9] = 17; // UDP
+        ip[12..16].copy_from_slice(&NET_GATEWAY_IP); // src
+        ip[16..20].copy_from_slice(&[255, 255, 255, 255]); // dst broadcast
+        let ip_csum = checksum(&ip);
+        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+        f.extend_from_slice(&ip);
+        f.extend_from_slice(&udp);
+        f.extend_from_slice(&dhcp);
+        f
     }
 
     /// Receive queue: hand queued frames to the guest buffers.
@@ -443,5 +603,42 @@ mod tests {
         // select queue 1, its num max must be readable
         d.write(QUEUE_SEL, &1u32.to_le_bytes(), &m);
         assert_eq!(rd(&d, QUEUE_NUM_MAX), QUEUE_MAX);
+    }
+
+    #[test]
+    fn dhcp_discover_gets_offer_with_lease() {
+        let mut d = dev();
+        // Build a DHCP DISCOVER: eth(14)+ip(20)+udp(8)+bootp(240)+options.
+        let guest_mac = [0x52, 0x54, 0x00, 0x11, 0x22, 0x33];
+        let mut f = vec![0u8; 14];
+        f[0..6].copy_from_slice(&[0xff; 6]); // bcast dst
+        f[6..12].copy_from_slice(&guest_mac);
+        f[12] = 0x08; f[13] = 0x00;
+        // IPv4 (UDP) - contents largely ignored by responder except proto/ihl.
+        let mut ip = vec![0u8; 20];
+        ip[0] = 0x45; ip[9] = 17;
+        f.extend_from_slice(&ip);
+        let mut udp = vec![0u8; 8];
+        udp[0..2].copy_from_slice(&68u16.to_be_bytes()); // src 68
+        udp[2..4].copy_from_slice(&67u16.to_be_bytes()); // dst 67
+        f.extend_from_slice(&udp);
+        let mut dhcp = vec![0u8; 240];
+        dhcp[0] = 1; // BOOTREQUEST
+        dhcp[4..8].copy_from_slice(&0xdeadbeefu32.to_be_bytes()); // xid
+        dhcp[28..34].copy_from_slice(&guest_mac); // chaddr
+        dhcp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
+        dhcp.push(53); dhcp.push(1); dhcp.push(1); // DISCOVER
+        dhcp.push(255);
+        f.extend_from_slice(&dhcp);
+
+        let reply = d.respond(&f).expect("DHCP DISCOVER must be answered");
+        // Reply is eth(14)+ip(20)+udp(8)+bootp(240)+opts. Check it's a BOOTREPLY OFFER with yiaddr.
+        let bootp = &reply[14 + 20 + 8..];
+        assert_eq!(bootp[0], 2, "BOOTREPLY");
+        assert_eq!(&bootp[4..8], &0xdeadbeefu32.to_be_bytes(), "xid echoed");
+        assert_eq!(&bootp[16..20], &NET_GUEST_IP, "yiaddr = 10.0.2.15");
+        // First DHCP option must be message type 2 (OFFER).
+        assert_eq!(bootp[240], 53);
+        assert_eq!(bootp[242], 2, "OFFER");
     }
 }
