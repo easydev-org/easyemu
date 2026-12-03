@@ -1233,7 +1233,9 @@ impl MicroVm {
                 e(0x8b, 0xd00042100000000),   // IA32_BIOS_SIGN_ID (microcode signature)
                 e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
                 e(0x1a0, 1),                  // MISC_ENABLE: fast-string
-                e(0x2ff, (1 << 11) | 0x6),    // MTRRdefType: E=1, default write-back
+                e(0x2ff, 0),                  // MTRRdefType: 0 (qemu's BSP value; MUST match the AP's
+                                              // reset default or the kernel logs "inconsistent MTRRdefType
+                                              // settings" on SMP and stalls)
                 e(0x345, 0x2000),             // PERF_CTL (qemu sets this)
                 e(0x6e0, 0),                  // TSC_DEADLINE cleared (qemu clears it)
             ];
@@ -1471,6 +1473,9 @@ impl MicroVm {
             // AP-side panic or early printk) is captured instead of silently dropped.
             let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|f| {
                 use std::os::unix::io::AsRawFd;
+                if std::env::var("EASYEMU_AP_SERFILE").is_ok() {
+                    return std::fs::OpenOptions::new().create(true).append(true).open("/tmp/ap-serial.log").ok();
+                }
                 let fd = unsafe { libc::dup(f.as_raw_fd()) };
                 if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
             });
@@ -1529,6 +1534,21 @@ impl MicroVm {
                     ];
                     if let Ok(mut msrs) = Msrs::new(msr_entries.len()) {
                         for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(msr_entries.iter()) { *slot = *ent; }
+                        let _ = ap_vcpu.set_msrs(&msrs);
+                    }
+                    } else {
+                    // AP_NO_MTRR: skip the two MTRR MSRs (harmful on the AP) but DO set MISC_ENABLE
+                    // fast-string to match the BSP; otherwise early_init_intel clears feature 0x70 on the
+                    // AP and it wedges in the serial WARN path.
+                    use kvm_bindings::{kvm_msr_entry, Msrs};
+                    let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
+                    let ap_fix = [
+                        e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES (matches BSP)
+                        e(0x1a0, 1),                  // MISC_ENABLE: fast-string ON
+                        e(0x6e0, 0),
+                    ];
+                    if let Ok(mut msrs) = Msrs::new(ap_fix.len()) {
+                        for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(ap_fix.iter()) { *slot = *ent; }
                         let _ = ap_vcpu.set_msrs(&msrs);
                     }
                     }
