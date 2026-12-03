@@ -642,161 +642,7 @@ impl MicroVm {
         // for -cpu host, but be explicit so kvm-clock never silently disables.
         for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
         if !raw_cpuid {
-        // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
-        // We do NOT pass the host CPU through. The host reports 128 logical processors and a cache /
-        // topology that NetBSD's x86_cpu_topology() turns into a divide-by-zero (a triple fault we
-        // measured at its `div %ecx`). We present a stable, well-defined Skylake-Client-v4 with a
-        // SINGLE vCPU topology, which is what this VMM actually runs. Feature bits are masked to the
-        // qemu model's set (v4 = IBRS + XSAVES, no TSX), so a guest sees exactly one known CPU.
-        //
-        // A KVM guest must still only advertise features KVM can actually emulate, so we start from
-        // the host-supported CPUID and AND the model bits with what KVM left enabled. The identity,
-        // topology and hypervisor leaves are set explicitly.
-        let mut have_sig = false;
-        let mut have_max = false;
-        let mut have_ext_max = false;
-        let tsc_deadline = TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed);
-        // = MODEL BOUNDS + HOST-LEAK GUARD ====================================================
-        // A Skylake-Client implements basic leaves up to 0x16 and extended leaves up to 0x80000008.
-        // The KVM "supported CPUID" set mirrors the HOST, which may expose leaves ABOVE these bounds
-        // (a newer host CPU). Passing such a leaf through would advertise a feature this model does
-        // not claim - exactly how the LA57 (leaf 7 ECX bit16) leak happened. So any leaf outside the
-        // declared bounds is zeroed, except the KVM hypervisor range 0x40000000..0x400000FF (kvm-clock
-        // and friends) which KVM owns. This makes "the model is a closed set" an invariant.
-        const MAX_BASIC_LEAF: u32 = 0x16;
-        const MAX_EXT_LEAF: u32 = 0x8000_0008;
-        // NOTE: leaf 0xD (XSAVE) is intentionally NOT overridden - it describes the vCPU's real FPU
-        // state layout and must stay exactly consistent with the XSAVE area KVM actually uses. MEASURED:
-        // hand-writing 0xD (EBX=0x340) caused Linux "XSAVE consistency problem: size 576 != 832" and
-        // disabled XSAVE (which broke root-mount). KVM's supported-CPUID 0xD is self-consistent, so we
-        // pass it through untouched; the leaf-7 feature mask still bounds which states a guest may use.
-        let is_hv_leaf = |f: u32| (0x4000_0000..=0x4000_00FF).contains(&f);
-        for e in entries.iter_mut() {
-            let f = e.function;
-            if !is_hv_leaf(f) && ((f > MAX_BASIC_LEAF && f < 0x8000_0000) || f > MAX_EXT_LEAF) {
-                if e.eax | e.ebx | e.ecx | e.edx != 0 {
-                    tracing::warn!(leaf = format!("{:#x}", f),
-                        "zeroing CPUID leaf above the Skylake model bounds (host leak guard)");
-                }
-                e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
-                continue;
-            }
-            match e.function {
-                0x0 => {
-                    have_max = true;
-                    // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
-                    e.eax = 0x16;
-                    e.ebx = 0x756e_6547; // "Genu"
-                    e.ecx = 0x6c65_746e; // "ntel"
-                    e.edx = 0x4965_6e69; // "ineI"
-                }
-                0x1 => {
-                    // EAX: stepping=3, model=0xE (extended), family=6, proc type=0.  -> 0x000506e3
-                    e.eax = 0x0005_06e3;
-                    // EBX: brand=0, CLFLUSH=8, logical processors=1, initial APIC id=0.
-                    e.ebx = 0x0001_0800;
-                    // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
-                    let model_ecx: u32 = 0x7ffa_3203
-                        & !(if tsc_deadline { 0 } else { 1 << 24 });
-                    e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
-                    if tsc_deadline { e.ecx |= 1 << 24; }
-                    // EDX: Skylake-Client set, AND'd with KVM's.
-                    e.edx &= 0x078b_fbff;
-                }
-                0x4 => {
-                    // Deterministic cache topology. MEASURED: NetBSD's x86_cpu_topology() reads
-                    // EAX[31:26] ("maximum addressable IDs for logical processors sharing this cache
-                    // - 1") and EAX[25:14] ("logical processors sharing this cache - 1"); the host's
-                    // 32-core values (0x3f / >0) made it compute a zero divisor and triple-fault in
-                    // `div`. Present every cache as shared by ONE logical processor (both fields 0)
-                    // so a single-vCPU guest derives a topology of exactly 1. Clear EAX entirely for
-                    // the terminating subleaf (cache type 0).
-                    if e.eax & 0x1f == 0 {
-                        e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
-                    } else {
-                        e.eax &= 0x0000_3fff; // keep type[4:0], level[7:5], self-init[8], fully-assoc[9], 0x3fff reserved bits 13:10; zero 31:14
-                    }
-                }
-                0x15 => {
-                    // TSC/crystal clock: crystal 24 MHz, TSC = crystal * EBX/EAX. Report a valid
-                    // numerator/denominator so a guest that reads it (FreeBSD) computes a TSC rate.
-                    // MEASURED: without leaf 0x15/0x16 FreeBSD's lapic_init panics "TSC not initialized".
-                    e.eax = 2;   // denominator
-                    e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
-                    e.ecx = 24;  // nominal crystal MHz
-                    e.edx = 0;
-                }
-                0x16 => {
-                    // Processor frequency info: base = 2300 MHz (bits 15:0), max = 2300, bus = 100.
-                    e.eax = 2300;
-                    e.ebx = 2300;
-                    e.ecx = 100;
-                    e.edx = 0;
-                }
-                0x7 => {
-                    if e.index != 0 {
-                        // Subleaves 1+ (SGX, etc.) are not part of this model; zero them.
-                        e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
-                        continue;
-                    }
-                    if e.index == 0 {
-                        // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's.
-                        e.ebx &= 0x001c_07a9;
-                        // ECX/EDX: Skylake-Client has almost nothing here. MEASURED: the host's
-                        // leaf 7 ECX carries LA57 (bit 16, 5-level paging), which a Skylake does NOT
-                        // have. FreeBSD saw LA57, set CR4.LA57 and CR3 to a 5-level table, and KVM
-                        // raised KVM_EXIT_INTERNAL_ERROR on the mode switch. Zero ECX/EDX so no guest
-                        // believes in 5-level paging.
-                        e.ecx = 0;
-                        e.edx = 0;
-                    }
-                }
-                0xb | 0x1f => {
-                    // Single package/core/thread: one level. Subleaf 0 says "thread, type=1, shift=0,
-                    // 1 logical proc"; subleaf 1 (and beyond) is the end marker.
-                    if e.index == 0 {
-                        e.eax = 0;          // shift 0
-                        e.ebx = 1;          // 1 logical processor at this level
-                        e.ecx = (1 << 8) | 0; // level type = 1 (SMT)
-                        e.edx = 0;          // x2APIC id 0
-                    } else {
-                        e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
-                    }
-                }
-                KVM_CPUID_SIGNATURE => {
-                    have_sig = true;
-                    if e.eax < KVM_CPUID_FEATURES { e.eax = KVM_CPUID_FEATURES; }
-                }
-                KVM_CPUID_FEATURES => {
-                    e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
-                }
-                0x8000_0000 => {
-                    have_ext_max = true;
-                    e.eax = 0x8000_0008;
-                }
-                0x8000_0001 => {
-                    // EDX: LM | RDTSCP | NX | SYSCALL (AND'd with KVM's).
-                    e.edx &= 0x2810_0800;
-                    // ECX: ABM | LAHF_LM | 3DNOWPREFETCH (AND'd with KVM's).
-                    e.ecx &= 0x0000_0121;
-                }
-                0x8000_0008 => {
-                    // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
-                    e.eax = (48 << 8) | 39;
-                    e.ecx = 0;
-                }
-                0x8000_001e => {
-                    // AMD topology leaf: not an Intel CPU -> all zero (core id 0).
-                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
-                }
-                _ => {}
-            }
-        }
-        if !have_max { tracing::warn!("CPUID leaf 0 missing; CPU model may be incomplete"); }
-        if !have_ext_max { tracing::warn!("CPUID ext leaf 0x80000000 missing"); }
-        if !have_sig {
-            tracing::warn!("KVM signature CPUID leaf missing; kvm-clock may not arm");
-        }
+            apply_cpu_model(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed));
         } // end !raw_cpuid
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
@@ -1233,6 +1079,182 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
     }
 }
 
+/// Apply the fixed Skylake-Client-v4 CPU model (qemu target/i386/cpu.c, version 4) to the
+/// host-supported CPUID entries in place. This is a pure transform so it can be unit-tested against
+/// the reference definition. `tsc_deadline` reflects whether KVM_CAP_TSC_DEADLINE_TIMER is usable.
+///
+/// PRINCIPLE (learned from FreeBSD-only bugs): the CPU a guest sees is a CLOSED, declared model, not
+/// the host passed through. Leaves above the model bounds are zeroed (host-leak guard); the model's
+/// identity, topology, feature masks and TSC/XSAVE leaves are set explicitly; leaf 0xD is left alone
+/// because it must match KVM's real XSAVE area.
+fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
+    const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
+    const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
+    // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
+    // We do NOT pass the host CPU through. The host reports 128 logical processors and a cache /
+    // topology that NetBSD's x86_cpu_topology() turns into a divide-by-zero (a triple fault we
+    // measured at its `div %ecx`). We present a stable, well-defined Skylake-Client-v4 with a
+    // SINGLE vCPU topology, which is what this VMM actually runs. Feature bits are masked to the
+    // qemu model's set (v4 = IBRS + XSAVES, no TSX), so a guest sees exactly one known CPU.
+    //
+    // A KVM guest must still only advertise features KVM can actually emulate, so we start from
+    // the host-supported CPUID and AND the model bits with what KVM left enabled. The identity,
+    // topology and hypervisor leaves are set explicitly.
+    let mut have_sig = false;
+    let mut have_max = false;
+    let mut have_ext_max = false;
+    let mut have_tsc_leaf = false;
+    // = MODEL BOUNDS + HOST-LEAK GUARD ====================================================
+    // A Skylake-Client implements basic leaves up to 0x16 and extended leaves up to 0x80000008.
+    // The KVM "supported CPUID" set mirrors the HOST, which may expose leaves ABOVE these bounds
+    // (a newer host CPU). Passing such a leaf through would advertise a feature this model does
+    // not claim - exactly how the LA57 (leaf 7 ECX bit16) leak happened. So any leaf outside the
+    // declared bounds is zeroed, except the KVM hypervisor range 0x40000000..0x400000FF (kvm-clock
+    // and friends) which KVM owns. This makes "the model is a closed set" an invariant.
+    const MAX_BASIC_LEAF: u32 = 0x16;
+    const MAX_EXT_LEAF: u32 = 0x8000_0008;
+    // NOTE: leaf 0xD (XSAVE) is intentionally NOT overridden - it describes the vCPU's real FPU
+    // state layout and must stay exactly consistent with the XSAVE area KVM actually uses. MEASURED:
+    // hand-writing 0xD (EBX=0x340) caused Linux "XSAVE consistency problem: size 576 != 832" and
+    // disabled XSAVE (which broke root-mount). KVM's supported-CPUID 0xD is self-consistent, so we
+    // pass it through untouched; the leaf-7 feature mask still bounds which states a guest may use.
+    let is_hv_leaf = |f: u32| (0x4000_0000..=0x4000_00FF).contains(&f);
+    for e in entries.iter_mut() {
+        let f = e.function;
+        if !is_hv_leaf(f) && ((f > MAX_BASIC_LEAF && f < 0x8000_0000) || f > MAX_EXT_LEAF) {
+            if e.eax | e.ebx | e.ecx | e.edx != 0 {
+                tracing::warn!(leaf = format!("{:#x}", f),
+                    "zeroing CPUID leaf above the Skylake model bounds (host leak guard)");
+            }
+            e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+            continue;
+        }
+        match e.function {
+            0x0 => {
+                have_max = true;
+                // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
+                e.eax = 0x16;
+                e.ebx = 0x756e_6547; // "Genu"
+                e.ecx = 0x6c65_746e; // "ntel"
+                e.edx = 0x4965_6e69; // "ineI"
+            }
+            0x1 => {
+                // EAX: stepping=3, model=0xE (extended), family=6, proc type=0.  -> 0x000506e3
+                e.eax = 0x0005_06e3;
+                // EBX: brand=0, CLFLUSH=8, logical processors=1, initial APIC id=0.
+                e.ebx = 0x0001_0800;
+                // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
+                let model_ecx: u32 = 0x7ffa_3203
+                    & !(if tsc_deadline { 0 } else { 1 << 24 });
+                e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
+                if tsc_deadline { e.ecx |= 1 << 24; }
+                // EDX: Skylake-Client set, AND'd with KVM's.
+                e.edx &= 0x078b_fbff;
+            }
+            0x4 => {
+                // Deterministic cache topology. MEASURED: NetBSD's x86_cpu_topology() reads
+                // EAX[31:26] ("maximum addressable IDs for logical processors sharing this cache
+                // - 1") and EAX[25:14] ("logical processors sharing this cache - 1"); the host's
+                // 32-core values (0x3f / >0) made it compute a zero divisor and triple-fault in
+                // `div`. Present every cache as shared by ONE logical processor (both fields 0)
+                // so a single-vCPU guest derives a topology of exactly 1. Clear EAX entirely for
+                // the terminating subleaf (cache type 0).
+                if e.eax & 0x1f == 0 {
+                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                } else {
+                    e.eax &= 0x0000_3fff; // keep type[4:0], level[7:5], self-init[8], fully-assoc[9], 0x3fff reserved bits 13:10; zero 31:14
+                }
+            }
+            0x15 => {
+                have_tsc_leaf = true;
+                // TSC/crystal clock: crystal 24 MHz, TSC = crystal * EBX/EAX. Report a valid
+                // numerator/denominator so a guest that reads it (FreeBSD) computes a TSC rate.
+                // MEASURED: without leaf 0x15/0x16 FreeBSD's lapic_init panics "TSC not initialized".
+                e.eax = 2;   // denominator
+                e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
+                e.ecx = 24;  // nominal crystal MHz
+                e.edx = 0;
+            }
+            0x16 => {
+                // Processor frequency info: base = 2300 MHz (bits 15:0), max = 2300, bus = 100.
+                e.eax = 2300;
+                e.ebx = 2300;
+                e.ecx = 100;
+                e.edx = 0;
+            }
+            0x7 => {
+                if e.index != 0 {
+                    // Subleaves 1+ (SGX, etc.) are not part of this model; zero them.
+                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                    continue;
+                }
+                if e.index == 0 {
+                    // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's.
+                    e.ebx &= 0x001c_07a9;
+                    // ECX/EDX: Skylake-Client has almost nothing here. MEASURED: the host's
+                    // leaf 7 ECX carries LA57 (bit 16, 5-level paging), which a Skylake does NOT
+                    // have. FreeBSD saw LA57, set CR4.LA57 and CR3 to a 5-level table, and KVM
+                    // raised KVM_EXIT_INTERNAL_ERROR on the mode switch. Zero ECX/EDX so no guest
+                    // believes in 5-level paging.
+                    e.ecx = 0;
+                    e.edx = 0;
+                }
+            }
+            0xb | 0x1f => {
+                // Single package/core/thread: one level. Subleaf 0 says "thread, type=1, shift=0,
+                // 1 logical proc"; subleaf 1 (and beyond) is the end marker.
+                if e.index == 0 {
+                    e.eax = 0;          // shift 0
+                    e.ebx = 1;          // 1 logical processor at this level
+                    e.ecx = (1 << 8) | 0; // level type = 1 (SMT)
+                    e.edx = 0;          // x2APIC id 0
+                } else {
+                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                }
+            }
+            KVM_CPUID_SIGNATURE => {
+                have_sig = true;
+                if e.eax < KVM_CPUID_FEATURES { e.eax = KVM_CPUID_FEATURES; }
+            }
+            KVM_CPUID_FEATURES => {
+                e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
+            }
+            0x8000_0000 => {
+                have_ext_max = true;
+                e.eax = 0x8000_0008;
+            }
+            0x8000_0001 => {
+                // EDX: LM | RDTSCP | NX | SYSCALL (AND'd with KVM's).
+                e.edx &= 0x2810_0800;
+                // ECX: ABM | LAHF_LM | 3DNOWPREFETCH (AND'd with KVM's).
+                e.ecx &= 0x0000_0121;
+            }
+            0x8000_0008 => {
+                // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
+                e.eax = (48 << 8) | 39;
+                e.ecx = 0;
+            }
+            0x8000_001e => {
+                // AMD topology leaf: not an Intel CPU -> all zero (core id 0).
+                e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+            }
+            _ => {}
+        }
+    }
+    if !have_max { tracing::warn!("CPUID leaf 0 missing; CPU model may be incomplete"); }
+    if !have_ext_max { tracing::warn!("CPUID ext leaf 0x80000000 missing"); }
+    if !have_sig {
+        tracing::warn!("KVM signature CPUID leaf missing; kvm-clock may not arm");
+    }
+    if !have_tsc_leaf {
+        // The model cannot synthesize leaves the host does not expose; if this fires, a guest that
+        // derives its TSC rate from CPUID 0x15/0x16 (FreeBSD) will misbehave. Observability, not a
+        // silent gap.
+        tracing::warn!("host CPUID lacks leaf 0x15 (TSC); FreeBSD may panic 'TSC not initialized'");
+    }
+}
+
+
 fn add_e820(
     params: &mut linux_loader::loader::bootparam::boot_params,
     addr: u64,
@@ -1280,5 +1302,130 @@ mod tests {
             (base as *const u64).read_unaligned()
         };
         assert_eq!(addr, 0x100000);
+    }
+
+    // ---- CPU model contract (qemu Skylake-Client-v4) ----------------------------------------
+    // These pin the model against qemu target/i386/cpu.c so a regression in the CPUID transform is a
+    // red test, not a guest-specific runtime discovery.
+
+    fn ent(f: u32, i: u32, eax: u32, ebx: u32, ecx: u32, edx: u32) -> kvm_bindings::kvm_cpuid_entry2 {
+        kvm_bindings::kvm_cpuid_entry2 {
+            function: f, index: i, flags: 0, eax, ebx, ecx, edx, padding: [0; 3],
+        }
+    }
+    fn find(es: &[kvm_bindings::kvm_cpuid_entry2], f: u32, i: u32) -> kvm_bindings::kvm_cpuid_entry2 {
+        *es.iter().find(|e| e.function == f && e.index == i).expect("leaf present")
+    }
+
+    fn host_like() -> Vec<kvm_bindings::kvm_cpuid_entry2> {
+        // A host that reports LA57, a 32-core topology, and leaves above the model.
+        vec![
+            ent(0x0, 0, 0x1f, 0x756e6547, 0x6c65746e, 0x49656e69),
+            ent(0x1, 0, 0x000a0655, 0x80080000, 0x7ffafbff, 0xbfebfbff),
+            ent(0x4, 0, 0xfc004121, 0x02c0003f, 0x0000003f, 0),
+            ent(0x7, 0, 0x00000000, 0xffffffff, 0x00000010 /*LA57*/, 0xffffffff),
+            ent(0x7, 1, 0x00000001, 0, 0, 0), // SGX subleaf
+            ent(0xb, 0, 0x10, 0x7f, 0x00000101, 0x0),
+            ent(0x1f, 0, 0x10, 0x7f, 0x00000101, 0x0),
+            // KVM exposes the TSC leaves on this host (FreeBSD read them); the fixture includes them.
+            ent(0x15, 0, 0x02, 0x00c0, 0x18, 0x0),
+            ent(0x16, 0, 0x08fc, 0x08fc, 0x64, 0x0),
+            ent(0x80000000, 0, 0x8000001f, 0, 0, 0),
+            ent(0x80000008, 0, 0x00003030, 0, 0, 0),
+            ent(0x8000001e, 0, 1, 2, 3, 4),
+            ent(0x40000000, 0, 0x40000001, 0, 0, 0), // KVM signature
+            ent(0x40000001, 0, 0, 0, 0, 0),          // KVM features
+            // A leaf ABOVE the model bounds that the host might expose (must be zeroed).
+            ent(0x1a, 0, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef, 0xdeadbeef),
+            ent(0x80000020, 0, 9, 9, 9, 9),
+        ]
+    }
+
+    #[test]
+    fn cpu_model_identity_is_skylake_client_v4() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        let l1 = find(&es, 1, 0);
+        assert_eq!(l1.eax, 0x0005_06e3, "family6/model0x5e/stepping3");
+        // EBX: logical processors = 1, initial APIC id = 0.
+        assert_eq!((l1.ebx >> 16) & 0xff, 1, "1 logical processor");
+        assert_eq!((l1.ebx >> 24) & 0xff, 0, "APIC id 0");
+    }
+
+    #[test]
+    fn cpu_model_max_leaf_is_0x16() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        assert_eq!(find(&es, 0x0, 0).eax, 0x16);
+    }
+
+    #[test]
+    fn cpu_model_zeroes_la57_and_leaf7_upper() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        let l7 = find(&es, 7, 0);
+        assert_eq!(l7.ecx & (1 << 16), 0, "LA57 must be cleared");
+        assert_eq!(l7.ecx, 0, "leaf7 ECX fully zeroed");
+        assert_eq!(l7.edx, 0, "leaf7 EDX fully zeroed");
+        // EBX masked to the Skylake v4 set (no HLE bit4 / RTM bit11).
+        assert_eq!(l7.ebx & (1 << 4), 0, "no HLE");
+        assert_eq!(l7.ebx & (1 << 11), 0, "no RTM");
+        // subleaf 1 (SGX) zeroed.
+        let l7s1 = find(&es, 7, 1);
+        assert_eq!(l7s1.eax | l7s1.ebx | l7s1.ecx | l7s1.edx, 0);
+    }
+
+    #[test]
+    fn cpu_model_topology_is_single_cpu() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        // leaf 4: sharing fields zero (one logical processor per cache).
+        let l4 = find(&es, 4, 0);
+        assert_eq!((l4.eax >> 14) & 0xfff, 0, "sharing-1 = 0");
+        assert_eq!((l4.eax >> 26) & 0x3f, 0, "cores-1 = 0");
+        // leaf 0xb/0x1f: single level, 1 logical processor.
+        let lb = find(&es, 0xb, 0);
+        assert_eq!(lb.ebx, 1, "1 logical processor at the SMT level");
+        // 0x80000008: NC=0 (no extra cores).
+        let l8 = find(&es, 0x8000_0008, 0);
+        assert_eq!(l8.ecx, 0, "NC=0");
+        // AMD topology leaf zeroed.
+        let l1e = find(&es, 0x8000_001e, 0);
+        assert_eq!(l1e.eax | l1e.ebx | l1e.ecx | l1e.edx, 0);
+    }
+
+    #[test]
+    fn cpu_model_supplies_tsc_leaves() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        let l15 = find(&es, 0x15, 0);
+        assert!(l15.eax != 0 && l15.ebx != 0, "leaf 0x15 numerator/denominator present");
+        let l16 = find(&es, 0x16, 0);
+        assert!(l16.eax != 0, "leaf 0x16 base MHz present");
+    }
+
+    #[test]
+    fn cpu_model_host_leak_guard_zeroes_out_of_bounds() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        // 0x1a is within basic bounds? No - model max basic is 0x16, so 0x1a must be zeroed.
+        let above = find(&es, 0x1a, 0);
+        assert_eq!(above.eax | above.ebx | above.ecx | above.edx, 0, "leaf above 0x16 zeroed");
+        // 0x80000020 is above ext max 0x80000008 -> zeroed.
+        let ext = find(&es, 0x8000_0020, 0);
+        assert_eq!(ext.eax | ext.ebx | ext.ecx | ext.edx, 0, "ext leaf above 0x80000008 zeroed");
+        // KVM hypervisor leaves are preserved (still present / non-crashing).
+        let _ = find(&es, 0x4000_0000, 0);
+    }
+
+    #[test]
+    fn cpu_model_clears_tsc_deadline_when_unavailable() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, false); // cap unavailable
+        let l1 = find(&es, 1, 0);
+        assert_eq!(l1.ecx & (1 << 24), 0, "TSC_DEADLINE bit must be clear when cap unavailable");
+        let mut es2 = host_like();
+        apply_cpu_model(&mut es2, true);
+        assert_ne!(find(&es2, 1, 0).ecx & (1 << 24), 0, "set when available");
     }
 }
