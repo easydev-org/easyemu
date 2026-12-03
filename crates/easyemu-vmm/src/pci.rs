@@ -54,6 +54,10 @@ pub trait PciDevice {
     fn gsi(&self) -> Option<u32> { None }
     /// Called by the loop to drive IRQs; returns (assert, deassert) work for the machine.
     fn irq_actions(&mut self) -> (bool, bool) { (false, false) }
+    /// Optional vendor capability chain placed in config space starting at byte 0x40. Returns the
+    /// capability-list bytes (a chain of `virtio_pci_cap` structs); the status register's
+    /// CAPABILITIES_LIST bit is synthesized by the bridge when this is non-empty.
+    fn config_caps(&self) -> Option<Vec<u8>> { None }
 }
 
 /// A registered device at (bus, dev, fn).
@@ -116,6 +120,8 @@ impl PciBridge {
 
     /// One byte of type-0 config space for a function.
     fn config_byte(&self, slot: &Slot, off: u8) -> u8 {
+        // Vendor capability chain, if any, lives at 0x40.. (served below).
+        let caps = slot.dev_obj.config_caps();
         // Standard type-0 header fields.
         let (vid, did) = (slot.dev_obj.vendor_id(), slot.dev_obj.device_id());
         let (cls, sub, pi) = slot.dev_obj.class();
@@ -125,7 +131,7 @@ impl PciBridge {
             0x02 => (did & 0xff) as u8,
             0x03 => (did >> 8) as u8,
             0x04 | 0x05 => 0x00, // command: bridge does not gate decode; guest sets it, we ignore
-            0x06 => 0x00,        // status low
+            0x06 => if caps.is_some() { 0x10 } else { 0x00 }, // status low: CAPABILITIES_LIST
             0x07 => 0x00,        // status high
             0x08 => 0x00,        // revision
             0x09 => pi,
@@ -141,11 +147,19 @@ impl PciBridge {
             0x2d => (vid >> 8) as u8,
             0x2e => (did & 0xff) as u8, // subsystem id
             0x2f => (did >> 8) as u8,
-            0x34 => self.cap_pointer(slot),
+            0x34 => if caps.is_some() { 0x40 } else { 0x00 }, // capability list pointer
+            0x06 => if caps.is_some() { 0x10 } else { 0x00 }, // status low: CAPABILITIES_LIST (bit4)
             0x3c => 0x00, // interrupt line (filled by guest)
             0x3d => 0x00, // interrupt pin
             0x3e => 0x00,
             0x3f => 0x00,
+            _ if off >= 0x40 => {
+                if let Some(c) = &caps {
+                    let i = (off - 0x40) as usize;
+                    return c.get(i).copied().unwrap_or(0);
+                }
+                0x00
+            }
             _ => 0x00,
         }
     }
@@ -289,5 +303,28 @@ mod tests {
         // find_mmio routes a hit.
         assert_eq!(br.find_mmio(0xC000_0010).map(|(_, _, off)| off), Some(0x10));
         assert!(br.find_mmio(0xD000_0000).is_none());
+    }
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+    #[test]
+    fn virtio_pci_cap_chain() {
+        let mut br = PciBridge::new();
+        let f = std::fs::File::create(std::env::temp_dir().join(format!("pci-cap-{}.img", std::process::id()))).unwrap();
+        let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
+        br.add(0, 2, 0, Box::new(dev));
+        // Capability pointer at 0x34 must be 0x40.
+        assert_eq!(br.read_config(0, 2, 0, 0x34, 1) & 0xff, 0x40, "cap pointer = 0x40");
+        // Status (0x06) bit4 (CAPABILITIES_LIST) set.
+        assert_ne!(br.read_config(0, 2, 0, 0x06, 1) & 0x10, 0, "status CAP list");
+        // First cap at 0x40: cap_vndr=0x09, type at 0x43 = COMMON_CFG(1).
+        let c0 = br.read_config(0, 2, 0, 0x40, 4);
+        assert_eq!(c0 & 0xff, 0x09, "PCI_CAP_ID_VNDR");
+        assert_eq!((c0 >> 24) & 0xff, 1, "COMMON_CFG type");
+        // next ptr at 0x41 = 0x50; that cap type (at 0x53) = NOTIFY(2).
+        assert_eq!((br.read_config(0, 2, 0, 0x40, 4) >> 8) & 0xff, 0x50, "next cap 0x50");
+        assert_eq!((br.read_config(0, 2, 0, 0x50, 4) >> 24) & 0xff, 2, "NOTIFY type");
     }
 }

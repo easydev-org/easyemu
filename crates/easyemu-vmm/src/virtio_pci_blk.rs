@@ -174,6 +174,47 @@ impl PciDevice for VirtioPciBlk {
         }
     }
 
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        // Four PCI vendor capabilities (virtio 1.2 4.1.4), each a struct virtio_pci_cap (16 bytes):
+        //   cap_vndr(0x09) cap_next cap_len(16) cfg_type bar(0) + pad(3) offset(4) length(4)
+        // chained after the 0x40 config header. Offsets point into BAR0.
+        let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
+            let mut c = vec![0u8; 16];
+            c[0] = 0x09; // PCI_CAP_ID_VNDR
+            c[1] = next;
+            c[2] = 16; // cap_len
+            c[3] = cfg_type;
+            c[4] = 0; // BAR 0
+            // 5,6,7 padding
+            c[8..12].copy_from_slice(&off.to_le_bytes());
+            c[12..16].copy_from_slice(&len.to_le_bytes());
+            c
+        };
+        let mut caps = Vec::new();
+        // COMMON_CFG (type 1). cap_len 16, next 0x50.
+        caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, 0x50));
+        // NOTIFY_CFG (type 2): the cap is struct virtio_pci_notify_cap = virtio_pci_cap + a u32
+        // notify_off_multiplier => cap_len 20, 4 extra bytes. cap_next points at the ISR cap.
+        {
+            let mut c = cap(2, NOTIFY_OFF as u32, 0x100, 0x60);
+            c[2] = 20; // cap_len
+            c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier (x1)
+            caps.extend_from_slice(&c);
+        }
+        // ISR_CFG (type 3): cap_len 16, next points at DEVICE_CFG.
+        // NOTE: offsets are relative to the start of the cap list in config space, and cap_next is an
+        // absolute config-space byte offset. Because NOTIFY now occupies 20 bytes (0x50..0x63), the
+        // ISR cap starts at 0x64 and DEVICE at 0x74.
+        let isr_at = 0x50 + 20; // 0x64
+        let dev_at = isr_at + 16; // 0x74
+        // Fix the NOTIFY cap's next pointer to isr_at.
+        let notify_next_pos = 0x50 - 0x40 + 1; // index within caps of the notify cap_next byte
+        caps[notify_next_pos] = isr_at as u8;
+        caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, dev_at as u8));
+        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
+        Some(caps)
+    }
+
     fn gsi(&self) -> Option<u32> { Some(self.gsi) }
     fn irq_actions(&mut self) -> (bool, bool) {
         let assert = self.irq_pending && !self.deassert;

@@ -1058,6 +1058,10 @@ impl MicroVm {
                             let func = ((o >> 12) & 0x7) as u8;
                             let reg = ((o & 0xfff) & 0xfc) as u8;
                             let v = br.read_config(bus, dev, func, reg, data.len());
+                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                                tracing::info!(b = bus, d = dev, f = func,
+                                    off = format!("{:#x}", reg), val = format!("{:#x}", v), "ECAM RD");
+                            }
                             for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
                         } else { for b in data.iter_mut() { *b = 0xff; } }
                         continue;
