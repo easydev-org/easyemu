@@ -65,6 +65,38 @@ const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
 const SECTOR: u64 = 512;
 
+// virtio-blk feature bits (linux/virtio_blk.h). We advertise the SAME set qemu's virtio-blk offers
+// for a modern (VIRTIO_F_VERSION_1) device: SEG_MAX, GEOMETRY, BLK_SIZE, FLUSH, TOPOLOGY. MEASURED:
+// under qemu NetBSD reports `features: 0x10002e54<...,FLUSH,BLK_SIZE,GEOMETRY,SEG_MAX>` and
+// `max 254 segs`; our old minimal device reported only `0x100000000<V1>` and `max 1 segs`. Aligning
+// means a guest negotiates the same capabilities it would on the reference.
+const BLK_F_SEG_MAX: u32 = 2;
+const BLK_F_GEOMETRY: u32 = 4;
+const BLK_F_BLK_SIZE: u32 = 6;
+const BLK_F_FLUSH: u32 = 9;
+const BLK_F_TOPOLOGY: u32 = 10;
+
+// Geometry / topology values. qemu defaults: logical block size 512, no physical-block exponent,
+// alignment 0, min_io 1 logical block, opt_io 1 logical block, and seg_max = 128 - 2 = 126.
+const LOGICAL_BLOCK_SIZE: u32 = 512;
+const SEG_MAX: u32 = 126;
+const PHYSICAL_BLOCK_EXP: u8 = 0;
+const ALIGNMENT_OFFSET: u8 = 0;
+const MIN_IO_SIZE: u16 = 1; // in logical blocks
+const OPT_IO_SIZE: u32 = 1; // in logical blocks
+
+/// virtio-blk config-space byte offsets (struct virtio_blk_config, little-endian).
+const CFG_CAPACITY: u64 = 0; // u64 (in 512-byte sectors)
+const CFG_SIZE_MAX: u64 = 8; // u32
+const CFG_SEG_MAX: u64 = 12; // u32
+const CFG_GEOMETRY: u64 = 16; // u16 cyls, u8 heads, u8 sectors
+const CFG_BLK_SIZE: u64 = 20; // u32
+const CFG_PHYSICAL_BLOCK_EXP: u64 = 24; // u8
+const CFG_ALIGNMENT_OFFSET: u64 = 25; // u8
+const CFG_MIN_IO_SIZE: u64 = 26; // u16
+const CFG_OPT_IO_SIZE: u64 = 28; // u32
+const CFG_LEN: u64 = 32;
+
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 
@@ -142,8 +174,9 @@ impl VirtioBlkMmio {
             CONFIG_GENERATION => self.config_generation,
             DEVICE_FEATURES => self.device_features(),
             _ if offset >= CONFIG_SPACE => {
-                // virtio-blk config: capacity (u64 LE) at 0x100.
-                let cfg = self.capacity_sectors.to_le_bytes();
+                // virtio-blk config space (struct virtio_blk_config), little-endian, laid out exactly
+                // as linux/virtio_blk.h and qemu hw/block/virtio-blk.c virtio_blk_update_config().
+                let cfg = self.config_bytes();
                 let i = (offset - CONFIG_SPACE) as usize;
                 for (k, b) in data.iter_mut().enumerate() {
                     *b = cfg.get(i + k).copied().unwrap_or(0);
@@ -222,18 +255,46 @@ impl VirtioBlkMmio {
     }
 
     fn device_features(&self) -> u32 {
-        // Feature bits (word 0): VIRTIO_BLK_F_SEG_MAX (bit 2)? Keep it minimal: expose nothing beyond
-        // the transport-mandatory features. Word 1 is 0 (no VIRTIO_F_VERSION_1 advertisement here; the
-        // modern transport implies 1.0). Returning 0 is safe for a basic read/write block device.
         match self.device_features_sel {
-            // word 0: nothing beyond the baseline.
-            0 => 0,
-            // word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A modern (version 2) mmio transport
+            // Word 0: the qemu virtio-blk modern set (SEG_MAX|GEOMETRY|BLK_SIZE|FLUSH|TOPOLOGY).
+            0 => {
+                (1u32 << BLK_F_SEG_MAX)
+                    | (1u32 << BLK_F_GEOMETRY)
+                    | (1u32 << BLK_F_BLK_SIZE)
+                    | (1u32 << BLK_F_FLUSH)
+                    | (1u32 << BLK_F_TOPOLOGY)
+            }
+            // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
             // `must provide VIRTIO_F_VERSION_1 feature`.
             1 => 1,
             _ => 0,
         }
+    }
+
+    /// The virtio-blk config space (struct virtio_blk_config), matching qemu virtio_blk_update_config.
+    fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
+        let mut c = [0u8; CFG_LEN as usize];
+        // capacity (512-byte sectors), u64 LE.
+        c[CFG_CAPACITY as usize..CFG_CAPACITY as usize + 8]
+            .copy_from_slice(&self.capacity_sectors.to_le_bytes());
+        // size_max is only meaningful when VIRTIO_BLK_F_SIZE_MAX is offered; we do not offer it.
+        c[CFG_SIZE_MAX as usize..CFG_SIZE_MAX as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+        // seg_max (guarded by SEG_MAX, which we offer).
+        c[CFG_SEG_MAX as usize..CFG_SEG_MAX as usize + 4].copy_from_slice(&SEG_MAX.to_le_bytes());
+        // geometry (guarded by GEOMETRY): qemu writes cyls/heads/secs from blk_get_geometry. For a
+        // plain raw image qemu reports 0/0/0 (no CHS geometry), so we present 0s.
+        // blk_size (guarded by BLK_SIZE): logical block size.
+        c[CFG_BLK_SIZE as usize..CFG_BLK_SIZE as usize + 4]
+            .copy_from_slice(&LOGICAL_BLOCK_SIZE.to_le_bytes());
+        // topology (guarded by TOPOLOGY).
+        c[CFG_PHYSICAL_BLOCK_EXP as usize] = PHYSICAL_BLOCK_EXP;
+        c[CFG_ALIGNMENT_OFFSET as usize] = ALIGNMENT_OFFSET;
+        c[CFG_MIN_IO_SIZE as usize..CFG_MIN_IO_SIZE as usize + 2]
+            .copy_from_slice(&MIN_IO_SIZE.to_le_bytes());
+        c[CFG_OPT_IO_SIZE as usize..CFG_OPT_IO_SIZE as usize + 4]
+            .copy_from_slice(&OPT_IO_SIZE.to_le_bytes());
+        c
     }
 
     #[allow(dead_code)]
@@ -451,6 +512,45 @@ mod tests {
         wr(&mut d, STATUS, 0, &m); // reset
         assert_eq!(rd(&d, STATUS), 0, "status cleared");
         assert!(!d.queue.ready, "queue reset on device reset");
+    }
+
+    #[test]
+    fn feature_word0_matches_qemu_modern_set() {
+        let mut d = dev();
+        let m = mem();
+        wr(&mut d, DEVICE_FEATURES_SEL, 0, &m);
+        let f = rd(&d, DEVICE_FEATURES);
+        for bit in [BLK_F_SEG_MAX, BLK_F_GEOMETRY, BLK_F_BLK_SIZE, BLK_F_FLUSH, BLK_F_TOPOLOGY] {
+            assert_ne!(f & (1 << bit), 0, "feature bit {bit} offered");
+        }
+        // Exactly those bits (no RO/MQ/DISCARD/WRITE_ZEROES/SCSI on this minimal device).
+        let expect = (1u32 << BLK_F_SEG_MAX) | (1u32 << BLK_F_GEOMETRY) | (1u32 << BLK_F_BLK_SIZE)
+            | (1u32 << BLK_F_FLUSH) | (1u32 << BLK_F_TOPOLOGY);
+        assert_eq!(f, expect, "exact feature word 0");
+    }
+
+    #[test]
+    fn config_space_matches_qemu_layout() {
+        // Backing file sized to a known number of 512-byte sectors.
+        let path = std::env::temp_dir().join(format!("easyemu-vblk-cfg-{}.img", std::process::id()));
+        let f = std::fs::File::create(&path).unwrap();
+        f.set_len(4096).unwrap(); // 8 sectors
+        let d = VirtioBlkMmio::new(f, 12).unwrap();
+        let cfg = d.config_bytes();
+        // capacity at offset 0 = 8 sectors.
+        assert_eq!(u64::from_le_bytes(cfg[0..8].try_into().unwrap()), 8);
+        // size_max at 8 = 0 (not offered).
+        assert_eq!(u32::from_le_bytes(cfg[8..12].try_into().unwrap()), 0);
+        // seg_max at 12 = 126 (qemu 128-2).
+        assert_eq!(u32::from_le_bytes(cfg[12..16].try_into().unwrap()), SEG_MAX);
+        // blk_size at 20 = 512.
+        assert_eq!(u32::from_le_bytes(cfg[20..24].try_into().unwrap()), 512);
+        // physical_block_exp at 24, alignment_offset at 25, min_io at 26, opt_io at 28.
+        assert_eq!(cfg[24], PHYSICAL_BLOCK_EXP);
+        assert_eq!(cfg[25], ALIGNMENT_OFFSET);
+        assert_eq!(u16::from_le_bytes(cfg[26..28].try_into().unwrap()), MIN_IO_SIZE);
+        assert_eq!(u32::from_le_bytes(cfg[28..32].try_into().unwrap()), OPT_IO_SIZE);
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
