@@ -398,3 +398,24 @@ I/O(0x3f8/0x3f9/0x3fd)上自旋约 15000 次**(在跑用户态 serial/getty 代�
 这与 qemu 的差异无法在本 pod 用运行期对照确定:打桩 qemu 源码构建被缺 pc-bios blobs 阻塞;而静态阅读 qemu
 源码确认它在正常 AP 启动时**不调用 `KVM_SET_LAPIC`**(与 easyemu 相同)。故根因指向**宿主/嵌套 KVM 对二级
 vCPU 的中断投递**,而非 easyemu 缺少某段初始化。
+
+### qemu AP 初始化实测(upstream v9.0.0 打桩,已成功构建)
+用代理 clone upstream qemu(--depth1, roms 子模块)并打桩(`kvm_arch_put_registers` 里对 AP 做
+KVM_GET_MSRS/SREGS/VCPU_EVENTS/MP_STATE dump),成功构建并跑通 `-smp 2` split 到登录
+(`easyvm-arch login: vmuser`)。捕获的首个 full-state 同步时 AP1 状态:
+```
+AP1 MSRs: 1b(APICBASE)=fee00800 10(TSC)=... 3b=0 6e0=0 efer=0 star=0 lstar=0
+          1a0=1 2ff(MTRRdefType)=0 fe=508 48d=ff00000016
+AP1 SREGS: cs.base=ffff0000 cs.sel=f000 efer=0 cr0=60000010 apic_base=fee00800
+AP1 EVENTS: sipi=0 intr_inj=0 nmi_pend=0 flags=3d
+AP1 MPSTATE=1 (UNINITIALIZED)
+```
+即 **qemu 的 AP 在 reset 态(实模式 / MP_STATE=UNINITIALIZED),与 KVM 默认 AP reset 一致**;
+qemu 只是显式设置一遍。在 easyemu 里同样显式设置 SREGS(cs.base=0xffff0000/sel=0xf000/cr0=0x60000010/efer=0)
++ MP_STATE=UNINITIALIZED 后:仍 409(与基线相同)——说明**这不是差异点**(KVM 默认已给相同状态)。
+同理 MSR/APICBASE 也不必设置(qemu 的 MTRRdefType=0=reset 默认;我们的 E011 反而有害)。
+
+**结论**:AP 初始化(MSR/SREGS/MP_STATE/APICBASE)qemu 与 easyemu 等价,**不是 2-vCPU 卡点**。
+AP 卡点仍是:AP 进用户态串口循环、IF=0、不响应 IPI(客机 watchdog 自证),而这是运行期中断投递,
+非初始化差异。至此 qemu 源码级别的 AP 初始化对照**已完成并排除**,剩余只在对运行期 AP 中断投递的进一步
+内核级追踪或换裸机环境。
