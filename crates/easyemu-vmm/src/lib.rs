@@ -661,7 +661,7 @@ impl MicroVm {
                 0x0 => {
                     have_max = true;
                     // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
-                    e.eax = 0xd;
+                    e.eax = 0x16;
                     e.ebx = 0x756e_6547; // "Genu"
                     e.ecx = 0x6c65_746e; // "ntel"
                     e.edx = 0x4965_6e69; // "ineI"
@@ -692,6 +692,22 @@ impl MicroVm {
                     } else {
                         e.eax &= 0x0000_3fff; // keep type[4:0], level[7:5], self-init[8], fully-assoc[9], 0x3fff reserved bits 13:10; zero 31:14
                     }
+                }
+                0x15 => {
+                    // TSC/crystal clock: crystal 24 MHz, TSC = crystal * EBX/EAX. Report a valid
+                    // numerator/denominator so a guest that reads it (FreeBSD) computes a TSC rate.
+                    // MEASURED: without leaf 0x15/0x16 FreeBSD's lapic_init panics "TSC not initialized".
+                    e.eax = 2;   // denominator
+                    e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
+                    e.ecx = 24;  // nominal crystal MHz
+                    e.edx = 0;
+                }
+                0x16 => {
+                    // Processor frequency info: base = 2300 MHz (bits 15:0), max = 2300, bus = 100.
+                    e.eax = 2300;
+                    e.ebx = 2300;
+                    e.ecx = 100;
+                    e.edx = 0;
                 }
                 0x7 => {
                     if e.index == 0 {
@@ -993,6 +1009,12 @@ impl MicroVm {
                 })
             } else { None };
             match ex {
+                VcpuExit::IoOut(_a, _d) if std::env::var("EASYEMU_IOLOG").is_ok() => {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                        tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
+                    }
+                }
                 VcpuExit::IoOut(0x3f8, data) => {
                     if let Some(f) = self.serial.as_mut() {
                         let _ = f.write_all(data);
@@ -1002,6 +1024,19 @@ impl MicroVm {
                 VcpuExit::IoOut(_addr, _data) => {
                     // Most port writes are absorbed by the in-kernel PIT/PIC/serial stubs; unhandled
                     // ones are ignored (reads return 0xff via IoIn below).
+                }
+                VcpuExit::IoIn(addr, data) if std::env::var("EASYEMU_IOLOG").is_ok() => {
+                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                        tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
+                    }
+                    let v = match addr {
+                        0x3f8 => self.serial_rx.lock().unwrap().pop_front().unwrap_or(0),
+                        0x3fd => { let dr = if self.serial_rx.lock().unwrap().is_empty() {0u8} else {1}; 0x60|dr },
+                        0x3f8..=0x3ff => 0x60,
+                        _ => 0xff,
+                    };
+                    for b in data.iter_mut() { *b = v; }
                 }
                 VcpuExit::IoIn(addr, data) => {
                     // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER. MEASURED: the decompressor
@@ -1013,12 +1048,23 @@ impl MicroVm {
                             // RBR: hand over one queued input byte, or 0.
                             self.serial_rx.lock().unwrap().pop_front().unwrap_or(0)
                         }
+                        0x3fa => {
+                            // IIR: bit0=0 means "no interrupt pending", bits 7:6 = FIFO enabled bits.
+                            // MEASURED: FreeBSD's ns8250 probe loops forever if 0x3fa reads 0xff (bit0=1
+                            // forever = "interrupt pending" it can never clear). Report 0xc1 = FIFOs
+                            // enabled, no pending interrupt.
+                            0xc1
+                        }
+                        0x3fb => {
+                            // LCR: report 8N1 (0x03) so a reader sees a sane line control.
+                            0x03
+                        }
                         0x3fd => {
                             // LSR: 0x60 = THR empty + transmitter empty; bit0 (DR) set when input pending.
                             let dr = if self.serial_rx.lock().unwrap().is_empty() { 0u8 } else { 1 };
                             0x60 | dr
                         }
-                        0x3f8..=0x3ff => 0x60,
+                        0x3f8..=0x3ff => 0x00,
                         _ => 0xff,
                     };
                     for b in data.iter_mut() {
