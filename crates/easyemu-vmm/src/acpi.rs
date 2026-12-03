@@ -129,11 +129,15 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     let dsdt_tbl = table(b"DSDT", &oem_id, b"EASYEMDS", 1, &dsdt_body);
 
     // Lay out XSDT -> FADT -> MADT -> DSDT -> [MCFG].
-    // NOTE: EDK2's AcpiTableDxe (AcpiTableProtocol.c) treats an installed DSDT specially: it records
-    // it as Dsdt3 and REWRITES the FADT's Dsdt/X_Dsdt to point at its own copy. For that to work the
-    // DSDT must ALSO be visible as an installable table, so we list it in the XSDT (qemu lists all its
-    // tables the same way for the loader path). Removing it left Fadt3->Dsdt = 0 and broke FADT.
-    let n_xsdt = if ecam.is_some() { 4 } else { 3 }; // FADT, MADT, DSDT [, MCFG]
+    // The DSDT is NOT listed in the RSDT/XSDT. It is reachable ONLY through the FADT Dsdt/X_Dsdt
+    // pointer, exactly as qemu builds it (hw/i386/acpi-build.c adds FADT, MADT, ... to the RSDT but
+    // never the DSDT/FACS). MEASURED: listing the DSDT *also* in the XSDT made Linux's ACPICA install
+    // it twice; acpi_tb_load_namespace() then failed with AE_NO_ACPI_TABLES, the whole ACPI namespace
+    // (including PCI0 and its _PRT) never loaded, `pnp: PnP ACPI: found 0 devices`, and every PCI INTx
+    // device got irq 0 -> "can't derive routing for PCI INT A" -> virtio_find_vqs() returned before
+    // touching any queue ("failed to find virt queues"). EDK2's QemuFwCfgAcpiPlatform likewise reaches
+    // the DSDT via the FADT pointer, so UEFI boots are also correct with this layout.
+    let n_xsdt = if ecam.is_some() { 3 } else { 2 }; // FADT, MADT [, MCFG]  (DSDT is via FADT only)
     let xsdt_len = 36 + 8 * n_xsdt;
     let fadt_addr = TABLES_ADDR + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
@@ -161,11 +165,8 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     let mcfg_addr = dsdt_addr + dsdt_tbl.len() as u64;
     let _ = &mcfg_tbl;
 
-    // ---- XSDT: 64-bit pointers. ORDER MATTERS: EDK2's AcpiTableDxe expects the DSDT installed before
-    // the FADT ("the caller installs the tables in DSDT, FADT order") so it can point FADT->Dsdt at its
-    // own Dsdt3 copy. We therefore list DSDT first, then FADT, MADT, MCFG.
+    // ---- XSDT: 64-bit pointers to every table EXCEPT the DSDT (reached via the FADT pointer). ----
     let mut xsdt_body = Vec::new();
-    xsdt_body.extend_from_slice(&dsdt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&fadt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&madt_addr.to_le_bytes());
     if mcfg_tbl.is_some() {
@@ -474,7 +475,7 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         // DWord Memory (large item 0x87), exactly as qemu aml_dword_memory(AML_POS_DECODE,
         // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
         //   tag(0x87) len u16 LE(=23)  type(=0 memory) flags(=0x0c: min_fixed|max_fixed|pos) type_flags(=0x01 RW)
-        //   gran u16 min u32 max u32 trans u32 len u32
+        //   gran u32 min u32 max u32 trans u32 len u32
         let win_min: u32 = 0x8000_0000;
         let win_max: u32 = 0xFEBF_FFFF;
         let win_len: u32 = win_max - win_min + 1;
@@ -483,7 +484,12 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         res.push(0x00); // resource type: memory range
         res.push(0x0C); // general flags: min_fixed(0x04)|max_fixed(0x08)|pos_decode(0x00)
         res.push(0x01); // type-specific flags: read/write (bit0), non-cacheable (bit1=0)
-        res.extend_from_slice(&0u16.to_le_bytes()); // granularity
+        // MEASURED: the DWord Memory descriptor's granularity is a UINT32 (4 bytes), not UINT16. Emitting
+        // only 2 bytes made the descriptor 21 bytes while its length field said 23, so ACPICA consumed 2
+        // bytes of the following WordIO descriptor and `_CRS` parsing failed with error -5
+        // ("failed to parse _CRS method" / "no secondary bus range in _CRS"), leaving the root bus with
+        // no bus-number window and no usable INTx routing.
+        res.extend_from_slice(&0u32.to_le_bytes()); // granularity (UINT32)
         res.extend_from_slice(&win_min.to_le_bytes());
         res.extend_from_slice(&win_max.to_le_bytes());
         res.extend_from_slice(&0u32.to_le_bytes()); // translation
@@ -507,9 +513,15 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     // "Bus 0000:00 not present in PCI namespace", and the NVMe probe failed with -EINVAL.
     let mut crs = Vec::new();
     crs.push(0x11); // BufferOp
-    let pkg_len = res.len() + 2; // BytePrefix(0x0A) + size byte + resource bytes
-    assert!(pkg_len + 1 < 0x3F, "PCI _CRS PkgLength too big for 1-byte encoding");
-    crs.push(pkg_len as u8);
+    // PkgLength counts the PkgLength bytes THEMSELVES plus everything after them. Bytes after the
+    // PkgLength field here are: BytePrefix(0x0A) + size byte + resource bytes = res.len() + 2. Use the
+    // shared encoder (which adds its own length bytes) instead of hand-packing a single byte.
+    // MEASURED: hand-packing `res.len()+2` as the raw PkgLength byte made the package one byte SHORT,
+    // so the trailing EndTag 0x00 fell outside the Buffer and was parsed as a stray AML `Zero` term
+    // right before _PRT. That corrupted ACPICA namespace loading, `_PRT` was never registered, and
+    // Linux logged "can't derive routing for PCI INT A" / "PCI INT A: no GSI" for every PCI INTx
+    // device (virtio-gpu then failed virtio_find_vqs with no IRQ: "failed to find virt queues").
+    crs.extend_from_slice(&aml_pkg_length(res.len() + 2));
     crs.push(0x0A);              // BytePrefix: the buffer size is one byte
     crs.push(res.len() as u8);   // buffer size
     crs.extend_from_slice(&res);
@@ -983,4 +995,23 @@ mod loader_dump {
     }
 }
 
+
+
+
+
+#[cfg(test)]
+mod tmpdump3 {
+    #[test]
+    fn dump_pci_dsdt3() {
+        let a = super::build_with_pci(1, 0, &[], Some(super::Ecam{base:0xB000_0000,bus_end:0xff}), Some(0x608), &[(2,0,15),(3,0,16),(4,0,17)]);
+        let t = &a.tables; let mut off = 0;
+        while off + 36 <= t.len() {
+            let sig = String::from_utf8_lossy(&t[off..off+4]).to_string();
+            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            std::fs::write(format!("/tmp/d3-{}.aml",sig.trim()), &t[off..off+len]).unwrap();
+            off += len;
+        }
+        std::fs::write("/tmp/d3-rsdt.bin", &a.rsdp).unwrap();
+    }
+}
 

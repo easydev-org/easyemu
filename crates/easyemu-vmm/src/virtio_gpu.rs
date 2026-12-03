@@ -370,12 +370,23 @@ impl GpuCore {
     }
 
     fn read_cmd(&self, mem: &GuestMemoryMmap, chain: &[Desc]) -> Vec<u8> {
-        let first = match chain.iter().find(|d| d.flags & VIRTQ_DESC_F_WRITE == 0) {
-            Some(d) => d,
-            None => return Vec::new(),
-        };
-        let mut buf = vec![0u8; first.len as usize];
-        let _ = mem.read_slice(&mut buf, GuestAddress(first.addr));
+        // The device-readable part of a virtio-gpu control chain can span MULTIPLE descriptors: the
+        // fixed-size command header (24 bytes) is in the first one, and variable-length payloads such
+        // as the RESOURCE_ATTACH_BACKING mem_entry array are in following read-only descriptors.
+        // MEASURED: reading only the first descriptor made ATTACH_BACKING see nr=BACKING entries but a
+        // 32-byte buffer (header + rid + nr, no mem_entries), so the backing list stayed empty, every
+        // TRANSFER_TO_HOST_2D copied 0 bytes, and the composed framebuffer was all-zero (black VNC).
+        let mut buf = Vec::new();
+        for d in chain {
+            if d.flags & VIRTQ_DESC_F_WRITE != 0 {
+                continue; // stop at the device-writable (response) descriptor
+            }
+            let mut chunk = vec![0u8; d.len as usize];
+            if mem.read_slice(&mut chunk, GuestAddress(d.addr)).is_err() {
+                break;
+            }
+            buf.extend_from_slice(&chunk);
+        }
         buf
     }
 
@@ -385,6 +396,9 @@ impl GpuCore {
             return None;
         }
         let typ = u32::from_le_bytes(cmd[0..4].try_into().unwrap());
+        if std::env::var("EASYEMU_GPUDBG").is_ok() {
+            tracing::info!(typ = format!("{:#x}", typ), len = cmd.len(), "gpu cmd");
+        }
         let mut resp = vec![0u8; 24];
         let ok_type: u32 = match typ {
             CMD_GET_DISPLAY_INFO => RESP_OK_DISPLAY_INFO,
@@ -462,6 +476,10 @@ impl GpuCore {
                     let rid = u32::from_le_bytes(cmd[48..52].try_into().unwrap());
                     if let Some(r) = self.resources.get_mut(&rid) {
                         copy_backing_to_pixels(mem, r);
+                        if std::env::var("EASYEMU_GPUDBG").is_ok() {
+                            let nz = r.pixels.iter().filter(|&&b| b != 0).count();
+                            tracing::info!(rid, w = r.width, h = r.height, backing = r.backing.len(), nz, "gpu xfer");
+                        }
                         RESP_OK_NODATA
                     } else {
                         RESP_ERR_INVALID_RESOURCE_ID
