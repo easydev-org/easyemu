@@ -170,6 +170,42 @@ impl MicroVm {
                 pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
                 vm.create_pit2(pit).map_err(|e| VmmError::Kvm(e.to_string()))?;
             }
+            // = GSI ROUTING: THE MISSING PIECE (QEMU's kvm_pc_setup_irq_routing) ==================
+            // MEASURED against reference QEMU (strace of a working microvm): QEMU calls
+            // KVM_SET_GSI_ROUTING right after KVM_CREATE_IRQCHIP, BEFORE creating the vCPU. We never
+            // did - so the in-kernel IOAPIC had NO routes and every GSI (the PIT timer, virtio, the
+            // serial) was dropped: the vCPU parked in HLT and systemd froze at coldplug.
+            // The exact table (hw/i386/kvm/ioapic.c):
+            //   GSI 0..=7 except 2 -> PIC_MASTER(0), pin i
+            //   GSI 8..=15         -> PIC_SLAVE(1),  pin i-8
+            //   GSI 0             -> IOAPIC(2), pin 2   (the ISA IRQ0 override lands on IOAPIC pin 2)
+            //   GSI (1..=23) except 0 and 2 -> IOAPIC(2), pin i
+            //   GSI 2 is intentionally skipped (it is the override *target*, carried by GSI 0).
+            {
+                const PIC_MASTER: u32 = 0;
+                const PIC_SLAVE: u32 = 1;
+                const IOAPIC: u32 = 2;
+                let mut routes: Vec<(u32, u32, u32)> = Vec::new(); // (gsi, irqchip, pin)
+                for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
+                for i in 8..16u32 { routes.push((i, PIC_SLAVE, i - 8)); }
+                for i in 0..24u32 {
+                    if i == 0 { routes.push((i, IOAPIC, 2)); }
+                    else if i != 2 { routes.push((i, IOAPIC, i)); }
+                }
+                let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+                for (slot, &(gsi, irqchip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
+                    slot.gsi = gsi;
+                    slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+                    slot.flags = 0;
+                    slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                        irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip, pin },
+                    };
+                }
+                vm.set_gsi_routing(&routing)
+                    .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
+                tracing::info!(count = routes.len(), "GSI routing installed (PIC master/slave + IOAPIC)");
+            }
         }
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
@@ -362,6 +398,8 @@ impl MicroVm {
         const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
         const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
         let entries = cpuid.as_mut_slice();
+        let raw_cpuid = std::env::var("EASYEMU_RAW_CPUID").is_ok();
+        if !raw_cpuid {
         let mut have_sig = false;
         for e in entries.iter_mut() {
             // CPUID leaf 1 ECX bit 31 = "hypervisor present". Without it the Linux guest does not
@@ -398,10 +436,9 @@ impl MicroVm {
             }
         }
         if !have_sig {
-            // If the host cpuid did not list the KVM leaves at all, add both. (FamStructWrapper has no
-            // push here, so this path only warns; supported_cpuid almost always includes them.)
             tracing::warn!("KVM signature CPUID leaf missing; kvm-clock may not arm");
         }
+        } // end !raw_cpuid
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // = CONFIGURE THE LAPIC LINT PINS (Firecracker's `set_lint`) ==========================
@@ -463,26 +500,6 @@ impl MicroVm {
             }
         }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
-        // COM1 RX background injector: while input is queued for the guest, raise ISA IRQ4 (GSI4) so
-        // the serial tty reads RBR. A thread + dup'd VM fd, because the main loop is in KVM_RUN.
-        {
-            use std::os::unix::io::AsRawFd;
-            let dupfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
-            let rx = self.serial_rx.clone();
-            if dupfd >= 0 {
-                std::thread::spawn(move || {
-                    const KVM_IRQ_LINE: libc::c_ulong = 0x4008_AE67;
-                    let mut gl: [u32; 2] = [4, 0];
-                    loop {
-                        let pend = !rx.lock().unwrap().is_empty();
-                        gl[1] = if pend { 1 } else { 0 };
-                        unsafe { libc::ioctl(dupfd, KVM_IRQ_LINE, gl.as_mut_ptr()) };
-                        std::thread::sleep(std::time::Duration::from_millis(5));
-                    }
-                });
-            }
-        }
-
         loop {
             match vcpu.run()? {
                 VcpuExit::IoOut(0x3f8, data) => {
