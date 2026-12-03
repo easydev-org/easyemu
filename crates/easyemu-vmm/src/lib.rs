@@ -76,6 +76,8 @@ pub struct MicroVm {
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
+    /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
+    serial_path_for_tick: Option<String>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
 }
@@ -169,42 +171,6 @@ impl MicroVm {
                 let mut pit = kvm_bindings::kvm_pit_config::default();
                 pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
                 vm.create_pit2(pit).map_err(|e| VmmError::Kvm(e.to_string()))?;
-            }
-            // = GSI ROUTING: THE MISSING PIECE (QEMU's kvm_pc_setup_irq_routing) ==================
-            // MEASURED against reference QEMU (strace of a working microvm): QEMU calls
-            // KVM_SET_GSI_ROUTING right after KVM_CREATE_IRQCHIP, BEFORE creating the vCPU. We never
-            // did - so the in-kernel IOAPIC had NO routes and every GSI (the PIT timer, virtio, the
-            // serial) was dropped: the vCPU parked in HLT and systemd froze at coldplug.
-            // The exact table (hw/i386/kvm/ioapic.c):
-            //   GSI 0..=7 except 2 -> PIC_MASTER(0), pin i
-            //   GSI 8..=15         -> PIC_SLAVE(1),  pin i-8
-            //   GSI 0             -> IOAPIC(2), pin 2   (the ISA IRQ0 override lands on IOAPIC pin 2)
-            //   GSI (1..=23) except 0 and 2 -> IOAPIC(2), pin i
-            //   GSI 2 is intentionally skipped (it is the override *target*, carried by GSI 0).
-            {
-                const PIC_MASTER: u32 = 0;
-                const PIC_SLAVE: u32 = 1;
-                const IOAPIC: u32 = 2;
-                let mut routes: Vec<(u32, u32, u32)> = Vec::new(); // (gsi, irqchip, pin)
-                for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
-                for i in 8..16u32 { routes.push((i, PIC_SLAVE, i - 8)); }
-                for i in 0..24u32 {
-                    if i == 0 { routes.push((i, IOAPIC, 2)); }
-                    else if i != 2 { routes.push((i, IOAPIC, i)); }
-                }
-                let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
-                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
-                for (slot, &(gsi, irqchip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
-                    slot.gsi = gsi;
-                    slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
-                    slot.flags = 0;
-                    slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
-                        irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip, pin },
-                    };
-                }
-                vm.set_gsi_routing(&routing)
-                    .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
-                tracing::info!(count = routes.len(), "GSI routing installed (PIC master/slave + IOAPIC)");
             }
         }
         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -305,7 +271,8 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx })
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx,
+            serial_path_for_tick: config.serial_log.clone() })
     }
 
     fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
@@ -500,6 +467,38 @@ impl MicroVm {
             }
         }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
+        // = PACED PIT TICK (qemu does this from userspace; 38k KVM_IRQ_LINE_STATUS per boot) =====
+        // We must NOT pulse IRQ0 from t=0 (the guest has no IDT yet and triple-faults). qemu's PIT
+        // model only pulses once the guest programs the PIT, i.e. after early boot. So we wait until
+        // the guest has reached systemd (console contains "systemd"), THEN pulse GSI0 at ~1kHz. Pure
+        // KVM: an IRQ delivered through the in-kernel IOAPIC.
+        {
+            use std::os::unix::io::AsRawFd;
+            let dupfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
+            if let Some(cpath) = self.serial_path_for_tick.clone() {
+                if dupfd >= 0 {
+                    std::thread::spawn(move || {
+                        const KVM_IRQ_LINE_STATUS: libc::c_ulong = 0xC008_AE67;
+                        // wait until systemd is up
+                        loop {
+                            if let Ok(t) = std::fs::read_to_string(&cpath) {
+                                if t.contains("systemd") || t.contains("Coldplug") { break; }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
+                        }
+                        let mut gl: [u32; 2] = [0, 0];
+                        loop {
+                            gl[0] = 0; gl[1] = 1;
+                            unsafe { libc::ioctl(dupfd, KVM_IRQ_LINE_STATUS, gl.as_mut_ptr()) };
+                            std::thread::sleep(std::time::Duration::from_micros(300));
+                            gl[1] = 0;
+                            unsafe { libc::ioctl(dupfd, KVM_IRQ_LINE_STATUS, gl.as_mut_ptr()) };
+                            std::thread::sleep(std::time::Duration::from_micros(700));
+                        }
+                    });
+                }
+            }
+        }
         loop {
             match vcpu.run()? {
                 VcpuExit::IoOut(0x3f8, data) => {
