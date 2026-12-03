@@ -17,6 +17,8 @@
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
 pub mod mptable;
+pub mod ahci;
+pub mod nvme;
 pub mod pci;
 pub mod virtio_pci_blk;
 /// The guest memory type used throughout the device models.
@@ -377,6 +379,16 @@ impl MicroVm {
                 let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
                 br.add(0, 2, 0, Box::new(dev));
+            }
+            if std::env::var("EASYEMU_AHCI").is_ok() {
+                br.add(0, 3, 0, Box::new(ahci::Ahci::new(16)));
+            }
+            if std::env::var("EASYEMU_NVME").is_ok() {
+                let file = std::fs::OpenOptions::new().read(true).write(true)
+                    .open("/disks/nvme.raw")
+                    .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw: {e}")))?;
+                let dev = nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
+                br.add(0, 4, 0, Box::new(dev));
             }
             pci_bridge = Some(br);
         }
