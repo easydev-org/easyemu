@@ -17,6 +17,7 @@
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
 pub mod mptable;
+pub mod uart8250;
 pub mod virtio_blk;
 
 use std::io::Write;
@@ -107,6 +108,8 @@ pub struct MicroVm {
     kernel_format: KernelFormat,
     /// The RIP the vCPU must start at (bzImage 64-bit entry, or the PVH 32-bit entry).
     entry_rip: u64,
+    /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
+    uart: uart8250::Uart8250,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -461,7 +464,7 @@ impl MicroVm {
         }
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None,
-            kernel_format, entry_rip })
+            kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -653,9 +656,30 @@ impl MicroVm {
         let mut have_max = false;
         let mut have_ext_max = false;
         let tsc_deadline = TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed);
+        // = MODEL BOUNDS + HOST-LEAK GUARD ====================================================
+        // A Skylake-Client implements basic leaves up to 0x16 and extended leaves up to 0x80000008.
+        // The KVM "supported CPUID" set mirrors the HOST, which may expose leaves ABOVE these bounds
+        // (a newer host CPU). Passing such a leaf through would advertise a feature this model does
+        // not claim - exactly how the LA57 (leaf 7 ECX bit16) leak happened. So any leaf outside the
+        // declared bounds is zeroed, except the KVM hypervisor range 0x40000000..0x400000FF (kvm-clock
+        // and friends) which KVM owns. This makes "the model is a closed set" an invariant.
+        const MAX_BASIC_LEAF: u32 = 0x16;
+        const MAX_EXT_LEAF: u32 = 0x8000_0008;
+        // NOTE: leaf 0xD (XSAVE) is intentionally NOT overridden - it describes the vCPU's real FPU
+        // state layout and must stay exactly consistent with the XSAVE area KVM actually uses. MEASURED:
+        // hand-writing 0xD (EBX=0x340) caused Linux "XSAVE consistency problem: size 576 != 832" and
+        // disabled XSAVE (which broke root-mount). KVM's supported-CPUID 0xD is self-consistent, so we
+        // pass it through untouched; the leaf-7 feature mask still bounds which states a guest may use.
+        let is_hv_leaf = |f: u32| (0x4000_0000..=0x4000_00FF).contains(&f);
         for e in entries.iter_mut() {
-            if e.index != 0 || e.function >= 0x8000_0000 {
-                // Extended leaves handled below; ignore non-zero subleaves of basic leaves here.
+            let f = e.function;
+            if !is_hv_leaf(f) && ((f > MAX_BASIC_LEAF && f < 0x8000_0000) || f > MAX_EXT_LEAF) {
+                if e.eax | e.ebx | e.ecx | e.edx != 0 {
+                    tracing::warn!(leaf = format!("{:#x}", f),
+                        "zeroing CPUID leaf above the Skylake model bounds (host leak guard)");
+                }
+                e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                continue;
             }
             match e.function {
                 0x0 => {
@@ -710,6 +734,11 @@ impl MicroVm {
                     e.edx = 0;
                 }
                 0x7 => {
+                    if e.index != 0 {
+                        // Subleaves 1+ (SGX, etc.) are not part of this model; zero them.
+                        e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                        continue;
+                    }
                     if e.index == 0 {
                         // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's.
                         e.ebx &= 0x001c_07a9;
@@ -1015,15 +1044,25 @@ impl MicroVm {
                         tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
                     }
                 }
-                VcpuExit::IoOut(0x3f8, data) => {
-                    if let Some(f) = self.serial.as_mut() {
-                        let _ = f.write_all(data);
-                        let _ = f.flush();
+                VcpuExit::IoOut(addr, data) => {
+                    // Route COM1 (0x3F8..0x3FF) through the full 16550A model. A write to THR is the
+                    // console output; every other register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so
+                    // a driver that reads it back sees a consistent chip.
+                    if let Some(off) = uart8250::port_offset(addr) {
+                        for &b in data {
+                            let is_thr = self.uart.write(off, b);
+                            if is_thr {
+                                if let Some(f) = self.serial.as_mut() {
+                                    let _ = f.write_all(&[b]);
+                                    let _ = f.flush();
+                                }
+                            }
+                        }
+                    } else {
+                        // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
+                        // legacy ones); we only warn, throttled, so a silent model gap is visible.
+                        warn_unmodeled_io("out", addr);
                     }
-                }
-                VcpuExit::IoOut(_addr, _data) => {
-                    // Most port writes are absorbed by the in-kernel PIT/PIC/serial stubs; unhandled
-                    // ones are ignored (reads return 0xff via IoIn below).
                 }
                 VcpuExit::IoIn(addr, data) if std::env::var("EASYEMU_IOLOG").is_ok() => {
                     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -1039,36 +1078,26 @@ impl MicroVm {
                     for b in data.iter_mut() { *b = v; }
                 }
                 VcpuExit::IoIn(addr, data) => {
-                    // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER. MEASURED: the decompressor
-                    // polled port 0x1021 two million times because we returned nothing. A minimal
-                    // 8250 UART answers "transmitter empty" so its putc makes progress; every other
-                    // port reads 0xFF (nothing there), which is the honest value of an absent device.
-                    let v = match addr {
-                        0x3f8 => {
-                            // RBR: hand over one queued input byte, or 0.
+                    // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
+                    // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
+                    // returns 0xFF ("nothing there") - the honest value of an absent device - and we
+                    // warn (throttled) so a model gap is observable instead of a silent stall.
+                    if let Some(off) = uart8250::port_offset(addr) {
+                        let input_ready = !self.serial_rx.lock().unwrap().is_empty();
+                        let r = self.uart.read(off, input_ready);
+                        let v = if r.is_rbr {
                             self.serial_rx.lock().unwrap().pop_front().unwrap_or(0)
+                        } else {
+                            r.value
+                        };
+                        for b in data.iter_mut() {
+                            *b = v;
                         }
-                        0x3fa => {
-                            // IIR: bit0=0 means "no interrupt pending", bits 7:6 = FIFO enabled bits.
-                            // MEASURED: FreeBSD's ns8250 probe loops forever if 0x3fa reads 0xff (bit0=1
-                            // forever = "interrupt pending" it can never clear). Report 0xc1 = FIFOs
-                            // enabled, no pending interrupt.
-                            0xc1
+                    } else {
+                        warn_unmodeled_io("in", addr);
+                        for b in data.iter_mut() {
+                            *b = 0xff;
                         }
-                        0x3fb => {
-                            // LCR: report 8N1 (0x03) so a reader sees a sane line control.
-                            0x03
-                        }
-                        0x3fd => {
-                            // LSR: 0x60 = THR empty + transmitter empty; bit0 (DR) set when input pending.
-                            let dr = if self.serial_rx.lock().unwrap().is_empty() { 0u8 } else { 1 };
-                            0x60 | dr
-                        }
-                        0x3f8..=0x3ff => 0x00,
-                        _ => 0xff,
-                    };
-                    for b in data.iter_mut() {
-                        *b = v;
                     }
                 }
                 VcpuExit::MmioRead(addr, data) => {
@@ -1187,6 +1216,20 @@ impl MicroVm {
                 }
             }
         }
+    }
+}
+
+/// Throttled warning for an I/O port we do not model. Keeps each distinct (dir, port) to a handful
+/// of log lines so a real model gap is visible without flooding the console.
+fn warn_unmodeled_io(dir: &str, port: u16) {
+    use std::collections::HashSet;
+    use std::sync::Mutex;
+    use std::sync::OnceLock;
+    static SEEN: OnceLock<Mutex<HashSet<(String, u16)>>> = OnceLock::new();
+    let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut g = set.lock().unwrap();
+    if g.len() < 64 && g.insert((dir.to_string(), port)) {
+        tracing::warn!(dir, port = format!("{:#x}", port), "unmodeled I/O port access");
     }
 }
 
