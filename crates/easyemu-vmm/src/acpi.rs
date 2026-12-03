@@ -61,10 +61,10 @@ pub struct Ecam {
 }
 
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
-    build_with_pci(ncpus, ioapic_gsi_base, mmio, None)
+    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None)
 }
 
-pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>) -> BuiltAcpi {
+pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
@@ -136,7 +136,7 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     let madt_len = madt_tbl.len() as u64;
     let dsdt_addr = madt_addr + madt_len;
 
-    let fadt_tbl = build_fadt(&oem_id, dsdt_addr as u32);
+    let fadt_tbl = build_fadt(&oem_id, dsdt_addr as u32, pm_tmr);
 
     // ---- MCFG (PCI ECAM), if a PCI host bridge is present ----
     let mcfg_tbl: Option<Vec<u8>> = ecam.as_ref().map(|e| {
@@ -182,7 +182,7 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
 /// FADT: a hardware-reduced table. The FADT is 276 bytes total (36 header + 240 body) in ACPI 6.x;
 /// the DSDT address is at table offset 40 (0x28) and the Flags at 0x70. We zero everything else, which
 /// is correct for hardware-reduced ACPI (the PM blocks are ignored).
-fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32) -> Vec<u8> {
+fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> {
     let mut b = vec![0u8; 240]; // body
     // DSDT (32-bit) at table offset 40, AND X_DSDT (64-bit) at table offset 0x8C. MEASURED: an ACPI 6.x
     // FADT makes the kernel prefer X_DSDT; leaving it 0 while only DSDT is set meant the DSDT was never
@@ -191,8 +191,30 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32) -> Vec<u8> {
     let x_dsdt_off = 0x8C - 36;
     b[x_dsdt_off..x_dsdt_off + 8].copy_from_slice(&(dsdt_addr as u64).to_le_bytes());
     let flags_off = 0x70 - 36; // table offset 0x70 -> body offset 0x4C
-    let hw_reduced: u32 = 1 << 20; // HW_REDUCED_ACPI
-    b[flags_off..flags_off + 4].copy_from_slice(&hw_reduced.to_le_bytes());
+    match pm_tmr {
+        // The `pc` machine: a FULL (non hardware-reduced) ACPI with a PM timer at `pm_tmr`. OVMF's
+        // AcpiTimerLib reads PM_TMR_BLK for its microsecond delay; with HW_REDUCED (PM_TMR_BLK=0) OVMF
+        // fell back to reading port 0 and hung. Provide PM1a_EVT/CNT and PM_TMR so it has a real clock.
+        Some(port) => {
+            // PM1a_EVT_BLK (table 0x38), PM1a_CNT_BLK (0x40), PM_TMR_BLK (0x4C), GPE0_BLK (0x5C).
+            b[0x38 - 36..0x3C - 36].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a_EVT
+            b[0x40 - 36..0x44 - 36].copy_from_slice(&0x604u32.to_le_bytes()); // PM1a_CNT
+            b[0x4C - 36..0x50 - 36].copy_from_slice(&(port as u32).to_le_bytes()); // PM_TMR
+            b[0x5C - 36..0x60 - 36].copy_from_slice(&0x620u32.to_le_bytes());       // GPE0
+            // Lengths: PM1_EVT_LEN 4, PM1_CNT_LEN 2, PM_TMR_LEN 4, GPE0_LEN 4 (table 0x88..0x8C).
+            b[0x88 - 36] = 4;
+            b[0x89 - 36] = 2;
+            b[0x8B - 36] = 4;
+            b[0x8C - 36] = 4;
+            // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0).
+            let flags: u32 = 1 << 0;
+            b[flags_off..flags_off + 4].copy_from_slice(&flags.to_le_bytes());
+        }
+        None => {
+            let hw_reduced: u32 = 1 << 20; // HW_REDUCED_ACPI
+            b[flags_off..flags_off + 4].copy_from_slice(&hw_reduced.to_le_bytes());
+        }
+    }
     table(b"FACP", oem_id, b"EASYEMFT", 6, &b)
 }
 
@@ -561,7 +583,7 @@ mod tests {
     #[test]
     fn dump_pci_dsdt() {
         let a = build_with_pci(1, 0, &[MmioDev{uid:0,addr:0xFEB0_0E00,len:0x200,gsi:12}],
-            Some(Ecam{base:0xB000_0000, bus_end:0}));
+            Some(Ecam{base:0xB000_0000, bus_end:0}), None);
         let t=&a.tables; let mut off=0;
         while off+36<=t.len(){ let sig=&t[off..off+4];
             let len=u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;

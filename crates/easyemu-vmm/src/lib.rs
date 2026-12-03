@@ -435,7 +435,7 @@ impl MicroVm {
             let ecam = if pci_bridge.is_some() {
                 Some(acpi::Ecam { base: PCI_ECAM_ADDR, bus_end: 0 })
             } else { None };
-            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam);
+            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam, None);
             mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
             mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
@@ -633,15 +633,14 @@ impl MicroVm {
         // the disk. We place tables as for microvm but with the ECAM window.
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         let _ = &mut mmio_devs;
-        if std::env::var("EASYEMU_ACPI").ok().as_deref() != Some("0") {
-            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
-                Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0 }));
-            // ACPI tables must live in low RAM (below 1 MiB) as usual; write into `mem`.
-            mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
-            mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
-                .map_err(|e| VmmError::Memory(e.to_string()))?;
-        }
+        // Build ACPI once; OVMF reads it from fw_cfg (etc/acpi/tables + etc/acpi/rsdp), Linux/microvm
+        // would scan the RSDP in RAM. We do both: place in RAM AND expose via fw_cfg.
+        let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
+            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0 }), Some(0x608));
+        mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
 
         // fw_cfg: OVMF's boot inputs. e820: low 640K RAM, 1MiB..top-of-RAM as RAM, ACPI area reserved,
         // and the top-of-4GiB firmware region reserved.
@@ -653,6 +652,24 @@ impl MicroVm {
             (0xE000_0000, 0x0100_0000, 2),                     // ECAM reserved
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
         ]);
+        // OVMF locates ACPI through fw_cfg: "etc/acpi/tables" is a u16 LE count of tables followed by
+        // all the tables concatenated; "etc/acpi/rsdp" is the 36-byte RSDP.
+        {
+            let mut t = Vec::with_capacity(2 + acpi.tables.len());
+            // count the tables in the blob (walk by Length).
+            let mut n: u16 = 0;
+            let mut off = 0usize;
+            while off + 36 <= acpi.tables.len() {
+                let len = u32::from_le_bytes([acpi.tables[off+4], acpi.tables[off+5], acpi.tables[off+6], acpi.tables[off+7]]) as usize;
+                if len < 36 { break; }
+                n += 1;
+                off += len;
+            }
+            t.extend_from_slice(&n.to_le_bytes());
+            t.extend_from_slice(&acpi.tables);
+            fwc.add_file("etc/acpi/tables", t);
+            fwc.add_file("etc/acpi/rsdp", acpi.rsdp.clone());
+        }
         let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
 
@@ -1170,10 +1187,11 @@ impl MicroVm {
                     // = CMOS/RTC index (0x70) / data (0x71) =================================
                     if addr == 0x70 { if let Some(&b) = data.first() { self.cmos.write_index(b); } continue; }
                     if addr == 0x71 { if let Some(&b) = data.first() { self.cmos.write_data(b); } continue; }
-                    // = fw_cfg selector port (0x510): big-endian 16-bit key ==================
+                    // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
+                    // little-endian (LSB first). Parse LE, not BE. ==========================
                     if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
                         let mut v = 0u16;
-                        for &b in data.iter().take(2) { v = (v << 8) | b as u16; }
+                        for (i, &b) in data.iter().take(2).enumerate() { v |= (b as u16) << (8 * i); }
                         self.fw_cfg.as_mut().unwrap().write_selector(v);
                         continue;
                     }
@@ -1241,8 +1259,29 @@ impl MicroVm {
                             tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
                         }
                     }
+                    // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
+                    if addr == 0x608 {
+                        use std::sync::OnceLock;
+                        static START: OnceLock<std::time::Instant> = OnceLock::new();
+                        let t0 = START.get_or_init(std::time::Instant::now);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        // PM timer counts at 3.579545 MHz = 3579545 ticks/s.
+                        let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
+                        let bytes = ticks.to_le_bytes();
+                        for (i, b) in data.iter_mut().enumerate() { *b = bytes.get(i).copied().unwrap_or(0); }
+                        continue;
+                    }
                     // = ISA DMA controller (8237) read =====================================
                     if dma::Dma8237::owns(addr) {
+                        // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
+                        // port twice and needs the two reads to differ. Return a free-running counter
+                        // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
+                        if addr == 0x0 && std::env::var("EASYEMU_DMA_COUNTER").is_ok() {
+                            static CTR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                            let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            for b in data.iter_mut() { *b = v; }
+                            continue;
+                        }
                         let v = self.dma.read(addr);
                         for b in data.iter_mut() { *b = v; }
                         continue;
