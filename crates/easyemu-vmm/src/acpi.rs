@@ -364,7 +364,10 @@ mod tests {
     fn dump_all_tables_for_iasl() {
         // Write each generated table to a separate file so `iasl -d` can disassemble it and the
         // key MADT/FADT/DSDT fields can be diffed against a qemu microvm reference by eye/CI.
-        let a = build(1, 0, &[MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 }]);
+        let a = build(1, 0, &[
+            MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 },
+            MmioDev { uid: 1, addr: 0xFEB0_1000, len: 0x200, gsi: 13 },
+        ]);
         let t = &a.tables; let mut off = 0;
         while off + 36 <= t.len() {
             let sig = String::from_utf8_lossy(&t[off..off+4]).to_string();

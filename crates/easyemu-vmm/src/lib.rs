@@ -19,6 +19,7 @@ pub mod acpi;
 pub mod mptable;
 pub mod uart8250;
 pub mod virtio_blk;
+pub mod virtio_net;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -28,6 +29,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use easyemu_config::{MachineConfig, MachineKind};
 use virtio_blk::VirtioBlkMmio;
+use virtio_net::VirtioNetMmio;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
 const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
@@ -56,6 +58,9 @@ const E820_RESERVED: u32 = 2;
 const VIRTIO_MMIO_ADDR: u64 = 0xFEB0_0E00;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
 const VIRTIO_GSI: u32 = 12;
+// Second virtio-mmio transport for the NIC (next 0x200 slot), own GSI.
+const VIRTIO_NET_ADDR: u64 = 0xFEB0_1000;
+const VIRTIO_NET_GSI: u32 = 13;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -98,10 +103,13 @@ pub struct MicroVm {
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
+    /// virtio-net over a second virtio-mmio transport, if config.net is set.
+    net: Option<VirtioNetMmio>,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
     serial_path_for_tick: Option<String>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
     blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// Which boot protocol the loaded kernel uses; the run loop picks the entry point accordingly.
@@ -336,6 +344,14 @@ impl MicroVm {
                 uid: 0, addr: VIRTIO_MMIO_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_GSI,
             });
         }
+        // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
+        let mut net: Option<VirtioNetMmio> = None;
+        if config.net.is_some() {
+            net = Some(VirtioNetMmio::new(VIRTIO_NET_GSI));
+            mmio_devs.push(acpi::MmioDev {
+                uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_NET_GSI,
+            });
+        }
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if std::env::var("EASYEMU_ACPI").ok().as_deref() != Some("0") {
             let acpi = acpi::build(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs);
@@ -462,8 +478,8 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, net, serial_rx,
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
 
@@ -751,6 +767,12 @@ impl MicroVm {
             if let Some(vfd) = mk(VIRTIO_GSI) {
                 self.blk_irqfd = Some(vfd);
             }
+            // virtio-net completion on its own GSI (only when a NIC is configured).
+            if self.net.is_some() {
+                if let Some(vfd) = mk(VIRTIO_NET_GSI) {
+                    self.net_irqfd = Some(vfd);
+                }
+            }
         }
         // = LAPIC WATCHDOG (diagnostic) =====================================================
         // After 3s of wall clock, read the guest's real in-kernel LAPIC state from a dup'd vCPU fd
@@ -950,13 +972,17 @@ impl MicroVm {
                     if std::env::var("EASYEMU_MMIO_ALL").is_ok() {
                         tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
                     }
-                    let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                    if std::env::var("EASYEMU_MMIO_LOG").is_ok() && off < VIRTIO_MMIO_LEN {
-                        tracing::info!(off = format!("{:#x}", off), "MMIO READ");
-                    }
-                    if off < VIRTIO_MMIO_LEN {
+                    let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+                    let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                        self.net.as_ref().unwrap().read(net_off, data);
+                        if std::env::var("EASYEMU_NETDBG").is_ok() {
+                            tracing::info!(off = format!("{:#x}", net_off),
+                                val = format!("{:#x}", data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32)), "NET RD");
+                        }
+                    } else if blk_off < VIRTIO_MMIO_LEN {
                         if let Some(blk) = self.blk.as_ref() {
-                            blk.read(off, data);
+                            blk.read(blk_off, data);
                         } else {
                             for b in data.iter_mut() { *b = 0; }
                         }
@@ -965,23 +991,12 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::MmioWrite(addr, data) => {
-                    let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                    if std::env::var("EASYEMU_MMIO_LOG").is_ok() && off < VIRTIO_MMIO_LEN {
-                        let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { 0 };
-                        tracing::info!(off = format!("{:#x}", off), val = format!("{:#x}", v), "MMIO WRITE");
-                    }
-                    if off < VIRTIO_MMIO_LEN {
-                        let kick = match self.blk.as_mut() {
-                            Some(blk) => blk.write(off, data, &self.memory),
-                            None => false,
-                        };
-                        if off == 0x050 && kick { tracing::info!("QUEUE_NOTIFY kick"); }
-                        if off == 0x030 { tracing::info!(?data, "QUEUE_SEL write"); }
-                        // LEVEL-TRIGGERED IRQ. MEASURED: a pulse (assert then immediately deassert)
-                        // is missed for a level device, so udev's blocking IO waits forever. We keep
-                        // the line asserted while the device has an unacknowledged completion, and
-                        // lower it only when the guest writes INTERRUPT_ACK (device sets `deassert`).
-                        let _ = kick;
+                    let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+                    let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                        self.net.as_mut().unwrap().write(net_off, data, &self.memory);
+                    } else if blk_off < VIRTIO_MMIO_LEN {
+                        self.blk.as_mut().map(|b| b.write(blk_off, data, &self.memory));
                     }
                 }
                 VcpuExit::Shutdown => {
@@ -1059,6 +1074,13 @@ impl MicroVm {
                     let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
                 } else if blk.irq_pending {
                     let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
+                }
+            }
+            if let Some(net) = self.net.as_mut() {
+                if std::mem::take(&mut net.deassert) {
+                    let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, false);
+                } else if net.irq_pending {
+                    let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, true);
                 }
             }
         }
