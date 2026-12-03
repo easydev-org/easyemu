@@ -132,8 +132,13 @@ impl PciDevice for VirtioPciGpu {
             o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => { for b in data.iter_mut() { *b = 0; } return; }
             o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
                 if !data.is_empty() {
-                    data[0] = self.core.interrupt_status as u8;
-                    self.core.interrupt_status = 0;
+                    // Reading ISR is the interrupt-acknowledge: clear the status AND deassert the level
+                    // INTx. MEASURED: only clearing interrupt_status here left irq_pending set, so
+                    // irq_actions() kept re-asserting GSI16 forever (100k+ ISR reads = an interrupt
+                    // storm that corrupted timing and crashed guests at random kernel addresses).
+                    let v = self.core.interrupt_status;
+                    self.core.ack_interrupt(v);
+                    data[0] = v as u8;
                     for b in data.iter_mut().skip(1) { *b = 0; }
                 }
                 return;

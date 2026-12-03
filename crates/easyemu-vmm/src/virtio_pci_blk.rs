@@ -140,10 +140,14 @@ impl PciDevice for VirtioPciBlk {
                 return;
             }
             o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
-                // ISR: read returns and clears the status byte (virtio 1.2 4.1.4.5).
+                // ISR: read returns and clears the status byte (virtio 1.2 4.1.4.5), and must also
+                // deassert the level INTx (clear irq_pending -> deassert) or the host keeps re-raising
+                // the interrupt (storm).
                 if !data.is_empty() {
                     data[0] = self.isr;
                     self.isr = 0;
+                    self.irq_pending = false;
+                    self.deassert = true;
                     for b in data.iter_mut().skip(1) { *b = 0; }
                 }
                 return;
