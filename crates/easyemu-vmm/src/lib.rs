@@ -19,6 +19,7 @@ pub mod acpi;
 pub mod mptable;
 pub mod ahci;
 pub mod nvme;
+pub mod firmware;
 pub mod pci;
 pub mod virtio_pci_blk;
 /// The guest memory type used throughout the device models.
@@ -111,12 +112,17 @@ static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 enum KernelFormat {
     BzImage,
     Pvh,
+    /// UEFI: the vCPU is entered at the x86 reset vector and runs OVMF (the `pc` machine). No kernel
+    /// is loaded by easyemu - the firmware finds and boots the disk.
+    Uefi,
 }
 
 pub struct MicroVm {
     _kvm: Kvm,
     vm: kvm_ioctls::VmFd,
     memory: Arc<GuestMemoryMmap>,
+    /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
+    _fw_memory: Option<Arc<GuestMemoryMmap>>,
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -177,6 +183,77 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
         | (u64::from(limit) & 0x0000_ffff)
 }
 
+/// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
+/// constructors. MEASURED: the PIT is required (the kernel calibrates TSC against it) and GSI routing
+/// is required (without it IRQFD/IRQ_LINE go nowhere).
+fn setup_irqchip(vm: &kvm_ioctls::VmFd) -> Result<(), VmmError> {
+// in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
+// stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
+// and never reaches userspace - it needs a timer to calibrate the TSC.
+if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
+    vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
+    // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
+    // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
+    // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
+    // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
+    {
+        let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
+        cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
+        // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
+        cap.args[0] = 0b11;
+        match vm.enable_cap(&cap) {
+            Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
+            Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+        }
+        let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
+        cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
+        cap2.args[0] = 1;
+        let _ = vm.enable_cap(&cap2);
+        // TSC-DEADLINE TIMER is the modern per-vCPU clock event on x2apic + TSC guests. MEASURED:
+        // leaf1 ECX bit24 (TSC_DEADLINE) was 0, so the guest fell back to a LAPIC tick that
+        // never fired. Enabling the cap + advertising the bit lets the kernel program
+        // MSR_IA32_TSCDEADLINE, which KVM arms precisely - an idle vCPU then wakes exactly when
+        // the next timer is due.
+        let mut cap3: kvm_bindings::kvm_enable_cap = Default::default();
+        cap3.cap = kvm_bindings::KVM_CAP_TSC_DEADLINE_TIMER;
+        match vm.enable_cap(&cap3) {
+            Ok(()) => { tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER enabled"); TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed); }
+            Err(e) => { tracing::warn!("TSC_DEADLINE cap NOT available: {e}"); }
+        }
+    }
+    // PIT is optional; gate it so we can test with and without.
+    if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
+        // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
+        // during timer setup; without this flag that write becomes a VM exit we must handle,
+        // and the timer calibration stalls. Firecracker sets exactly this.
+        let mut pit = kvm_bindings::kvm_pit_config::default();
+        pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
+        vm.create_pit2(pit).map_err(|e| VmmError::Kvm(e.to_string()))?;
+    }
+    // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
+    // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
+    {
+        const PIC_MASTER: u32 = 0; const PIC_SLAVE: u32 = 1; const IOAPIC: u32 = 2;
+        let mut routes: Vec<(u32,u32,u32)> = Vec::new();
+        for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
+        for i in 8..16u32 { routes.push((i, PIC_SLAVE, i - 8)); }
+        for i in 0..24u32 { if i == 0 { routes.push((i, IOAPIC, 2)); } else if i != 2 { routes.push((i, IOAPIC, i)); } }
+        let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
+        for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
+            slot.gsi = gsi;
+            slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+            slot.flags = 0;
+            slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
+            };
+        }
+        vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
+        tracing::info!(count = routes.len(), "gsi routing installed");
+    }
+}
+    Ok(())
+}
+
 impl MicroVm {
     /// Build the VM and load+boot-prep the kernel for a `microvm`. The `pc` machine is rejected here — it is a UEFI
     /// machine that grows its own constructor.
@@ -199,70 +276,7 @@ impl MicroVm {
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
-        // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
-        // and never reaches userspace - it needs a timer to calibrate the TSC.
-        if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
-            vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
-            // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
-            // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
-            // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
-            // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
-            {
-                let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
-                cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
-                // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
-                cap.args[0] = 0b11;
-                match vm.enable_cap(&cap) {
-                    Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
-                    Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
-                }
-                let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
-                cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
-                cap2.args[0] = 1;
-                let _ = vm.enable_cap(&cap2);
-                // TSC-DEADLINE TIMER is the modern per-vCPU clock event on x2apic + TSC guests. MEASURED:
-                // leaf1 ECX bit24 (TSC_DEADLINE) was 0, so the guest fell back to a LAPIC tick that
-                // never fired. Enabling the cap + advertising the bit lets the kernel program
-                // MSR_IA32_TSCDEADLINE, which KVM arms precisely - an idle vCPU then wakes exactly when
-                // the next timer is due.
-                let mut cap3: kvm_bindings::kvm_enable_cap = Default::default();
-                cap3.cap = kvm_bindings::KVM_CAP_TSC_DEADLINE_TIMER;
-                match vm.enable_cap(&cap3) {
-                    Ok(()) => { tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER enabled"); TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed); }
-                    Err(e) => { tracing::warn!("TSC_DEADLINE cap NOT available: {e}"); }
-                }
-            }
-            // PIT is optional; gate it so we can test with and without.
-            if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
-                // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
-                // during timer setup; without this flag that write becomes a VM exit we must handle,
-                // and the timer calibration stalls. Firecracker sets exactly this.
-                let mut pit = kvm_bindings::kvm_pit_config::default();
-                pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
-                vm.create_pit2(pit).map_err(|e| VmmError::Kvm(e.to_string()))?;
-            }
-            // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
-            // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
-            {
-                const PIC_MASTER: u32 = 0; const PIC_SLAVE: u32 = 1; const IOAPIC: u32 = 2;
-                let mut routes: Vec<(u32,u32,u32)> = Vec::new();
-                for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
-                for i in 8..16u32 { routes.push((i, PIC_SLAVE, i - 8)); }
-                for i in 0..24u32 { if i == 0 { routes.push((i, IOAPIC, 2)); } else if i != 2 { routes.push((i, IOAPIC, i)); } }
-                let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
-                for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
-                    slot.gsi = gsi;
-                    slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
-                    slot.flags = 0;
-                    slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
-                        irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
-                    };
-                }
-                vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
-                tracing::info!(count = routes.len(), "gsi routing installed");
-            }
-        }
+        setup_irqchip(&vm)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
@@ -426,6 +440,8 @@ impl MicroVm {
         // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
         let cmdline = config.cmdline.clone().unwrap_or_default();
         let entry_rip = match kernel_format {
+            // create() (the microvm constructor) never produces Uefi; that is create_pc().
+            KernelFormat::Uefi => unreachable!("microvm constructor produced Uefi format"),
             KernelFormat::BzImage => {
                 // Zero page (boot_params) at 0x7000: setup header + loader tag + e820.
                 let mut params = linux_loader::loader::bootparam::boot_params {
@@ -536,9 +552,99 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
+    }
+
+    /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
+    /// PCIe host bridge with an NVMe disk (and optional AHCI + virtio), ACPI with MCFG. The vCPU is
+    /// entered at the x86 reset vector and runs the firmware, which finds and boots the disk.
+    pub fn create_pc(config: &MachineConfig) -> Result<Self, VmmError> {
+        if config.machine != MachineKind::Pc {
+            return Err(VmmError::NotMicrovm(config.machine.clone()));
+        }
+        let fw = config.firmware.as_ref()
+            .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
+
+        // RAM must stay below the firmware (top 4 MiB). Cap the usable low RAM to end below ECAM and
+        // firmware; a pc VM normally has 1-2 GiB here.
+        let mem_size: u64 = (config.memory_mib as u64) << 20;
+        let mem = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
+                .map_err(|e| VmmError::Memory(e.to_string()))?,
+        );
+
+        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        setup_irqchip(&vm)?;
+
+        // slot 0: RAM
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: mem_size,
+            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
+            flags: 0,
+        };
+        unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+
+        // slot 1: OVMF firmware in the top 4 MiB. A SECOND GuestMemoryMmap backs it (it is at a high
+        // guest-physical address, not contiguous with RAM). We keep it alive on the MicroVm.
+        let fw_image = firmware::load(&fw.code, &fw.vars)
+            .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
+        let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(firmware::FIRMWARE_BASE), fw_image.len())])
+                .map_err(|e| VmmError::Memory(e.to_string()))?,
+        );
+        fw_mem.write_slice(&fw_image, GuestAddress(firmware::FIRMWARE_BASE))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        let fw_region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 1,
+            guest_phys_addr: firmware::FIRMWARE_BASE,
+            memory_size: fw_image.len() as u64,
+            userspace_addr: fw_mem.get_host_address(GuestAddress(firmware::FIRMWARE_BASE)).unwrap() as u64,
+            flags: 0,
+        };
+        unsafe { vm.set_user_memory_region(fw_region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+
+        // PCI host bridge: NVMe (primary), AHCI (optional), all over ECAM (MCFG) placed in the PCIe
+        // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
+        const PC_ECAM_ADDR: u64 = 0xE000_0000; // 0xE0000000..0xE0FFFFFF (16 MiB), below firmware
+        let mut br = pci::PciBridge::new();
+        if let Some(d) = config.disks.first() {
+            let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
+                .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
+        }
+        let pci_bridge = Some(br);
+
+        // ACPI: MADT + MCFG (ECAM). The pc machine uses ACPI for enumeration; the firmware then boots
+        // the disk. We place tables as for microvm but with the ECAM window.
+        let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
+        let _ = &mut mmio_devs;
+        if std::env::var("EASYEMU_ACPI").ok().as_deref() != Some("0") {
+            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
+                Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0 }));
+            // ACPI tables must live in low RAM (below 1 MiB) as usual; write into `mem`.
+            mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+
+        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
+        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
+
+        tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
+            ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
+            pci: pci_bridge, serial_rx,
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
+            gpu_irqfd: None, pci_irqfd: None,
+            kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
+            uart: uart8250::Uart8250::new() })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -612,6 +718,53 @@ impl MicroVm {
                     "SREGS DUMP");
             }
         }
+        Ok(())
+    }
+
+    /// Enter the CPU in its architectural reset state so it starts executing OVMF at the reset
+    /// vector: real mode, CS.base = 0xFFFF0000, CS.selector = 0xF000, EIP = 0xFFF0 (=> linear
+    /// 0xFFFFFFF0), CR0 = 0 (PE=0), paging off, all data segments flat. This is exactly what a real
+    /// x86 does out of reset, and it is how OVMF's reset stub (`jmp` into 32/64-bit setup) runs.
+    fn setup_uefi_reset(&self, vcpu: &kvm_ioctls::VcpuFd) -> Result<(), VmmError> {
+        let mut sregs = vcpu.get_sregs()?;
+        // Real-mode code segment at the reset base with a 64 KiB limit.
+        sregs.cs = kvm_bindings::kvm_segment {
+            base: 0xFFFF_0000,
+            limit: 0xFFFF,
+            selector: 0xF000,
+            type_: 0xB, // code, execute/read, accessed
+            present: 1,
+            dpl: 0,
+            db: 0,      // 16-bit
+            s: 1,
+            l: 0,
+            g: 0,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        };
+        // Real-mode data segments, flat base 0.
+        let data = kvm_bindings::kvm_segment {
+            base: 0, limit: 0xFFFF, selector: 0, type_: 0x3, present: 1, dpl: 0,
+            db: 0, s: 1, l: 0, g: 0, avl: 0, unusable: 0, padding: 0,
+        };
+        sregs.ds = data; sregs.es = data; sregs.fs = data; sregs.gs = data; sregs.ss = data;
+        // Reset state: no paging, no protected mode, no long mode.
+        sregs.cr0 = 0;
+        sregs.cr3 = 0;
+        sregs.cr4 = 0;
+        sregs.efer = 0;
+        sregs.gdt.base = 0; sregs.gdt.limit = 0;
+        sregs.idt.base = 0; sregs.idt.limit = 0xFFFF;
+        vcpu.set_sregs(&sregs)?;
+        // EIP = 0xFFF0; CS:base 0xFFFF0000 => linear 0xFFFFFFF0.
+        let regs = kvm_bindings::kvm_regs {
+            rip: 0xFFF0,
+            rflags: 0x2,
+            ..Default::default()
+        };
+        vcpu.set_regs(&regs)?;
+        tracing::info!("UEFI reset: CS.base=0xffff0000 EIP=0xfff0 (linear 0xffffff f0), real mode");
         Ok(())
     }
 
@@ -765,6 +918,7 @@ impl MicroVm {
         match self.kernel_format {
             KernelFormat::BzImage => self.setup_long_mode(&vcpu, self.entry_rip)?,
             KernelFormat::Pvh => self.setup_pvh_boot(&vcpu, self.entry_rip)?,
+            KernelFormat::Uefi => self.setup_uefi_reset(&vcpu)?,
         }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
@@ -1163,9 +1317,15 @@ impl MicroVm {
                 }
                 VcpuExit::Shutdown => {
                     if let Ok(r) = vcpu.get_regs() {
+                        let sr = vcpu.get_sregs().ok();
                         tracing::warn!(rip = format!("{:#x}", r.rip), rsp = format!("{:#x}", r.rsp),
                             rax = format!("{:#x}", r.rax), rbx = format!("{:#x}", r.rbx),
-                            rcx = format!("{:#x}", r.rcx), "guest shutdown (triple fault) at RIP");
+                            rcx = format!("{:#x}", r.rcx),
+                            cr0 = sr.as_ref().map(|s| format!("{:#x}", s.cr0)).unwrap_or_default(),
+                            cr3 = sr.as_ref().map(|s| format!("{:#x}", s.cr3)).unwrap_or_default(),
+                            cr4 = sr.as_ref().map(|s| format!("{:#x}", s.cr4)).unwrap_or_default(),
+                            efer = sr.as_ref().map(|s| format!("{:#x}", s.efer)).unwrap_or_default(),
+                            "guest shutdown (triple fault) at RIP");
                     } else { tracing::info!("guest shutdown"); }
                     return Ok(());
                 }

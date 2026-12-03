@@ -62,7 +62,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         anyhow::bail!("KVM is not available (/dev/kvm missing) - cannot boot a guest here");
     }
 
-    let mut vm = easyemu_vmm::MicroVm::create(&config)?;
+    let mut vm = match config.machine {
+        easyemu_config::MachineKind::Pc => easyemu_vmm::MicroVm::create_pc(&config)?,
+        easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
+    };
     tracing::info!("guest created; running until it halts (serial -> {:?})", config.serial_log);
     vm.run()?;
     Ok(())
