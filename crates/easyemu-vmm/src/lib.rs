@@ -467,6 +467,24 @@ impl MicroVm {
                 let _ = vcpu.set_xcrs(&xcrs);
             }
         }
+        // = MTRR + fast-string: WE HAVE NO FIRMWARE, qemu DOES (SeaBIOS) ====================
+        // MEASURED (console diff): qemu's guest prints 'MTRR map: 4 entries' (SeaBIOS programmed
+        // MTRRs); ours prints 'MTRRs disabled by BIOS'. With MTRRs off, memory is treated UNCACHED and
+        // the guest crawls (the ~11 KVM-exits/sec we saw). qemu also enables fast-string. We program
+        // the same MSRs SeaBIOS would: MTRRcap, MTRRdefType(E|writeback), MISC_ENABLE(fast-string).
+        {
+            use kvm_bindings::{kvm_msr_entry, Msrs};
+            let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
+            let entries = [
+                e(0xFE, 0x508),          // MSR_MTRRcap: 8 variable ranges, fixed, WC
+                e(0x2FF, (1 << 11) | 0x6), // MTRRdefType: E=1, default type = write-back
+                e(0x1A0, 1),             // IA32_MISC_ENABLE: fast-string enable
+            ];
+            if let Ok(mut msrs) = Msrs::new(entries.len()) {
+                for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(entries.iter()) { *slot = *ent; }
+                let _ = vcpu.set_msrs(&msrs);
+            }
+        }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
