@@ -1,102 +1,278 @@
-//! The KVM-backed machine.
+//! The KVM-backed machine — M1: memory, vCPU, and a bootable `-kernel` (bzImage) guest.
 //!
-//! THIS CRATE IS THE CORE OF easyemu AND IS DELIBERATELY BORING AT M0: it defines the machine
-//! configuration and the boot lifecycle, and leaves the KVM wiring (`kvm-ioctls`) to M1 so the
-//! scaffold compiles and its tests run without a `/dev/kvm` in CI. The types here are the contract the
-//! rest of the daemon builds on.
+//! WHAT M1 PROVES: a microvm is created on `/dev/kvm`, its memory is mapped and registered, a bzImage
+//! is loaded at the Linux boot protocol's address, the zero page (`boot_params`) is built with the
+//! setup header and an e820 map, the vCPU is placed in long mode with identity page tables and a boot
+//! GDT, and the guest's serial output is captured as it boots. virtio-blk (the root disk) and the
+//! console/framebuffer are the next slice; this file is the spine.
 //!
-//! TWO MACHINE FAMILIES, because the guests differ at the bus level:
-//!
-//!   MicroVm   virtio-MMIO, no PCIe, no UEFI - a Linux desktop booted with `-kernel`. This is the
-//!             fast path that keeps the current easyvm advantage.
-//!   Q35       a real PCIe host bridge, ACPI, UEFI (OVMF) - what Windows and macOS/OpenCore need.
-//!
-//! A LINUX MICROVM CANNOT BE BOOTED ON A Q35 MACHINE AND VICE VERSA: the kernel finds its disk on
-//! MMIO for microvm and behind PCIe for q35, and the firmware that drives a q35 boot is OVMF, which a
-//! `-kernel` boot does not load. So the machine type is a first-class choice, not a flag.
+//! THE BOOT RECIPE (from Documentation/arch/x86/boot.html and Cloud Hypervisor / Firecracker):
+//!   1. `linux_loader::loader::BzImage::load` copies the protected-mode kernel to its load address
+//!      and returns the parsed `setup_header`.
+//!   2. Build a 4 KiB `boot_params` at 0x7000: copy the setup header, set `type_of_loader`,
+//!      `cmd_line_ptr`, and the e820 table describing the guest's RAM.
+//!   3. Write the NUL-terminated command line at 0x20000.
+//!   4. Build identity page tables (first 1 GiB, 2 MiB pages) and a boot GDT; set CR0/CR3/CR4/EFER and
+//!      the segments for 64-bit long mode.
+//!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 
-use std::path::PathBuf;
+use std::io::Write;
+use std::sync::Arc;
 
-/// Which machine a `launch` builds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MachineType {
-    /// virtio-MMIO, `-kernel` direct boot. Linux desktops and minimal guests.
-    MicroVm,
-    /// Full PCIe + ACPI + UEFI. Windows and macOS (via OpenCore).
-    Q35,
+use kvm_ioctls::{Kvm, VcpuExit};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
+
+use easyemu_config::{MachineConfig, MachineKind};
+
+// Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
+const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
+const CMDLINE_ADDR: u64 = 0x2_0000;
+const ZERO_PAGE_START: u64 = 0x7000;
+const BOOT_GDT_OFFSET: u64 = 0x500;
+const PML4_START: u64 = 0x9000;
+const PDPTE_START: u64 = 0xA000;
+const PDE_START: u64 = 0xB000;
+const BOOT_STACK_POINTER: u64 = 0x8FF0;
+
+// control-register / EFER bits for long mode.
+const X86_CR0_PE: u64 = 1 << 0;
+const X86_CR0_PG: u64 = 1 << 31;
+const X86_CR4_PAE: u64 = 1 << 5;
+const EFER_LME: u64 = 1 << 8;
+const EFER_LMA: u64 = 1 << 10;
+
+/// Guest memory. 512 MiB is enough for a kernel + a desktop root disk mounted read/write.
+const MEM_SIZE: u64 = 512 << 20;
+
+#[derive(Debug, thiserror::Error)]
+pub enum VmmError {
+    #[error("KVM is not available: {0}")]
+    Kvm(String),
+    #[error("only the microvm machine boots via the Linux boot protocol; {0:?} is a UEFI/q35 machine")]
+    NotMicrovm(MachineKind),
+    #[error("kernel load failed: {0}")]
+    Load(String),
+    #[error("memory: {0}")]
+    Memory(String),
+    #[error(transparent)]
+    KvmIo(#[from] kvm_ioctls::Error),
 }
 
-/// The disk a machine boots from, and how the guest's writes are kept off the published base.
-#[derive(Debug, Clone)]
-pub struct DiskConfig {
-    /// The base image the guest reads.
-    pub path: PathBuf,
-    /// A throwaway qcow2 diff in front of the base, so a running guest never dirties the published
-    /// disk. `Some(dir)` puts the diff in `dir`; `None` writes straight to the base (installs).
-    pub overlay_dir: Option<PathBuf>,
+/// A booted-or-bootable microvm.
+pub struct MicroVm {
+    _kvm: Kvm,
+    vm: kvm_ioctls::VmFd,
+    memory: Arc<GuestMemoryMmap>,
+    serial: Option<std::fs::File>,
 }
 
-impl DiskConfig {
-    pub fn read_only_base(path: impl Into<PathBuf>, overlay_dir: impl Into<PathBuf>) -> Self {
-        DiskConfig { path: path.into(), overlay_dir: Some(overlay_dir.into()) }
-    }
-    pub fn direct(path: impl Into<PathBuf>) -> Self {
-        DiskConfig { path: path.into(), overlay_dir: None }
-    }
+fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
+    ((u64::from(base) & 0xff00_0000) << (56 - 24))
+        | ((u64::from(flags) & 0x0000_f0ff) << 40)
+        | ((u64::from(limit) & 0x000f_0000) << (48 - 16))
+        | ((u64::from(base) & 0x00ff_ffff) << 16)
+        | (u64::from(limit) & 0x0000_ffff)
 }
 
-/// The whole request to build a machine.
-#[derive(Debug, Clone)]
-pub struct MachineConfig {
-    pub machine: MachineType,
-    /// Memory in MiB (the guests here use 1536-2048).
-    pub memory_mib: u32,
-    pub vcpus: u8,
-    pub disk: Option<DiskConfig>,
-    /// The kernel to boot directly (microvm only). `None` for a UEFI boot.
-    pub kernel: Option<PathBuf>,
-    /// Raw kernel command line (microvm only).
-    pub cmdline: Option<String>,
-    /// UEFI firmware code + vars (q35 only). `None` for a `-kernel` boot.
-    pub firmware: Option<Firmware>,
-    /// The scratch directory: the socket, the serial log, the overlay.
-    pub work_dir: PathBuf,
-}
+impl MicroVm {
+    /// Build the VM and load+boot-prep the kernel for a `microvm`. q35 is rejected — it is a UEFI
+    /// machine that grows its own constructor.
+    pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
+        if config.machine != MachineKind::Microvm {
+            return Err(VmmError::NotMicrovm(config.machine.clone()));
+        }
+        let kernel = config
+            .kernel
+            .as_ref()
+            .ok_or_else(|| VmmError::Load("microvm needs a kernel".into()))?;
 
-/// The OVMF pair a UEFI boot loads. Both are PREBUILT EDK2 blobs (`/usr/share/OVMF/*.fd`); easyemu
-/// executes them, it does not implement EDK2.
-#[derive(Debug, Clone)]
-pub struct Firmware {
-    pub code: PathBuf,
-    pub vars: PathBuf,
-}
-
-/// A machine that has been configured but not yet booted.
-#[derive(Debug)]
-pub struct Machine {
-    pub config: MachineConfig,
-}
-
-impl Machine {
-    pub fn new(config: MachineConfig) -> Self {
-        Machine { config }
-    }
-
-    /// Boot the guest. M0 is a stub: M1 grows the KVM wiring (`kvm-ioctls`, `vm-memory`, the
-    /// `KVM_RUN` loop) behind this exact signature, so callers do not change.
-    pub fn boot(&mut self) -> anyhow::Result<()> {
-        tracing::info!(
-            machine = ?self.config.machine,
-            memory_mib = self.config.memory_mib,
-            vcpus = self.config.vcpus,
-            "boot requested (M0 stub - no KVM yet)"
+        let mem = Arc::new(
+            GuestMemoryMmap::from_ranges(&[(GuestAddress(0), MEM_SIZE as usize)])
+                .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
-        anyhow::bail!("machine boot is not wired until M1")
+
+        let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        let region = kvm_bindings::kvm_userspace_memory_region {
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: MEM_SIZE,
+            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
+            flags: 0,
+        };
+        unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+
+        // 1. load the bzImage; it returns the parsed setup header.
+        let mut image = std::fs::File::open(kernel)
+            .map_err(|e| VmmError::Load(format!("open {kernel}: {e}")))?;
+        use linux_loader::loader::KernelLoader;
+        let loaded = linux_loader::loader::BzImage::load(
+            &*mem,
+            Some(GuestAddress(KERNEL_LOAD_ADDR)),
+            &mut image,
+            Some(GuestAddress(0)),
+        )
+        .map_err(|e| VmmError::Load(format!("{e:?}")))?;
+        let setup_header = loaded.setup_header.ok_or_else(|| {
+            VmmError::Load("bzImage did not return a setup header".into())
+        })?;
+
+        // 2. zero page (boot_params) at 0x7000: setup header + loader tag + e820.
+        let mut params = linux_loader::loader::bootparam::boot_params {
+            hdr: setup_header,
+            ..Default::default()
+        };
+        params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
+        params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
+        params.hdr.boot_flag = 0xAA55;
+        // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.
+        add_e820(&mut params, 0, 0x9_FC00, 1)?;
+        add_e820(&mut params, KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, 1)?;
+        mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+
+        // 3. command line at 0x20000, NUL-terminated.
+        let cmdline = config.cmdline.clone().unwrap_or_default();
+        if !cmdline.is_empty() {
+            mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+
+        let serial = config
+            .serial_log
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok());
+
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial })
+    }
+
+    fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
+        // identity-map the first 1 GiB with 2 MiB pages.
+        self.memory
+            .write_obj(PDPTE_START | 0x03, GuestAddress(PML4_START))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        self.memory
+            .write_obj(PDE_START | 0x03, GuestAddress(PDPTE_START))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        for i in 0..512u64 {
+            self.memory
+                .write_obj((i << 21) | 0x83, GuestAddress(PDE_START + i * 8))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+        // boot GDT: null, null, 64-bit code (0x10), data (0x18).
+        let gdt = [
+            gdt_entry(0, 0, 0),
+            gdt_entry(0, 0, 0),
+            gdt_entry(0xa09b, 0, 0xfffff),
+            gdt_entry(0xc093, 0, 0xfffff),
+        ];
+        for (i, e) in gdt.iter().enumerate() {
+            self.memory
+                .write_obj(*e, GuestAddress(BOOT_GDT_OFFSET + (i as u64) * 8))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
+
+        let mut sregs = vcpu.get_sregs()?;
+        let mut code = kvm_bindings::kvm_segment {
+            base: 0,
+            limit: 0xffff_ffff,
+            selector: 0x10,
+            type_: 0xb,
+            present: 1,
+            dpl: 0,
+            db: 0,
+            s: 1,
+            l: 1,
+            g: 1,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
+        };
+        let data = kvm_bindings::kvm_segment {
+            selector: 0x18,
+            type_: 0x3,
+            l: 0,
+            db: 1,
+            ..code
+        };
+        code.selector = 0x10;
+        sregs.cs = code;
+        sregs.ds = data;
+        sregs.es = data;
+        sregs.fs = data;
+        sregs.gs = data;
+        sregs.ss = data;
+        sregs.gdt.base = BOOT_GDT_OFFSET;
+        sregs.gdt.limit = (gdt.len() * 8 - 1) as u16;
+        sregs.idt.limit = 0;
+        sregs.cr3 = PML4_START;
+        sregs.cr4 |= X86_CR4_PAE;
+        sregs.cr0 |= X86_CR0_PE | X86_CR0_PG;
+        sregs.efer |= EFER_LME | EFER_LMA;
+        vcpu.set_sregs(&sregs)?;
+
+        let regs = kvm_bindings::kvm_regs {
+            rflags: 0x2, // reserved bit 1; IF clear
+            rip,
+            rsp: BOOT_STACK_POINTER,
+            rbp: BOOT_STACK_POINTER,
+            rsi: ZERO_PAGE_START,
+            ..Default::default()
+        };
+        vcpu.set_regs(&regs)?;
+        Ok(())
+    }
+
+    /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
+    pub fn run(&mut self) -> Result<(), VmmError> {
+        let mut vcpu = self.vm.create_vcpu(0)?;
+        // bzImage 64-bit entry is the loaded protected-mode kernel + 0x200.
+        self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
+
+        loop {
+            match vcpu.run()? {
+                VcpuExit::IoOut(0x3f8, data) => {
+                    if let Some(f) = self.serial.as_mut() {
+                        let _ = f.write_all(data);
+                        let _ = f.flush();
+                    }
+                }
+                VcpuExit::IoOut(_, _) | VcpuExit::IoIn(_, _) => {}
+                VcpuExit::MmioRead(_, _) | VcpuExit::MmioWrite(_, _) => {
+                    return Err(VmmError::Memory(
+                        "guest touched MMIO with no device behind it (virtio arrives in M1.x)".into(),
+                    ));
+                }
+                VcpuExit::Shutdown | VcpuExit::Hlt => {
+                    tracing::info!("guest halted");
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
     }
 }
 
-/// Whether this build environment can actually run KVM. Used by the daemon to fail fast with a
-/// clear message instead of a confusing `KVM_RUN` error later.
+fn add_e820(
+    params: &mut linux_loader::loader::bootparam::boot_params,
+    addr: u64,
+    size: u64,
+    typ: u32,
+) -> Result<(), VmmError> {
+    let n = params.e820_entries as usize;
+    if n >= params.e820_table.len() {
+        return Err(VmmError::Memory("e820 table full".into()));
+    }
+    params.e820_table[n].addr = addr;
+    params.e820_table[n].size = size;
+    params.e820_table[n].r#type = typ;
+    params.e820_entries += 1;
+    Ok(())
+}
+
+/// Whether this environment can run KVM — fail fast with a clear message.
 pub fn kvm_available() -> bool {
     std::path::Path::new("/dev/kvm").exists()
 }
@@ -106,30 +282,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn read_only_base_has_an_overlay() {
-        let d = DiskConfig::read_only_base("/disks/x.raw", "/work");
-        assert!(d.overlay_dir.is_some());
+    fn gdt_code_descriptor() {
+        // 64-bit code: flags 0xa09b -> access 0x9b, flags 0xa (L=1, G=1).
+        let e = gdt_entry(0xa09b, 0, 0xfffff);
+        assert_eq!(e & 0xffff, 0xffff); // limit low
+        assert_eq!((e >> 40) & 0xff, 0x9b); // access
     }
 
     #[test]
-    fn direct_has_no_overlay() {
-        let d = DiskConfig::direct("/disks/x.raw");
-        assert!(d.overlay_dir.is_none());
-    }
-
-    #[test]
-    fn boot_is_a_stub_that_says_so() {
-        let cfg = MachineConfig {
-            machine: MachineType::MicroVm,
-            memory_mib: 1536,
-            vcpus: 4,
-            disk: None,
-            kernel: None,
-            cmdline: None,
-            firmware: None,
-            work_dir: PathBuf::from("/tmp/easyemu"),
+    fn e820_fills_entries() {
+        let mut p = linux_loader::loader::bootparam::boot_params::default();
+        add_e820(&mut p, 0, 0x9fc00, 1).unwrap();
+        add_e820(&mut p, 0x100000, 0x1000, 1).unwrap();
+        assert_eq!(p.e820_entries, 2);
+        // `boot_params` is a packed struct: read the field through a raw pointer rather than forming
+        // an unaligned reference (E0793).
+        let addr = unsafe {
+            let base = p.e820_table.as_ptr().add(1) as *const u8;
+            (base as *const u64).read_unaligned()
         };
-        let mut m = Machine::new(cfg);
-        assert!(m.boot().is_err());
+        assert_eq!(addr, 0x100000);
     }
 }

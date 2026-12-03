@@ -1,0 +1,206 @@
+//! easyemu's OWN machine configuration.
+//!
+//! THIS IS NOT QEMU'S `-drive file=...,if=none,id=tgt` STRING LANGUAGE. easyemu is a standalone VMM
+//! backend with its own typed, structured config (TOML or flags), so nothing here is a reimplementation
+//! of qemu's parser. The shape is chosen to describe the two machine families this daemon owns:
+//!
+//!   microvm   virtio-MMIO, direct `-kernel`-style boot, Linux desktops/minimal guests.
+//!   q35       PCIe + ACPI + UEFI (OVMF), Windows and macOS/OpenCore.
+//!
+//! A config is validated up front (`MachineConfig::validate`) so a missing kernel, a microvm that
+//! names firmware, or a q35 that names `-kernel` fails with a sentence rather than deep inside KVM.
+
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MachineKind {
+    /// virtio-MMIO, direct kernel boot.
+    Microvm,
+    /// PCIe + ACPI + UEFI. Windows / macOS.
+    Q35,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Firmware {
+    pub code: String,
+    pub vars: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Disk {
+    /// The base image the guest reads.
+    pub path: String,
+    /// Put a throwaway qcow2 diff in front of the base so the guest never dirties the published disk.
+    #[serde(default)]
+    pub overlay: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Net {
+    /// The tap interface name on the host (e.g. `qemutap0`). easyemu creates and configures it.
+    pub tap: String,
+    pub mac: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Display {
+    /// The VNC listen address easyemu's BUILT-IN VNC server binds (e.g. `127.0.0.1:5900`).
+    pub vnc: String,
+    #[serde(default = "default_width")]
+    pub width: u32,
+    #[serde(default = "default_height")]
+    pub height: u32,
+}
+
+fn default_width() -> u32 {
+    1024
+}
+fn default_height() -> u32 {
+    768
+}
+
+/// The whole machine description.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineConfig {
+    pub machine: MachineKind,
+    #[serde(default = "default_memory")]
+    pub memory_mib: u32,
+    #[serde(default = "default_vcpus")]
+    pub vcpus: u8,
+
+    // --- microvm: direct boot -------------------------------------------------------
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cmdline: Option<String>,
+
+    // --- q35: UEFI ------------------------------------------------------------------
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub firmware: Option<Firmware>,
+
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub disks: Vec<Disk>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub net: Option<Net>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display: Option<Display>,
+
+    /// The scratch directory: sockets, the serial log, the overlay, the input socket.
+    pub work_dir: String,
+    /// Where the guest's serial output goes (the `console.log` a watcher reads).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_log: Option<String>,
+}
+
+fn default_memory() -> u32 {
+    1536
+}
+fn default_vcpus() -> u8 {
+    4
+}
+
+impl MachineConfig {
+    /// Fail with a sentence, not a stack trace, when the description is internally inconsistent.
+    pub fn validate(&self) -> anyhow::Result<()> {
+        if self.memory_mib < 128 {
+            anyhow::bail!("memory_mib={} is below the 128 MiB floor", self.memory_mib);
+        }
+        if self.vcpus == 0 || self.vcpus > 64 {
+            anyhow::bail!("vcpus={} is outside 1..=64", self.vcpus);
+        }
+        match self.machine {
+            MachineKind::Microvm => {
+                if self.kernel.is_none() {
+                    anyhow::bail!("a microvm needs `kernel` (the image it boots directly)");
+                }
+                if self.firmware.is_some() {
+                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for q35");
+                }
+            }
+            MachineKind::Q35 => {
+                if self.firmware.is_none() {
+                    anyhow::bail!("q35 needs `firmware` (OVMF code+vars)");
+                }
+                if self.kernel.is_some() {
+                    anyhow::bail!("q35 boots via firmware; `kernel` is for microvm");
+                }
+            }
+        }
+        if self.disks.is_empty() && self.machine == MachineKind::Q35 {
+            anyhow::bail!("q35 needs at least one disk");
+        }
+        Ok(())
+    }
+
+    pub fn from_toml(text: &str) -> anyhow::Result<Self> {
+        let cfg: MachineConfig = toml::from_str(text)?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn microvm_needs_kernel_and_rejects_firmware() {
+        let c = MachineConfig {
+            machine: MachineKind::Microvm,
+            memory_mib: 1536,
+            vcpus: 4,
+            kernel: Some("/k".into()),
+            cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
+            firmware: None,
+            disks: vec![Disk { path: "/d.raw".into(), overlay: true }],
+            net: None,
+            display: None,
+            work_dir: "/work".into(),
+            serial_log: Some("/work/console.log".into()),
+        };
+        assert!(c.validate().is_ok());
+        let mut bad = c.clone();
+        bad.firmware = Some(Firmware { code: "a".into(), vars: "b".into() });
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn q35_needs_firmware_and_disk() {
+        let c = MachineConfig {
+            machine: MachineKind::Q35,
+            memory_mib: 2048,
+            vcpus: 4,
+            kernel: None,
+            cmdline: None,
+            firmware: Some(Firmware { code: "/OVMF_CODE.fd".into(), vars: "/OVMF_VARS.fd".into() }),
+            disks: vec![Disk { path: "/d.raw".into(), overlay: false }],
+            net: None,
+            display: None,
+            work_dir: "/work".into(),
+            serial_log: None,
+        };
+        assert!(c.validate().is_ok());
+        let mut bad = c.clone();
+        bad.disks.clear();
+        assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn toml_roundtrip_with_defaults() {
+        let t = r#"
+machine = "microvm"
+kernel = "/disks/microvm-bzImage"
+cmdline = "console=ttyS0 root=/dev/vda rw"
+work_dir = "/work"
+
+[[disks]]
+path = "/disks/arch.raw"
+overlay = true
+"#;
+        let c = MachineConfig::from_toml(t).unwrap();
+        assert_eq!(c.memory_mib, 1536); // default
+        assert_eq!(c.vcpus, 4); // default
+        assert_eq!(c.disks.len(), 1);
+    }
+}

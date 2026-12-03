@@ -1,0 +1,12 @@
+[package]
+name = "easyemu-config"
+description = "easyemu's own machine configuration: microvm/q35, disks, kernel, display, input - NOT qemu's argv."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+toml = "0.8"
+anyhow = { workspace = true }

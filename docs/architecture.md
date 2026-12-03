@@ -51,12 +51,11 @@
 | 客户内存 | `vm-memory` | rust-vmm | `GuestMemoryMmap`、`GuestAddress`、volatile 访问 |
 | virtio 队列 | `virtio-queue` | rust-vmm | split/packed ring、descriptor 链、feature negotiation |
 | virtio 设备实现 | `virtio-devices` (Cloud Hypervisor) 或自研 | cloud-hypervisor | blk/net/console/fs 可复用；**gpu/input 自研** |
-| 事件/异步 | `tokio` + `event-manager` (rust-vmm) | rust-vmm | epoll 事件循环、eventfd |
-| HTTP | `axum` + `hyper` + `tower` | tokio | `/api/*` REST |
-| WebSocket | `axum::extract::ws` 或 `tokio-tungstenite` | — | noVNC ↔ VNC 桥 |
-| VNC server | 自研（或 `vncserver` crate 起步） | — | 把 virtio-gpu 帧缓冲编码成 RFB 协议 |
-| 日志/指标 | `tracing` + `metrics` | — | 结构化日志（替代 Go 的 journal） |
-| 序列化 | `serde` + `serde_json` | — | 协议 JSON |
+| 事件/异步 | `event-manager` (rust-vmm) + `epoll` | rust-vmm | epoll 事件循环、eventfd |
+| VNC server | 自研（RFB 3.8，内置 5900） | — | 把 virtio-gpu 帧缓冲编码成 RFB；**easyemu 自带，不依赖 qemu** |
+| 输入协议 | 自研（unix socket + JSON 行） | — | click/key/type/drag → virtio-input |
+| 日志/指标 | `tracing` + `metrics` | — | 结构化日志 |
+| 序列化 | `serde` + `serde_json` | — | 输入协议 / 状态 |
 | TUN/TAP | `tun` 或直接 `libc` ioctl | — | 网络 |
 | io_uring（可选） | `io-uring` | — | 块设备高性能路径（后期） |
 | **ACPI 表生成** | `acpi_tables` | cloud-hypervisor | DSDT/SSDT/MADT 生成（q35/Windows/macOS 必需） |
@@ -72,17 +71,18 @@
 ```
 easyemu/
 ├── crates/
-│   ├── easyemu-api/        # HTTP + noVNC 页 + /api/*  (axum)
-│   ├── easyemu-protocol/   # Request/Response/State (serde, 兼容现有 JSON)
-│   ├── easyemu-vmm/        # KVM 初始化、内存布局、vCPU 线程、机型(microvm)
+│   ├── easyemu-vmm/        # KVM 初始化、内存布局、vCPU 线程、机型(microvm/q35)
 │   ├── easyemu-devices/    # virtio 设备装配 (复用 virtio-devices + 自研 gpu/input)
-│   ├── easyemu-console/    # 帧缓冲采集 + VNC(RFB) 编码 + ws 桥
-│   ├── easyemu-input/      # click/key/drag/type → virtio-input 事件注入
+│   ├── easyemu-display/    # virtio-gpu 帧缓冲采集 + 内置 VNC(RFB 3.8) 服务器
+│   ├── easyemu-input/      # 自定义输入协议 (unix socket) → virtio-input 事件注入
 │   ├── easyemu-net/        # tap 创建、vhost 可选
-│   ├── easyemu-block/      # raw/qcow2 后端 (qemu-img 兼容 qcow2), overlay 支持
-│   └── easyemu-cli/        # 二进制入口 `easyemu serve --work ... --http :8080`
+│   ├── easyemu-block/      # raw/qcow2 后端, overlay 支持
+│   ├── easyemu-config/     # easyemu 自己的机器配置 (TOML/flag)，不是 qemu argv
+│   └── easyemu-cli/        # 二进制入口 `easyemu run --config ...`
 └── Cargo.toml (workspace)
 ```
+
+> 不再有 `easyemu-protocol`(REST 兼容) crate —— 那是 M0 的误判。easyemu 用**自己的** `easyemu-config`（启动）与 `easyemu-input`（交互）。
 
 ### 3.1 easyemu-vmm（核心）
 - `Vm::new(kvm, config)`：`KVM_CREATE_VM`，内存 region 映射（`vm-memory`），IRQ chip（`KVM_CREATE_IRQCHIP`，microvm 用 IOAPIC/PIC 视需要）。
@@ -155,36 +155,58 @@ easyemu/
 
 ---
 
-## 4. API 兼容层（drop-in）
+## 4. easyemu 自己的接口（不是 QEMU 仿制品）
 
-保持与现 daemon 完全一致的 JSON 与路径（客户端零改动）：
+**决策：easyemu 是一个独立 VMM 后端，不复刻 QEMU 的 CLI argv，也不实现 QMP server。** 它有自己的配置入口、自己的输入协议、内置 VNC。目标是「替代 QEMU 在栈里的位置」，而不是「冒充 QEMU」。
 
-**命令（`POST /api/command`，`Request`）**：
-```
-launch  {disk, args[], overlay?, os?, timeout_sec?, ssh?}
-create  {}                          # 启动机器不跑 steps
-destroy / stop {}                   # 停机器
-state   {}                          # 返回 State
-screenshot {}                       # 返回 Screen(帧)
-click {x,y}  double {x,y}  drag {x,y,x2,y2}  move {x,y}
-key {key}  type {text}
-startrecording {path?,fps}  stoprecording {}
-qga {text}  ssh {...}  acpi {what}  facts {}
-```
+### 4.1 启动配置（easyemu 自己的）
 
-**HTTP 面**：
+用**结构化配置**（TOML/JSON 或命令行 flag），不是 qemu 那种 `-drive file=...,if=none,id=tgt` 字符串拼装：
+
 ```
-GET  /                      → noVNC /vnc.html 静态页
-GET  /websockify            → VNC ws 桥
-GET  /api/state             → State JSON
-GET  /api/screen            → 帧元数据
-GET  /screen.png            → 当前 PNG
-POST /api/command           → 上述命令
-POST /api/click|key|type... → 交互直连端点
-GET  /healthz
+easyemu run --config machine.toml
+# 或命令行：
+easyemu run \
+  --machine microvm \                # microvm | q35
+  --memory 1536 --vcpus 4 \
+  --disk /disks/arch.raw --disk-overlay \
+  --kernel microvm-bzImage --cmdline "console=ttyS0 root=/dev/vda rw" \
+  --net tap --mac 52:54:00:56:4d:01 \
+  --display vnc --vnc 127.0.0.1:5900 \
+  --serial file:console.log \
+  --work /work
 ```
 
-> 注意：现 daemon 的 `Request` **拒绝未知字段**（`json: unknown field`）——Rust 版用 `#[serde(deny_unknown_fields)]` 保持一致的严格性，避免「发了没生效却 200」。
+`q35` 加：`--firmware /usr/share/OVMF/OVMF_CODE_4M.fd --vars ...`、`--tpm ...`、`--ahci`/`--nvme` 等。这些是 **easyemu 的 flag 名**，与 qemu 无关。
+
+### 4.2 自定义输入协议（easyemu 原生）
+
+一个**小而稳定的自有协议**，用于桌面交互（这是 easyemu 的卖点）。可以是同进程 API、unix socket，或 HTTP：
+
+```
+input.pointer_move  { x, y }              # 绝对坐标（tablet），像素
+input.pointer_click { x, y, button }      # 左/右/中
+input.pointer_drag  { x1, y1, x2, y2 }
+input.key           { scancode | keysym } # 按下+抬起
+input.text          { text }              # 逐字符
+input.reset
+```
+
+- 语义由 easyemu 定义，**直接映射到 virtio-input 事件**（不是 QEMU 的 `input-send-event`/`send-key` 那套 union）。
+- 传输层可以是本地 unix socket（`<work>/easyemu.sock`）或一个极薄的 HTTP；**先做 unix socket + JSON 行协议**，简单、无依赖。
+
+### 4.3 内置 VNC 服务器
+
+- easyemu **自己跑 VNC（RFB 3.8）服务器**，监听 `127.0.0.1:5900`（或配置）。
+- 帧来源是 **virtio-gpu 的 scanout 帧缓冲**（不是 qemu 的 `-vnc`）。
+- noVNC 页（`/usr/share/novnc`）连的仍是 VNC，但现在是 easyemu 的 VNC，不是 qemu 的。
+- 若将来要浏览器直连，easyemu 也可内置 websockify（把 RFB 包成 WebSocket）——但那属于显示层，不是输入协议。
+
+### 4.4 与 easyvm Go daemon 的关系
+
+**暂不兼容。** easyemu 先做成一个能独立 `run` 起 microvm/q35、能 noVNC 看画面、能收发输入协议的进程。将来 Go daemon 若要驱动它，再在 easyemu 上加一层适配即可（那时契约已稳定）。**现在不背 easyvm 的 REST 包袱。**
+
+> 这与我 M0 早先误做的「复制 daemon 的 Request/Response/State REST」正相反：那部分要删，换成 easyemu 自身的配置 + 输入协议。
 
 ---
 

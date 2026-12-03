@@ -1,6 +1,6 @@
 [package]
 name = "easyemu-cli"
-description = "The easyemu daemon binary: `easyemu serve --work DIR --http :8080`."
+description = "The easyemu daemon binary: `easyemu run --config machine.toml`."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -11,9 +11,8 @@ name = "easyemu"
 path = "src/main.rs"
 
 [dependencies]
-easyemu-protocol = { path = "../easyemu-protocol" }
+easyemu-config = { path = "../easyemu-config" }
 easyemu-vmm = { path = "../easyemu-vmm" }
 anyhow = { workspace = true }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-serde_json = { workspace = true }

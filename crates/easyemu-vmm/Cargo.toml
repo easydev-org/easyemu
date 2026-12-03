@@ -1,11 +1,18 @@
 [package]
 name = "easyemu-vmm"
-description = "KVM-backed x86_64 machine: memory, vCPU threads, and the microvm/q35 machine types."
+description = "KVM-backed x86_64 machine: memory, vCPU threads, microvm/q35 machine types."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+easyemu-config = { path = "../easyemu-config" }
 anyhow = { workspace = true }
+thiserror = { workspace = true }
 tracing = { workspace = true }
+kvm-ioctls = { workspace = true }
+kvm-bindings = { workspace = true }
+vm-memory = { workspace = true }
+linux-loader = { workspace = true }
+libc = "0.2"
