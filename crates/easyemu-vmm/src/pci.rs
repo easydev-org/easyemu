@@ -129,6 +129,10 @@ pub struct Slot {
     pub dev_obj: Box<dyn PciDevice>,
     /// BARs live alongside the device; the bridge owns the guest-programmed addresses.
     pub bars: Vec<Bar>,
+    /// PCI command register (config 0x04). Persisted so pci_enable_device()/reads see the bits the
+    /// guest set (MEM/IO/bus-master). MEASURED: returning 0 always made some drivers (nvme) fail
+    /// probe with -EINVAL after "enabling device".
+    pub command: u16,
 }
 
 /// The host bridge: a flat list of slots (single bus, like a microvm's one PCI bus).
@@ -145,7 +149,7 @@ impl PciBridge {
 
     pub fn add(&mut self, bus: u8, dev: u8, func: u8, dev_obj: Box<dyn PciDevice>) {
         let bars = dev_obj.bars();
-        self.slots.push(Slot { bus, dev, func, dev_obj, bars });
+        self.slots.push(Slot { bus, dev, func, dev_obj, bars, command: 0 });
     }
 
     fn find(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Slot> {
@@ -199,7 +203,8 @@ impl PciBridge {
             0x01 => (vid >> 8) as u8,
             0x02 => (did & 0xff) as u8,
             0x03 => (did >> 8) as u8,
-            0x04 | 0x05 => 0x00, // command: bridge does not gate decode; guest sets it, we ignore
+            0x04 => (slot.command & 0xff) as u8, // command low
+            0x05 => (slot.command >> 8) as u8,   // command high
             0x06 => if caps.is_some() { 0x10 } else { 0x00 }, // status low: CAPABILITIES_LIST
             0x07 => 0x00,        // status high
             0x08 => 0x00,        // revision
@@ -297,7 +302,16 @@ impl PciBridge {
             }
             return;
         }
-        // Command register (0x04/0x05): ignore (no decode gating). Interrupt line (0x3c): ignore.
+        // Command register (0x04/0x05): persist the bits the guest sets.
+        if reg == 0x04 || reg == 0x05 {
+            let b = val.to_le_bytes();
+            for (i, &byte) in b.iter().enumerate().take(len.min(4)) {
+                let off = reg.wrapping_add(i as u8);
+                if off == 0x04 { slot.command = (slot.command & 0xff00) | byte as u16; }
+                else if off == 0x05 { slot.command = (slot.command & 0x00ff) | ((byte as u16) << 8); }
+            }
+            return;
+        }
         // Device-specific config bytes (e.g. LPC PMBASE) at 0x40..: deliver to the device.
         if reg >= 0x40 {
             let bytes = val.to_le_bytes();

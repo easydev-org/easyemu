@@ -220,17 +220,17 @@ impl Nvme {
             let prp2 = u64::from_le_bytes(c[32..40].try_into().unwrap());
             self.sqs[qi].head = (self.sqs[qi].head + 1) % sq.size;
 
-            let (status, cqid) = if qid == 0 {
+            let (status, result, cqid) = if qid == 0 {
                 self.admin_cmd(opcode, prp1, cdw10, cdw11, mem)
             } else {
                 self.io_cmd(opcode, prp1, prp2, cdw10, cdw11, cdw12, mem)
             };
             let cqid = cqid.unwrap_or(self.sqs[qi].cqid);
-            self.finish_cq(cqid, self.sqs[qi].head, qid, cid, status, mem);
+            self.finish_cq(cqid, self.sqs[qi].head, qid, cid, status, result, mem);
         }
     }
 
-    fn admin_cmd(&mut self, opcode: u8, prp1: u64, cdw10: u32, _cdw11: u32, mem: &GuestMem) -> (u16, Option<u16>) {
+    fn admin_cmd(&mut self, opcode: u8, prp1: u64, cdw10: u32, cdw11: u32, mem: &GuestMem) -> (u16, u32, Option<u16>) {
         match opcode {
             ADM_IDENTIFY => {
                 let cns = cdw10 & 0xff;
@@ -266,12 +266,21 @@ impl Nvme {
                     buf[131] = 0; // Rp
                     let _ = mem.write_slice(&buf, GuestAddress(prp1));
                 }
-                (0, None)
+                (0, 0, None)
             }
             ADM_SET_FEATURES | ADM_GET_FEATURES => {
-                // Return 0 result; for GET_FEATURES the CQ result dword could carry a value; a zero
-                // result is accepted for the features Linux sets (e.g. number of queues).
-                (0, None)
+                // FID (feature id) is cdw10 bits 7:0. FID=0x07 = Number of Queues: the completion's
+                // result dword (DW0) must report the granted 0-based queue count as
+                // (NSQR | NSQC<<16). MEASURED: returning 0 made Linux's nvme_set_queue_count compute
+                // nr_io_queues == 0 and fail probe with -EINVAL (-22). Grant MAX_Q-1 of each.
+                let fid = cdw10 & 0xff;
+                if fid == 0x07 {
+                    let n = (MAX_Q - 1) & 0xffff; // 0-based number of SQ and CQ
+                    let result = n | (n << 16);
+                    (0, result, None)
+                } else {
+                    (0, 0, None)
+                }
             }
             ADM_CREATE_CQ => {
                 // cdw10: QID(15:0) | QSIZE(31:16) ; cdw11: PC(0) | IEN(1) | IV(31:16)
@@ -283,14 +292,14 @@ impl Nvme {
                     self.cqs[qid as usize].head = 0;
                     self.cqs[qid as usize].tail = 0;
                     self.cqs[qid as usize].phase = 1;
-                    self.cqs[qid as usize].vector = ((_cdw11 >> 16) & 0xffff) as u16;
+                    self.cqs[qid as usize].vector = ((cdw11 >> 16) & 0xffff) as u16;
                 }
-                (0, None)
+                (0, 0, None)
             }
             ADM_CREATE_SQ => {
                 let qid = (cdw10 & 0xffff) as u16;
                 let qsize = ((cdw10 >> 16) & 0xffff) as u16 + 1;
-                let cqid = ((_cdw11 >> 16) & 0xffff) as u16;
+                let cqid = ((cdw11 >> 16) & 0xffff) as u16;
                 if qid as usize <= MAX_Q as usize {
                     self.sqs[qid as usize].size = qsize;
                     self.sqs[qid as usize].base = prp1;
@@ -298,23 +307,23 @@ impl Nvme {
                     self.sqs[qid as usize].tail = 0;
                     self.sqs[qid as usize].cqid = cqid;
                 }
-                (0, None)
+                (0, 0, None)
             }
             ADM_DELETE_SQ => {
                 let qid = (cdw10 & 0xffff) as usize;
                 if qid <= MAX_Q as usize { self.sqs[qid] = Sq::default(); }
-                (0, None)
+                (0, 0, None)
             }
             ADM_DELETE_CQ => {
                 let qid = (cdw10 & 0xffff) as usize;
                 if qid <= MAX_Q as usize { self.cqs[qid] = Cq::default(); }
-                (0, None)
+                (0, 0, None)
             }
-            _ => (0, None), // unknown admin cmd: succeed quietly for robustness
+            _ => (0, 0, None), // unknown admin cmd: succeed quietly for robustness
         }
     }
 
-    fn io_cmd(&mut self, opcode: u8, prp1: u64, prp2: u64, cdw10: u32, cdw11: u32, cdw12: u32, mem: &GuestMem) -> (u16, Option<u16>) {
+    fn io_cmd(&mut self, opcode: u8, prp1: u64, prp2: u64, cdw10: u32, cdw11: u32, cdw12: u32, mem: &GuestMem) -> (u16, u32, Option<u16>) {
         let lba = ((cdw11 as u64) << 32) | cdw10 as u64;
         let nlb = (cdw12 & 0xffff) as u64 + 1; // number of logical blocks
         let bytes = nlb * SECTOR;
@@ -344,7 +353,7 @@ impl Nvme {
                         // Read the next entry from the PRP list at `prp`.
                         let mut b = [0u8; 8];
                         if mem.read_slice(&mut b, GuestAddress(prp + (list_idx as u64) * 8)).is_err() {
-                            return (1, None);
+                            return (1, 0, None);
                         }
                         list_idx += 1;
                         u64::from_le_bytes(b)
@@ -354,7 +363,7 @@ impl Nvme {
                     let n = remaining.min(4096);
                     pages.push((page_addr, n));
                     remaining -= n;
-                    if list_idx > 512 { return (1, None); } // safety
+                    if list_idx > 512 { return (1, 0, None); } // safety
                 }
             }
             // Transfer each page chunk between disk and guest memory.
@@ -362,24 +371,24 @@ impl Nvme {
             for (addr, len) in pages {
                 if opcode == IO_READ {
                     if self.disk.read_exact_at(&mut gbuf[off..off + len], lba * SECTOR + off as u64).is_err() {
-                        return (1, None);
+                        return (1, 0, None);
                     }
                     let _ = mem.write_slice(&gbuf[off..off + len], GuestAddress(addr));
                 } else {
                     let _ = mem.read_slice(&mut gbuf[off..off + len], GuestAddress(addr));
                     if self.disk.write_all_at(&gbuf[off..off + len], lba * SECTOR + off as u64).is_err() {
-                        return (1, None);
+                        return (1, 0, None);
                     }
                 }
                 off += len;
             }
-            return (0, None);
+            return (0, 0, None);
         }
         // FLUSH etc: success.
-        (0, None)
+        (0, 0, None)
     }
 
-    fn finish_cq(&mut self, cqid: u16, sq_head: u16, sq_id: u16, cid: u16, status: u16, mem: &GuestMem) {
+    fn finish_cq(&mut self, cqid: u16, sq_head: u16, sq_id: u16, cid: u16, status: u16, result: u32, mem: &GuestMem) {
         let cqi = cqid as usize;
         if cqi > MAX_Q as usize { return; }
         if self.cqs[cqi].size == 0 || self.cqs[cqi].base == 0 { return; }
@@ -393,6 +402,7 @@ impl Nvme {
         // bytes (written at 4..12 instead of 8..16) the phase bit read as 0 and every admin command
         // timed out (Identify Controller -> EFI_NOT_FOUND, NVMe never bound, no boot device).
         let mut e = [0u8; 16];
+        e[0..4].copy_from_slice(&result.to_le_bytes());     // DW0 command-specific result
         e[8..10].copy_from_slice(&sq_head.to_le_bytes());   // DW2 SQHD
         e[10..12].copy_from_slice(&sq_id.to_le_bytes());    // DW2 SQID
         e[12..14].copy_from_slice(&cid.to_le_bytes());      // DW3 CID
