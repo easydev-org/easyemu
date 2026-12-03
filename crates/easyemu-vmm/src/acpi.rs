@@ -63,11 +63,17 @@ pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
     madt.extend_from_slice(&0xFEE0_0000u32.to_le_bytes()); // local APIC address
     madt.extend_from_slice(&1u32.to_le_bytes()); // flags: PC-AT compat (8259 present)
     for cpu in 0..ncpus {
-        madt.push(0); // type 0: processor local APIC
-        madt.push(8); // length
-        madt.push(cpu); // ACPI processor UID
-        madt.push(cpu); // APIC ID
+        // = TYPE 9: PROCESSOR LOCAL x2APIC (the modern structure) ==========================
+        // MEASURED: with only a type-0 (xAPIC) LAPIC entry while the guest runs in x2APIC mode, the
+        // guest's x2APIC LAPIC timer never fires and the boot parks in HLT at systemd coldplug. QEMU
+        // emits type 9 in x2apic mode (hw/i386/acpi-common.c). Type 9 is 16 bytes:
+        //   type(1) len(1) reserved(2) x2apic_id(4) flags(4) acpi_uid(4)
+        madt.push(9); // type 9
+        madt.push(16); // length
+        madt.extend_from_slice(&0u16.to_le_bytes()); // reserved
+        madt.extend_from_slice(&(cpu as u32).to_le_bytes()); // x2APIC ID
         madt.extend_from_slice(&1u32.to_le_bytes()); // flags: enabled
+        madt.extend_from_slice(&(cpu as u32).to_le_bytes()); // ACPI processor UID
     }
     // type 1: IOAPIC
     madt.push(1);

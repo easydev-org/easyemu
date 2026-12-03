@@ -109,6 +109,21 @@ impl MicroVm {
         // and never reaches userspace - it needs a timer to calibrate the TSC.
         if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
             vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
+            // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
+            // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
+            // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
+            // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
+            {
+                let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
+                cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
+                // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
+                cap.args[0] = 0b11;
+                let _ = vm.enable_cap(&cap); // ignore if the host lacks it (older kernel)
+                let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
+                cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
+                cap2.args[0] = 1;
+                let _ = vm.enable_cap(&cap2);
+            }
             // PIT is optional; gate it so we can test with and without.
             if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
                 vm.create_pit2(kvm_bindings::kvm_pit_config::default())
@@ -311,6 +326,16 @@ impl MicroVm {
             if e.function == KVM_CPUID_FEATURES && e.index == 0 {
                 e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
             }
+            // x2APIC topology leaves: EDX is the x2APIC ID. Our MADT declares LAPIC id 0, so every
+            // topology sub-leaf must report 0 too, or the guest logs
+            // `APIC ID mismatch. CPUID: 0x11 APIC: 0x0` and interrupt delivery goes wrong.
+            if e.function == 0x0B || e.function == 0x1F {
+                e.edx = 0;
+            }
+            // LEAF 1 EBX[31:24] = initial APIC ID. Force it to 0 so it agrees with the MADT.
+            if e.function == 1 && e.index == 0 {
+                e.ebx = (e.ebx & 0x00ff_ffff) | (0u32 << 24);
+            }
         }
         if !have_sig {
             // If the host cpuid did not list the KVM leaves at all, add both. (FamStructWrapper has no
@@ -386,6 +411,9 @@ impl MicroVm {
                 }
                 VcpuExit::IrqWindowOpen => {
                     tracing::debug!("irq window open");
+                }
+                VcpuExit::Intr => {
+                    tracing::debug!("guest interrupt window");
                 }
                 other => {
                     tracing::warn!(?other, "unhandled KVM exit");
