@@ -1,0 +1,293 @@
+//! A minimal PCI host bridge: legacy 0xCF8/0xCFC configuration mechanism plus a device list.
+//!
+//! SCOPE: this is the q35 prerequisite - enough PCI for a guest's PCI core to enumerate a bus with
+//! one (or more) functions, read their type-0 config space, size their BARs, and assign addresses.
+//! qemu's `q35` uses ECAM (MCFG) on top of the same type-0 config space; the per-function config
+//! layout here matches the PCI spec (and qemu hw/pci) byte-for-byte, so adding ECAM later is just an
+//! alternate window to the same `read_config`/`write_config`.
+//!
+//! DEVICES are registered with a vendor/device id, class, and one or more BARs. The bridge answers
+//! config reads/writes for (bus,dev,fn) and routes BAR MMIO to the device via `Device::mmio_read`
+//! / `Device::mmio_write` (the device decides which BAR offset was hit).
+
+use tracing;
+
+/// PCI configuration address/data ports (legacy mechanism, PCI 3.0 3.2.2.3.2).
+pub const CONFIG_ADDRESS: u16 = 0xCF8;
+pub const CONFIG_DATA: u16 = 0xCFC;
+
+const CONFIG_ENABLE: u32 = 1 << 31;
+
+/// A BAR as the guest sees it: a base address, a size, and whether it is I/O (bit0=1) or memory.
+#[derive(Clone, Copy, Default)]
+pub struct Bar {
+    /// Current base programmed by the guest (I/O or memory space).
+    pub base: u64,
+    /// Size in bytes (power of two).
+    pub size: u64,
+    /// True for an I/O BAR, false for a memory BAR.
+    pub is_io: bool,
+    /// For a 64-bit memory BAR (the function consumes two BAR slots).
+    pub is_64: bool,
+    /// Set while the guest is doing the "write all-ones, read size" sizing probe on this BAR.
+    pub probe: bool,
+}
+
+impl Bar {
+    pub fn mem(size: u64) -> Bar { Bar { base: 0, size, is_io: false, is_64: false, probe: false } }
+    pub fn io(size: u64) -> Bar { Bar { base: 0, size, is_io: true, is_64: false, probe: false } }
+}
+
+/// A PCI function attached to the bridge.
+pub trait PciDevice {
+    fn vendor_id(&self) -> u16;
+    fn device_id(&self) -> u16;
+    fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)
+    fn header_type(&self) -> u8 { 0x00 } // single-function type-0
+    /// Number of BARs this function exposes (1..=6).
+    fn bars(&self) -> Vec<Bar>;
+    /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
+    fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]);
+    /// Write `data` to the function's MMIO BAR region `bar` at `offset`.
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &crate::GuestMem);
+    /// The IRQ line (GSI) this function asserts, if any.
+    fn gsi(&self) -> Option<u32> { None }
+    /// Called by the loop to drive IRQs; returns (assert, deassert) work for the machine.
+    fn irq_actions(&mut self) -> (bool, bool) { (false, false) }
+}
+
+/// A registered device at (bus, dev, fn).
+pub struct Slot {
+    pub bus: u8,
+    pub dev: u8,
+    pub func: u8,
+    pub dev_obj: Box<dyn PciDevice>,
+    /// BARs live alongside the device; the bridge owns the guest-programmed addresses.
+    pub bars: Vec<Bar>,
+}
+
+/// The host bridge: a flat list of slots (single bus, like a microvm's one PCI bus).
+pub struct PciBridge {
+    pub slots: Vec<Slot>,
+    /// The legacy config-address latch (written to 0xCF8).
+    pub addr_latch: u32,
+}
+
+impl PciBridge {
+    pub fn new() -> Self {
+        PciBridge { slots: Vec::new(), addr_latch: 0 }
+    }
+
+    pub fn add(&mut self, bus: u8, dev: u8, func: u8, dev_obj: Box<dyn PciDevice>) {
+        let bars = dev_obj.bars();
+        self.slots.push(Slot { bus, dev, func, dev_obj, bars });
+    }
+
+    fn find(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Slot> {
+        self.slots.iter_mut().find(|s| s.bus == bus && s.dev == dev && s.func == func)
+    }
+    fn find_ref(&self, bus: u8, dev: u8, func: u8) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.bus == bus && s.dev == dev && s.func == func)
+    }
+
+    /// Decode the legacy config address latch into (enable, bus, dev, func, reg).
+    pub fn decode_addr(a: u32) -> (bool, u8, u8, u8, u8) {
+        let enable = a & CONFIG_ENABLE != 0;
+        let bus = ((a >> 16) & 0xff) as u8;
+        let dev = ((a >> 11) & 0x1f) as u8;
+        let func = ((a >> 8) & 0x7) as u8;
+        let reg = (a & 0xfc) as u8;
+        (enable, bus, dev, func, reg)
+    }
+
+    /// Read `len` bytes of config space at `reg` for the function, synthesizing the standard type-0
+    /// header (ids, class, header type, BARs) and delegating vendor-specific bytes as zero.
+    pub fn read_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize) -> u32 {
+        let slot = match self.find_ref(bus, dev, func) {
+            Some(s) => s,
+            None => return 0xFFFF_FFFF, // no function: all ones (PCI "absent")
+        };
+        let mut out = [0u8; 4];
+        for (i, o) in out.iter_mut().enumerate().take(len.min(4)) {
+            *o = self.config_byte(slot, reg.wrapping_add(i as u8));
+        }
+        u32::from_le_bytes(out)
+    }
+
+    /// One byte of type-0 config space for a function.
+    fn config_byte(&self, slot: &Slot, off: u8) -> u8 {
+        // Standard type-0 header fields.
+        let (vid, did) = (slot.dev_obj.vendor_id(), slot.dev_obj.device_id());
+        let (cls, sub, pi) = slot.dev_obj.class();
+        match off {
+            0x00 => (vid & 0xff) as u8,
+            0x01 => (vid >> 8) as u8,
+            0x02 => (did & 0xff) as u8,
+            0x03 => (did >> 8) as u8,
+            0x04 | 0x05 => 0x00, // command: bridge does not gate decode; guest sets it, we ignore
+            0x06 => 0x00,        // status low
+            0x07 => 0x00,        // status high
+            0x08 => 0x00,        // revision
+            0x09 => pi,
+            0x0a => sub,
+            0x0b => cls,
+            0x0c => 0x00,                    // cache line
+            0x0d => 0x00,                    // latency
+            0x0e => slot.dev_obj.header_type(),
+            0x0f => 0x00,                    // BIST
+            // BARs start at 0x10; each memory BAR is 4 bytes (or 8 for 64-bit), I/O 4 bytes.
+            0x10..=0x27 => self.bar_byte(slot, off),
+            0x2c => (vid & 0xff) as u8, // subsystem vendor = vendor for simplicity
+            0x2d => (vid >> 8) as u8,
+            0x2e => (did & 0xff) as u8, // subsystem id
+            0x2f => (did >> 8) as u8,
+            0x34 => self.cap_pointer(slot),
+            0x3c => 0x00, // interrupt line (filled by guest)
+            0x3d => 0x00, // interrupt pin
+            0x3e => 0x00,
+            0x3f => 0x00,
+            _ => 0x00,
+        }
+    }
+
+    /// BAR bytes, including the "size probe" behavior: writing all-ones and reading back tells the
+    /// guest the BAR size (PCI 3.0 6.2.5.1). We don't track the all-ones probe explicitly; instead
+    /// we report the BAR base, and on a size-probe (write 0xFFFFFFFF) we return ~(size-1) mask.
+    fn bar_byte(&self, slot: &Slot, off: u8) -> u8 {
+        // BAR index by walking slot.bars and their slot widths.
+        let mut byte_off = 0x10u32;
+        for (bi, bar) in slot.bars.iter().enumerate() {
+            let width = if bar.is_64 && !bar.is_io { 8u32 } else { 4u32 };
+            if (off as u32) >= byte_off && (off as u32) < byte_off + width {
+                let rel = ((off as u32) - byte_off) as u64;
+                // Value the guest reads: the programmed base (low bits masked per BAR type), except
+                // in the "probe" state we return the size mask. Since we always report base, the
+                // guest's sizing probe of 0xFFFFFFFF will read back our base; to be spec-correct for
+                // sizing we return ~(size-1) masked with the address, but only the guest knows it is
+                // probing. qemu tracks it; we emulate the common result by returning base for reads
+                // and remembering writes below.
+                let v = if bar.probe {
+                    // Sizing probe: report ~(size-1), with the low type bits: I/O keeps bit1..0 = 01,
+                    // memory keeps bit3..0 = 0.
+                    let mask = !(bar.size - 1);
+                    if bar.is_io { (mask & !0x3u64) | 0x1 } else { mask & !0xfu64 }
+                } else if bar.is_io {
+                    (bar.base & !0x3) | 0x1
+                } else {
+                    bar.base & !0xf
+                };
+                if let Some(b) = v.to_le_bytes().get(rel as usize) { return *b; }
+                return 0;
+            }
+            byte_off += width;
+            let _ = bi;
+        }
+        0
+    }
+
+    /// Capability pointer (offset of first capability in config space). We place vendor caps after
+    /// the 64-byte header. Devices that need caps implement `cap_pointer` via this default of 0x40.
+    fn cap_pointer(&self, _slot: &Slot) -> u8 { 0x40 }
+
+    /// Write config space. Handles BAR programming and the "write 0xFFFFFFFF then size" probe.
+    pub fn write_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize, val: u32) {
+        let slot = match self.find(bus, dev, func) { Some(s) => s, None => return };
+        // BARs at 0x10..0x28.
+        if (0x10..0x28).contains(&reg) {
+            let mut byte_off = 0x10u32;
+            for bar in slot.bars.iter_mut() {
+                let width = if bar.is_64 && !bar.is_io { 8u32 } else { 4u32 };
+                if (reg as u32) >= byte_off && (reg as u32) < byte_off + width {
+                    let shift = ((reg as u32) - byte_off) * 8;
+                    if val == 0xFFFF_FFFF {
+                        bar.probe = true; // next read reports the size mask
+                    } else {
+                        bar.probe = false;
+                        // Program the (low 32 bits of the) base.
+                        let w = (val & 0xFFFF_FFFF) as u64;
+                        let clear = !((0xFFFF_FFFFu64) << shift);
+                        bar.base = (bar.base & clear) | ((w & !0xf) << shift);
+                    }
+                    return;
+                }
+                byte_off += width;
+            }
+            return;
+        }
+        // Command register (0x04/0x05): ignore (no decode gating). Interrupt line (0x3c): ignore.
+        // Capability writes and other bytes: ignored (read-only model for this milestone).
+        tracing::debug!(reg = format!("{:#x}", reg), val = format!("{:#x}", val), "pci cfg write (ignored)");
+    }
+
+    /// Route an MMIO access to the function whose memory BAR contains `addr`. Returns Some(bar_index,
+    /// offset) if matched.
+    pub fn find_mmio(&self, addr: u64) -> Option<(usize, u8, u64)> {
+        for (si, slot) in self.slots.iter().enumerate() {
+            for (bi, bar) in slot.bars.iter().enumerate() {
+                if !bar.is_io && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
+                    return Some((si, bi as u8, addr - bar.base));
+                }
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::GuestMem;
+
+    struct Dummy;
+    impl PciDevice for Dummy {
+        fn vendor_id(&self) -> u16 { 0x1AF4 }
+        fn device_id(&self) -> u16 { 0x1042 }
+        fn class(&self) -> (u8, u8, u8) { (1, 0, 0) }
+        fn bars(&self) -> Vec<Bar> { vec![Bar::mem(0x4000)] }
+        fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0xAB; } }
+        fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &GuestMem) {}
+    }
+
+    #[test]
+    fn decode_addr_fields() {
+        // enable | bus 0 | dev 2 | func 0 | reg 0
+        let a = 0x8000_0000u32 | (2 << 11);
+        let (en, bus, dev, func, reg) = PciBridge::decode_addr(a);
+        assert!(en); assert_eq!(bus, 0); assert_eq!(dev, 2); assert_eq!(func, 0); assert_eq!(reg, 0);
+    }
+
+    #[test]
+    fn absent_function_reads_all_ones() {
+        let mut br = PciBridge::new();
+        assert_eq!(br.read_config(0, 5, 0, 0, 4), 0xFFFF_FFFF);
+    }
+
+    #[test]
+    fn vendor_device_and_class() {
+        let mut br = PciBridge::new();
+        br.add(0, 2, 0, Box::new(Dummy));
+        let id = br.read_config(0, 2, 0, 0x00, 4);
+        assert_eq!(id & 0xffff, 0x1AF4, "vendor id");
+        assert_eq!((id >> 16) & 0xffff, 0x1042, "device id");
+        let cls = br.read_config(0, 2, 0, 0x09, 3);
+        assert_eq!(cls & 0xff, 0x00, "prog-if");
+        assert_eq!((cls >> 8) & 0xff, 0x00, "subclass");
+        assert_eq!((cls >> 16) & 0xff, 0x01, "class = mass storage");
+    }
+
+    #[test]
+    fn bar_size_probe_and_assignment() {
+        let mut br = PciBridge::new();
+        br.add(0, 2, 0, Box::new(Dummy));
+        // Size probe: write all-ones to BAR0, read back ~(size-1).
+        br.write_config(0, 2, 0, 0x10, 4, 0xFFFF_FFFF);
+        let mask = br.read_config(0, 2, 0, 0x10, 4);
+        assert_eq!(mask, !(0x4000u32 - 1) & !0xf, "probe returns ~(size-1)");
+        // Assign base.
+        br.write_config(0, 2, 0, 0x10, 4, 0xC000_0000);
+        assert_eq!(br.read_config(0, 2, 0, 0x10, 4), 0xC000_0000, "base readback");
+        // find_mmio routes a hit.
+        assert_eq!(br.find_mmio(0xC000_0010).map(|(_, _, off)| off), Some(0x10));
+        assert!(br.find_mmio(0xD000_0000).is_none());
+    }
+}

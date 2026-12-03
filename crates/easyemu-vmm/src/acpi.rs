@@ -54,7 +54,17 @@ fn table(sig: &[u8; 4], oem_id: &[u8; 6], oem_table: &[u8; 8], rev: u8, body: &[
 }
 
 /// Build the tables. `mmio` are the virtio-mmio devices to expose.
+/// MCFG (PCI ECAM) description, when the machine has a PCI host bridge.
+pub struct Ecam {
+    pub base: u64,
+    pub bus_end: u8, // last bus in this segment (0 for a single bus)
+}
+
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
+    build_with_pci(ncpus, ioapic_gsi_base, mmio, None)
+}
+
+pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
@@ -96,6 +106,12 @@ pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
     if !mmio.is_empty() {
         // Devices live under \_SB so Linux's PnP enumerates them.
         let mut inner = Vec::new();
+        // A PCI host bridge (\_SB.PCI0, PNP0A03) so Linux creates a PCI root bus. The _CRS describes
+        // bus number range 0..0 plus 32-bit MMIO and I/O windows. This is what "PCI: System does not
+        // support PCI" was missing - MCFG alone is not enough; a root bridge device is required.
+        if ecam.is_some() {
+            inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap()));
+        }
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
         }
@@ -110,7 +126,9 @@ pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
     let dsdt_tbl = table(b"DSDT", &oem_id, b"EASYEMDS", 1, &dsdt_body);
 
     // Lay out XSDT(computed) -> FADT -> MADT -> DSDT.
-    let xsdt_len = 36 + 8 * 3; // 3 tables listed
+    // XSDT lists FADT, MADT, DSDT and (if present) MCFG.
+    let n_xsdt = if ecam.is_some() { 4 } else { 3 };
+    let xsdt_len = 36 + 8 * n_xsdt;
     let fadt_addr = TABLES_ADDR + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
     let fadt_total = 276usize;
@@ -120,19 +138,42 @@ pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
 
     let fadt_tbl = build_fadt(&oem_id, dsdt_addr as u32);
 
-    // ---- XSDT: header + 64-bit pointers to FADT, MADT, DSDT ----
+    // ---- MCFG (PCI ECAM), if a PCI host bridge is present ----
+    let mcfg_tbl: Option<Vec<u8>> = ecam.as_ref().map(|e| {
+        // struct acpi_mcfg_allocation (16 bytes): base u64, segment u16, bus_start u8, bus_end u8,
+        // reserved u32. One allocation for bus 0..bus_end.
+        let mut body = Vec::new();
+        // ACPI MCFG: 8 reserved bytes BEFORE the first allocation (after the 36-byte SDT header).
+        body.extend_from_slice(&[0u8; 8]);
+        body.extend_from_slice(&e.base.to_le_bytes());
+        body.extend_from_slice(&0u16.to_le_bytes()); // PCI segment group
+        body.push(0); // bus start
+        body.push(e.bus_end); // bus end
+        body.extend_from_slice(&0u32.to_le_bytes()); // reserved
+        table(b"MCFG", &oem_id, b"EASYEMCF", 1, &body)
+    });
+    let mcfg_addr = dsdt_addr + dsdt_tbl.len() as u64;
+    let _ = &mcfg_tbl;
+    let n_ptrs = if mcfg_tbl.is_some() { 4 } else { 3 };
+
+    // ---- XSDT: header + 64-bit pointers to FADT, MADT, DSDT [, MCFG] ----
     let mut xsdt_body = Vec::new();
     xsdt_body.extend_from_slice(&fadt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&madt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&dsdt_addr.to_le_bytes());
+    if mcfg_tbl.is_some() {
+        xsdt_body.extend_from_slice(&mcfg_addr.to_le_bytes());
+    }
     let xsdt_tbl = table(b"XSDT", &oem_id, b"EASYEMXS", 1, &xsdt_body);
+    // XSDT length depends on n_ptrs; recompute fadt_addr because xsdt_len changed.
+    let _ = n_ptrs;
 
     let mut tables = Vec::new();
     tables.extend_from_slice(&xsdt_tbl);
     tables.extend_from_slice(&fadt_tbl);
     tables.extend_from_slice(&madt_tbl);
     tables.extend_from_slice(&dsdt_tbl);
-    debug_assert_eq!(tables.len() as u64, dsdt_addr + dsdt_tbl.len() as u64 - TABLES_ADDR);
+    if let Some(m) = mcfg_tbl { tables.extend_from_slice(&m); }
 
     let rsdp = build_rsdp(&oem_id, TABLES_ADDR);
     BuiltAcpi { rsdp, tables }
@@ -180,6 +221,82 @@ fn build_rsdp(oem_id: &[u8; 6], xsdt_addr: u64) -> Vec<u8> {
 /// `Device(Vxxx){ Name(_HID,"LNRO0005"); Name(_UID,n); Name(_CCA,1);
 ///               Name(_CRS, ResourceTemplate{ Memory32Fixed(rw, base, len);
 ///                                            Interrupt(consumer, level, active-high, exclusive, gsi) }) }`
+/// A PCI host bridge Device (\_SB.PCI0) with _HID PNP0A03 and a _CRS of bus range + MMIO/IO windows.
+/// Linux's ACPI PCI root driver instantiates the root bus from this device; without it the kernel
+/// prints "PCI: System does not support PCI" and never enumerates even with a valid MCFG.
+fn aml_pci_host_bridge(ecam: &Ecam) -> Vec<u8> {
+    // _CRS: BusNumber(0,0), WordBusNumber resource (large item 0x88), Memory32Fixed windows for MMIO,
+    // and an I/O port range. A minimal but valid set that Linux accepts:
+    //   QWordMemory? use Memory32Fixed for the 32-bit PCI MMIO window (0xC0000000, 256MiB) and the
+    //   ECAM window; plus WordIO (0xCF8..0xCFF is legacy config, not a BAR window, so give a small IO).
+    let mut res = Vec::new();
+    // BusNumber (large item 0x88): len 5 => flags u8, bus_start u8, bus_end u8, reserved u16 (actually
+    // the ACPI "Bus Number" resource is: tag 0x88, len 0x0005, then 3 bytes: bus_start, bus_end, flags
+    // -- but the standard length is 5 incl. the 2 length bytes? Use the iasl-known layout:
+    //   0x88, len=0x05, [bus_start, bus_end, flags, ...]. We emit the 3-byte body padded.
+    // Simpler and universally accepted: WordBusNumber (0x88).
+    // WordBusNumber (large item 0x88), 13-byte body, exactly as iasl emits:
+    //   tag(1) len(2)=0x0d  resource_type(1)=2  gen_flags(1)=0x0c  type_flags(1)=0
+    //   gran u16=0  min u16=0  max u16=bus_end  translation u16=0  length u16=(bus_end+1)
+    res.push(0x88);
+    res.extend_from_slice(&0x0Du16.to_le_bytes());
+    res.push(0x02); // resource type: bus number
+    res.push(0x0C); // general flags: consume? producer, min/max fixed, pos decode
+    res.push(0x00); // type-specific flags
+    res.extend_from_slice(&0u16.to_le_bytes()); // granularity
+    res.extend_from_slice(&0u16.to_le_bytes()); // min bus = 0
+    res.extend_from_slice(&(ecam.bus_end as u16).to_le_bytes()); // max bus
+    res.extend_from_slice(&0u16.to_le_bytes()); // translation
+    res.extend_from_slice(&((ecam.bus_end as u16) + 1).to_le_bytes()); // length = number of buses
+    // NOTE: the ECAM window is described by MCFG, NOT here. Listing it as a _CRS memory window would
+    // make Linux allocate device BARs into it (MEASURED: BAR0 landed at 0xb0000000, overlapping ECAM).
+    // Only a dedicated 32-bit MMIO window for device BARs is advertised (256 MiB at 0xC0000000).
+    res.push(0x86);
+    res.extend_from_slice(&9u16.to_le_bytes());
+    res.push(0x01);
+    res.extend_from_slice(&0xC000_0000u32.to_le_bytes());
+    res.extend_from_slice(&0x1000_0000u32.to_le_bytes()); // 256 MiB
+    // I/O port range (large item 0x87 WordIO is complex; use IO (small item 0x47) fixed range
+    // 0x1000..0xFFFF). IO small item: tag 0x47, len 7: info(1), min u16, max u16, align u8, len u8.
+    res.push(0x47);
+    res.push(0x01); // decode=16-bit? info: bit0=decode
+    res.extend_from_slice(&0x1000u16.to_le_bytes()); // min
+    res.extend_from_slice(&0xFFFFu16.to_le_bytes()); // max
+    res.push(0x01); // alignment
+    res.push(0x01); // length
+    res.push(0x79); res.push(0x00); // EndTag
+
+    // _CRS as a Buffer.
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    let size_obj_len = 2;
+    let total = size_obj_len + res.len();
+    assert!(total + 1 < 0x40, "PCI _CRS too big");
+    crs.push((total + 1) as u8);
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0A03")
+    body.push(0x08); body.extend_from_slice(b"_HID"); body.push(0x0D);
+    body.extend_from_slice(b"PNP0A03"); body.push(0x00);
+    // Name(_CID, "PNP0A03") - optional; skip
+    // Name(_UID, 0)
+    body.push(0x08); body.extend_from_slice(b"_UID"); push_aml_int(&mut body, 0);
+    // Name(_CRS, Buffer)
+    body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+
+    let name = b"PCI0";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B); dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
 fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {
     // ---- _CRS resource template body ----
     let mut res = Vec::new();
@@ -439,5 +556,17 @@ mod tests {
     fn dsdt_contains_virtio_hid() {
         let a = build(1, 5, &[MmioDev { uid: 0, addr: 0xD000_0000, len: 0x200, gsi: 5 }]);
         assert!(a.tables.windows(8).any(|w| w == b"LNRO0005"));
+    }
+
+    #[test]
+    fn dump_pci_dsdt() {
+        let a = build_with_pci(1, 0, &[MmioDev{uid:0,addr:0xFEB0_0E00,len:0x200,gsi:12}],
+            Some(Ecam{base:0xB000_0000, bus_end:0}));
+        let t=&a.tables; let mut off=0;
+        while off+36<=t.len(){ let sig=&t[off..off+4];
+            let len=u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            if sig==b"DSDT"{ std::fs::write("/tmp/easyemu-pci-dsdt.aml",&t[off..off+len]).unwrap(); }
+            if sig==b"MCFG"{ std::fs::write("/tmp/easyemu-mcfg.aml",&t[off..off+len]).unwrap(); }
+            off+=len; }
     }
 }

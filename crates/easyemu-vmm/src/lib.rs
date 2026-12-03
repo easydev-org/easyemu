@@ -17,6 +17,11 @@
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
 pub mod mptable;
+pub mod pci;
+pub mod virtio_pci_blk;
+/// The guest memory type used throughout the device models.
+pub type GuestMem = GuestMemoryMmap;
+
 pub mod uart8250;
 pub mod virtio_blk;
 pub mod virtio_gpu;
@@ -66,6 +71,11 @@ const VIRTIO_NET_GSI: u32 = 13;
 // Third virtio-mmio transport for the GPU (next 0x200 slot), own GSI.
 const VIRTIO_GPU_ADDR: u64 = 0xFEB0_1200;
 const VIRTIO_GPU_GSI: u32 = 14;
+// PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
+// bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
+const PCI_ECAM_ADDR: u64 = 0xB000_0000;
+const PCI_ECAM_SIZE: u64 = 0x0100_0000; // 16 MiB (16 buses' worth; we use bus 0)
+const PCI_BLK_GSI: u32 = 15;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -112,12 +122,15 @@ pub struct MicroVm {
     net: Option<VirtioNetMmio>,
     /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
     gpu: Option<VirtioGpuMmio>,
+    /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
+    pci: Option<pci::PciBridge>,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
     serial_path_for_tick: Option<String>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
     blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     gpu_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    pci_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// Which boot protocol the loaded kernel uses; the run loop picks the entry point accordingly.
@@ -352,6 +365,21 @@ impl MicroVm {
                 uid: 0, addr: VIRTIO_MMIO_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_GSI,
             });
         }
+        // = PCI host bridge (q35 prerequisite) ============================================
+        // Enabled by EASYEMU_PCI (or a q35 machine later). Exposes a modern virtio-pci-blk on bus 0,
+        // dev 2, fn 0, so a guest's PCI core enumerates a real function over legacy 0xCF8/0xCFC.
+        let mut pci_bridge: Option<pci::PciBridge> = None;
+        if std::env::var("EASYEMU_PCI").is_ok() {
+            let mut br = pci::PciBridge::new();
+            if let Some(d) = config.disks.first() {
+                let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
+                    .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+                let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
+                    .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
+                br.add(0, 2, 0, Box::new(dev));
+            }
+            pci_bridge = Some(br);
+        }
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
         if config.display.is_some() {
@@ -369,7 +397,10 @@ impl MicroVm {
         }
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if std::env::var("EASYEMU_ACPI").ok().as_deref() != Some("0") {
-            let acpi = acpi::build(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs);
+            let ecam = if pci_bridge.is_some() {
+                Some(acpi::Ecam { base: PCI_ECAM_ADDR, bus_end: 0 })
+            } else { None };
+            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam);
             mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
             mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
@@ -493,8 +524,8 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, net, gpu: gpu_dev, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
 
@@ -793,6 +824,11 @@ impl MicroVm {
                     self.gpu_irqfd = Some(vfd);
                 }
             }
+            if self.pci.is_some() {
+                if let Some(vfd) = mk(PCI_BLK_GSI) {
+                    self.pci_irqfd = Some(vfd);
+                }
+            }
         }
         // = LAPIC WATCHDOG (diagnostic) =====================================================
         // After 3s of wall clock, read the guest's real in-kernel LAPIC state from a dup'd vCPU fd
@@ -933,6 +969,21 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::IoOut(addr, data) => {
+                    // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
+                    if let Some(br) = self.pci.as_mut() {
+                        if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
+                            br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            continue;
+                        }
+                        if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
+                            let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                            if en {
+                                let val = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                                br.write_config(bus, dev, func, reg, data.len(), val);
+                            }
+                            continue;
+                        }
+                    }
                     // Route COM1 (0x3F8..0x3FF) through the full 16550A model. A write to THR is the
                     // console output; every other register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so
                     // a driver that reads it back sees a consistent chip.
@@ -966,6 +1017,15 @@ impl MicroVm {
                     for b in data.iter_mut() { *b = v; }
                 }
                 VcpuExit::IoIn(addr, data) => {
+                    // = PCI legacy config data read (0xCFC..0xCFF) ==========================
+                    if let Some(br) = self.pci.as_mut() {
+                        if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
+                            let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                            let v = if en { br.read_config(bus, dev, func, reg, data.len()) } else { 0xFFFF_FFFF };
+                            for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
+                            continue;
+                        }
+                    }
                     // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
                     // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
                     // returns 0xFF ("nothing there") - the honest value of an absent device - and we
@@ -989,8 +1049,29 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::MmioRead(addr, data) => {
+                    // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
+                    if addr >= PCI_ECAM_ADDR && addr < PCI_ECAM_ADDR + PCI_ECAM_SIZE {
+                        if let Some(br) = self.pci.as_mut() {
+                            let o = addr - PCI_ECAM_ADDR;
+                            let bus = ((o >> 20) & 0xff) as u8;
+                            let dev = ((o >> 15) & 0x1f) as u8;
+                            let func = ((o >> 12) & 0x7) as u8;
+                            let reg = ((o & 0xfff) & 0xfc) as u8;
+                            let v = br.read_config(bus, dev, func, reg, data.len());
+                            for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
+                        } else { for b in data.iter_mut() { *b = 0xff; } }
+                        continue;
+                    }
                     if std::env::var("EASYEMU_MMIO_ALL").is_ok() {
                         tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
+                    }
+                    // = PCI MMIO BAR read =================================================
+                    let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
+                    if let Some((si, bar, off)) = mmio_hit {
+                        if let Some(pb) = self.pci.as_mut() {
+                            pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
+                        }
+                        continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
@@ -1014,6 +1095,28 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::MmioWrite(addr, data) => {
+                    // = PCI ECAM window write =============================================
+                    if addr >= PCI_ECAM_ADDR && addr < PCI_ECAM_ADDR + PCI_ECAM_SIZE {
+                        if let Some(br) = self.pci.as_mut() {
+                            let o = addr - PCI_ECAM_ADDR;
+                            let bus = ((o >> 20) & 0xff) as u8;
+                            let dev = ((o >> 15) & 0x1f) as u8;
+                            let func = ((o >> 12) & 0x7) as u8;
+                            let reg = ((o & 0xfff) & 0xfc) as u8;
+                            let mut v = [0u8; 4];
+                            for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
+                            br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
+                        }
+                        continue;
+                    }
+                    // = PCI MMIO BAR access (device registers) =============================
+                    let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
+                    if let Some((si, bar, off)) = mmio_hit {
+                        if let Some(pb) = self.pci.as_mut() {
+                            pb.slots[si].dev_obj.mmio_write(bar, off, data, &self.memory);
+                        }
+                        continue;
+                    }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
@@ -1118,6 +1221,16 @@ impl MicroVm {
                     let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, false);
                 } else if gpu.irq_pending {
                     let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, true);
+                }
+            }
+            if let Some(br) = self.pci.as_mut() {
+                for slot in br.slots.iter_mut() {
+                    let (assert, deassert) = slot.dev_obj.irq_actions();
+                    if deassert {
+                        let _ = self.vm.set_irq_line(PCI_BLK_GSI, false);
+                    } else if assert {
+                        let _ = self.vm.set_irq_line(PCI_BLK_GSI, true);
+                    }
                 }
             }
         }
