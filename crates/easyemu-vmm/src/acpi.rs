@@ -94,6 +94,17 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     madt.push(0); // reserved
     madt.extend_from_slice(&0xFEC0_0000u32.to_le_bytes());
     madt.extend_from_slice(&ioapic_gsi_base.to_le_bytes());
+    // type 1: second IOAPIC (ioapic2), matching qemu microvm's default. id 1 at 0xfed00000 with GSI base
+    // 24 (IO_APIC_SECONDARY_IRQBASE). Only emitted for the microvm shape (virtio-mmio present, no PCI
+    // host bridge): the virtio IRQs are routed there (GSIs 24+), emulated in userspace (module ioapic).
+    if ecam.is_none() && !mmio.is_empty() {
+        madt.push(1);
+        madt.push(12);
+        madt.push(1); // IOAPIC id = 1
+        madt.push(0); // reserved
+        madt.extend_from_slice(&0xFED0_0000u32.to_le_bytes());
+        madt.extend_from_slice(&24u32.to_le_bytes()); // GSI base 24
+    }
     // type 2: interrupt source override IRQ0 -> GSI2
     madt.push(2);
     madt.push(10);
@@ -1128,6 +1139,7 @@ mod extra_dsdt_tests {
         assert!(contains(b"_S5_"), "_S5 package (4-char padded name)");
     }
 }
+
 
 
 

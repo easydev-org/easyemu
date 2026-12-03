@@ -25,6 +25,7 @@ pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod ged;
+pub mod ioapic;
 pub mod pci;
 pub mod smbios;
 pub mod virtio_pci_blk;
@@ -75,11 +76,13 @@ const E820_RESERVED: u32 = 2;
 
 // virtio-mmio transport region and its IRQ. Aligned to qemu's microvm reference
 // (hw/i386/microvm.c + include/hw/i386/microvm.h): VIRTIO_MMIO_BASE = 0xfeb00000, one transport per
-// `base + i*512` slot, and — with ACPI enabled — virtio IRQ lines at GSIs 16..23 (virtio_irq_base=16).
-// Matches qemu's device ordering: blk=i0, net=i1, gpu=i2.
+// `base + i*512` slot. qemu's DEFAULT microvm enables a second IOAPIC (ioapic2) and puts virtio IRQs on
+// GSIs 24..47 (virtio_irq_base = IO_APIC_SECONDARY_IRQBASE = 24). KVM's in-kernel irqchip only models
+// IOAPIC0, so we emulate IOAPIC2 in userspace (module ioapic) at 0xfed00000 and inject its vectors via
+// KVM_SIGNAL_MSI — giving the guest the same topology as qemu (two IOAPICs, virtio on 24+).
 const VIRTIO_MMIO_BASE: u64 = 0xFEB0_0000;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
-const VIRTIO_IRQ_BASE: u32 = 16;
+const VIRTIO_IRQ_BASE: u32 = 24;
 // Slot 0: virtio-blk.
 const VIRTIO_MMIO_ADDR: u64 = VIRTIO_MMIO_BASE + 0 * VIRTIO_MMIO_LEN;
 const VIRTIO_GSI: u32 = VIRTIO_IRQ_BASE + 0;
@@ -157,6 +160,11 @@ pub struct MicroVm {
     acpi_pm: acpi_pm::AcpiPm,
     /// ACPI Generic Event Device (microvm): poweroff/reset via the hw-reduced ACPI path.
     ged: ged::Ged,
+    /// Second IOAPIC (microvm): userspace-emulated at 0xfed00000; its RTEs deliver GSI 24+ as MSI.
+    ioapic2: ioapic::IoApic2,
+    /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
+    /// the guest acks (device deasserts).
+    virtio_msi_latch: [bool; 3],
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -643,7 +651,7 @@ impl MicroVm {
             }
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -788,7 +796,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -893,7 +901,7 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1267,17 +1275,22 @@ impl MicroVm {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 });
             }
-            // virtio completion on its GSI.
-            if let Some(vfd) = mk(VIRTIO_GSI) {
-                self.blk_irqfd = Some(vfd);
+            // virtio completion on its GSI. NOTE: microvm virtio now lives on GSI 24+ (IOAPIC2) and is
+            // delivered via KVM_SIGNAL_MSI (drive_irq_lines), not irqfd — KVM's in-kernel irqchip has no
+            // route for GSI >= 24, so registering an irqfd there would fail. Only register when the GSI
+            // is within IOAPIC0's range (GSI < 24).
+            if VIRTIO_GSI < 24 {
+                if let Some(vfd) = mk(VIRTIO_GSI) {
+                    self.blk_irqfd = Some(vfd);
+                }
             }
             // virtio-net completion on its own GSI (only when a NIC is configured).
-            if self.net.is_some() {
+            if self.net.is_some() && VIRTIO_NET_GSI < 24 {
                 if let Some(vfd) = mk(VIRTIO_NET_GSI) {
                     self.net_irqfd = Some(vfd);
                 }
             }
-            if self.gpu.is_some() {
+            if self.gpu.is_some() && VIRTIO_GPU_GSI < 24 {
                 if let Some(vfd) = mk(VIRTIO_GPU_GSI) {
                     self.gpu_irqfd = Some(vfd);
                 }
@@ -1748,6 +1761,11 @@ impl MicroVm {
                         self.ged.read(addr, &mut data[..]);
                         continue;
                     }
+                    // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
+                    if ioapic::IoApic2::owns(addr) {
+                        self.ioapic2.read(addr, &mut data[..]);
+                        continue;
+                    }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
@@ -1815,6 +1833,11 @@ impl MicroVm {
                             tracing::info!("guest requested reset via ACPI GED (unsupported)");
                             self.ged.reset = false;
                         }
+                        continue;
+                    }
+                    // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
+                    if ioapic::IoApic2::owns(addr) {
+                        self.ioapic2.write(addr, data);
                         continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
@@ -1917,12 +1940,39 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
-        if let Some(blk) = self.blk.as_mut() {
-            if std::mem::take(&mut blk.deassert) {
-                let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
-            } else if blk.irq_pending {
-                let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
+        // microvm: virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel irqchip can't route
+        // those, so translate the device's level assert into an MSI via the guest-programmed IOAPIC2 RTE
+        // and inject with KVM_SIGNAL_MSI. Level semantics: inject once per 0->1 edge; the guest acks by
+        // reading ISR (deassert), which clears the latch so the next assert fires again.
+        if self.blk.is_some() {
+            let devs: [(usize, u32, bool, bool); 3] = [
+                (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                    self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
+                (1, VIRTIO_NET_GSI, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
+                    self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
+                (2, VIRTIO_GPU_GSI, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
+                    self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
+            ];
+            // Clear the deassert flags (take) on the actual devices.
+            if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
+            if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
+            if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
+            for (i, gsi, pending, deassert) in devs {
+                if deassert { self.virtio_msi_latch[i] = false; }
+                if pending && !deassert && !self.virtio_msi_latch[i] {
+                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(gsi, true) {
+                        let msi = kvm_bindings::kvm_msi {
+                            address_lo: (addr & 0xffff_ffff) as u32,
+                            address_hi: (addr >> 32) as u32,
+                            data,
+                            flags: 0, devid: 0, pad: [0; 12],
+                        };
+                        let _ = self.vm.signal_msi(msi);
+                        self.virtio_msi_latch[i] = true;
+                    }
+                }
             }
+            return;
         }
         if let Some(net) = self.net.as_mut() {
             if std::mem::take(&mut net.deassert) {
