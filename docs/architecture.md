@@ -419,3 +419,27 @@ qemu 只是显式设置一遍。在 easyemu 里同样显式设置 SREGS(cs.base=
 AP 卡点仍是:AP 进用户态串口循环、IF=0、不响应 IPI(客机 watchdog 自证),而这是运行期中断投递,
 非初始化差异。至此 qemu 源码级别的 AP 初始化对照**已完成并排除**,剩余只在对运行期 AP 中断投递的进一步
 内核级追踪或换裸机环境。
+
+### 根因(2026-12,决定性):AP 陷入 `do_clear_cpu_cap` WARN 串口回放死循环
+对 AP 做运行期 LAPIC/寄存器插桩,卡点状态:
+```
+AP LAPIC: svr=1ff tpr=10 lvt_timer=400ec(periodic,vec ec) ticr=0(未装载) isr=0 irr=0
+mp_state=0(RUNNABLE) iflag=false(IF=0) cpl=0 rip=固定(port in/out 指令)
+```
+把 AP 串口输出单独落盘(`EASYEMU_AP_SERFILE`),AP 的 **15408 字节全部是同一段
+`WARNING: ... cpuid-deps.c:127 at do_clear_cpu_cap CPU#1 swapper/1` 的 backtrace ×4**——
+即 AP 卡在 **`start_secondary` → `early_init_intel` → `setup_clear_cpu_cap` → `do_clear_cpu_cap`
+的 WARN**,并在 **IF=0 下不停把该 backtrace 刷到串口**(串口回放死循环),所以既收不到 IPI 也无法推进。
+
+关键对照:
+- **1-vCPU**:`do_clear_cpu_cap` 警告 **0 次**,正常到 `serial-getty`/登录。
+- **2-vCPU**:AP 每次都触发该 WARN 并刷屏卡死。
+- **RAW_CPUID(直接暴露宿主 CPUID)2-vCPU**:同样触发该 WARN(10 次)→ **不是我们合成 Skylake 模型的问题**,
+  而是**宿主(嵌套 KVM)通过 KVM_GET_SUPPORTED_CPUID 暴露的 CPUID 特性**让该 7.3.7 内核在 AP 上
+  `setup_clear_cpu_cap` 一个它认为越界/异常的 feature,RIP 处的 `WARN_ON` 触发。
+
+结论:2-vCPU 卡点是 **宿主暴露的 CPUID 特性 → 内核在 AP 上触发 `do_clear_cpu_cap` WARN → AP 在 IF=0 刷串口
+自锁**。这与 AP 初始化(MSR/SREGS/MP_STATE,已验证等价于 qemu)、IOAPIC0/PIT、TSC 都无关;qemu 之所以能跑,
+很可能是它对 CPUID(尤其扩展/离散步进 feature)做了更严格的过滤使该 WARN 不触发。**可在 VMM 侧修**:
+把 guest CPUID 中触发 `setup_clear_cpu_cap` 的那个 feature 位屏蔽掉(需定位该位),或让 AP 与 BSP 的
+`early_init_intel` 路径一致。
