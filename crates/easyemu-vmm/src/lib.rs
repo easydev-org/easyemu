@@ -369,7 +369,9 @@ impl MicroVm {
                 si.nr_modules = 0;
                 si.modlist_paddr = 0;
                 si.cmdline_paddr = if cmdline.is_empty() { 0 } else { PVH_CMDLINE_ADDR };
-                si.rsdp_paddr = acpi::RSDP_ADDR;
+                si.rsdp_paddr = if std::env::var("EASYEMU_ACPI").ok().as_deref() == Some("0") {
+                    0
+                } else { acpi::RSDP_ADDR };
                 si.memmap_paddr = PVH_MEMMAP_ADDR;
                 si.memmap_entries = entries.len() as u32;
                 mem.write_obj(si, GuestAddress(PVH_START_INFO_ADDR))
@@ -462,9 +464,17 @@ impl MicroVm {
         vcpu.set_sregs(&sregs)?;
 
         // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
+        // BIAS: FreeBSD's Xen-derived PVH stub (hammer_time_xen) reads the start_info at
+        // `%rbx - 0x80000000` (KERNBASE virtual convention), so it needs %rbx = phys + 0x80000000.
+        // NetBSD's GENPVH stub uses the raw physical address. EASYEMU_PVH_RBX_BIAS selects
+        // (0x80000000 for FreeBSD, 0 for NetBSD); default 0 (NetBSD/generic behaviour).
+        let bias: u64 = std::env::var("EASYEMU_PVH_RBX_BIAS")
+            .ok()
+            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0);
         let regs = kvm_bindings::kvm_regs {
             rflags: 0x2,
-            rbx: PVH_START_INFO_ADDR,
+            rbx: PVH_START_INFO_ADDR + bias,
             rip: entry,
             ..Default::default()
         };
@@ -641,6 +651,13 @@ impl MicroVm {
                     if e.index == 0 {
                         // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's.
                         e.ebx &= 0x001c_07a9;
+                        // ECX/EDX: Skylake-Client has almost nothing here. MEASURED: the host's
+                        // leaf 7 ECX carries LA57 (bit 16, 5-level paging), which a Skylake does NOT
+                        // have. FreeBSD saw LA57, set CR4.LA57 and CR3 to a 5-level table, and KVM
+                        // raised KVM_EXIT_INTERNAL_ERROR on the mode switch. Zero ECX/EDX so no guest
+                        // believes in 5-level paging.
+                        e.ecx = 0;
+                        e.edx = 0;
                     }
                 }
                 0xb | 0x1f => {
@@ -880,6 +897,7 @@ impl MicroVm {
         let mut mpstate = String::new();
         loop {
             let ex = vcpu.run()?;
+            let is_internal_err = matches!(&ex, VcpuExit::InternalError);
             let kind = if profile {
                 Some(match &ex {
                     VcpuExit::IoOut(..) => 0, VcpuExit::IoIn(..) => 1,
@@ -996,7 +1014,24 @@ impl MicroVm {
                     tracing::debug!("guest interrupt window");
                 }
                 other => {
-                    tracing::warn!(?other, "unhandled KVM exit");
+                    let _ = &other;
+                }
+            }
+            if is_internal_err {
+                static IE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = IE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n < 8 {
+                    if let Ok(r) = vcpu.get_regs() {
+                        let sr = vcpu.get_sregs().ok();
+                        tracing::warn!(rip = format!("{:#x}", r.rip), rsp = format!("{:#x}", r.rsp),
+                            rax = format!("{:#x}", r.rax), rbx = format!("{:#x}", r.rbx),
+                            rcx = format!("{:#x}", r.rcx), rdx = format!("{:#x}", r.rdx),
+                            cr0 = sr.as_ref().map(|s| format!("{:#x}", s.cr0)).unwrap_or_default(),
+                            cr3 = sr.as_ref().map(|s| format!("{:#x}", s.cr3)).unwrap_or_default(),
+                            cr4 = sr.as_ref().map(|s| format!("{:#x}", s.cr4)).unwrap_or_default(),
+                            efer = sr.as_ref().map(|s| format!("{:#x}", s.efer)).unwrap_or_default(),
+                            "KVM_EXIT_INTERNAL_ERROR @ RIP");
+                    }
                 }
             }
             if let Some(idx) = kind {
