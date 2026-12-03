@@ -28,3 +28,4 @@ linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
 acpi_tables = "0.2"
 virtio-queue = "0.18"
 virtio-bindings = "0.2"
+vmm-sys-util = "0.15"

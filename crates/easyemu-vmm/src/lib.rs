@@ -78,6 +78,8 @@ pub struct MicroVm {
     blk: Option<VirtioBlkMmio>,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
     serial_path_for_tick: Option<String>,
+    /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
+    blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
 }
@@ -171,6 +173,26 @@ impl MicroVm {
                 let mut pit = kvm_bindings::kvm_pit_config::default();
                 pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
                 vm.create_pit2(pit).map_err(|e| VmmError::Kvm(e.to_string()))?;
+            }
+            // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
+            // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
+            {
+                const PIC_MASTER: u32 = 0; const PIC_SLAVE: u32 = 1; const IOAPIC: u32 = 2;
+                let mut routes: Vec<(u32,u32,u32)> = Vec::new();
+                for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
+                for i in 8..16u32 { routes.push((i, PIC_SLAVE, i - 8)); }
+                for i in 0..24u32 { if i == 0 { routes.push((i, IOAPIC, 2)); } else if i != 2 { routes.push((i, IOAPIC, i)); } }
+                let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
+                for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
+                    slot.gsi = gsi;
+                    slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+                    slot.flags = 0;
+                    slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                        irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
+                    };
+                }
+                vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
+                tracing::info!(count = routes.len(), "gsi routing installed");
             }
         }
         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -272,7 +294,7 @@ impl MicroVm {
             }
         }
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx,
-            serial_path_for_tick: config.serial_log.clone() })
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None })
     }
 
     fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
@@ -467,36 +489,51 @@ impl MicroVm {
             }
         }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
-        // = PACED PIT TICK (qemu does this from userspace; 38k KVM_IRQ_LINE_STATUS per boot) =====
-        // We must NOT pulse IRQ0 from t=0 (the guest has no IDT yet and triple-faults). qemu's PIT
-        // model only pulses once the guest programs the PIT, i.e. after early boot. So we wait until
-        // the guest has reached systemd (console contains "systemd"), THEN pulse GSI0 at ~1kHz. Pure
-        // KVM: an IRQ delivered through the in-kernel IOAPIC.
+        // = INTERRUPT DELIVERY VIA KVM_IRQFD (Firecracker's model, the modern one) ============
+        // MEASURED: KVM_IRQ_LINE (and its STATUS variant) did not wake a vCPU parked in KVM_RUN on
+        // this in-kernel irqchip. KVM_IRQFD registers an eventfd on a GSI: any thread that writes the
+        // eventfd makes KVM raise that GSI and wake the parked vCPU - decoupled from the vCPU thread,
+        // which is exactly our architecture (vCPU in KVM_RUN, devices in other threads). We register
+        // eventfds for the ISA timer line (GSI0), the COM1 line (GSI4) and the virtio line, and drive
+        // them from background threads.
         {
-            use std::os::unix::io::AsRawFd;
-            let dupfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
-            if let Some(cpath) = self.serial_path_for_tick.clone() {
-                if dupfd >= 0 {
-                    std::thread::spawn(move || {
-                        const KVM_IRQ_LINE_STATUS: libc::c_ulong = 0xC008_AE67;
-                        // wait until systemd is up
-                        loop {
-                            if let Ok(t) = std::fs::read_to_string(&cpath) {
-                                if t.contains("systemd") || t.contains("Coldplug") { break; }
-                            }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
-                        }
-                        let mut gl: [u32; 2] = [0, 0];
-                        loop {
-                            gl[0] = 0; gl[1] = 1;
-                            unsafe { libc::ioctl(dupfd, KVM_IRQ_LINE_STATUS, gl.as_mut_ptr()) };
-                            std::thread::sleep(std::time::Duration::from_micros(300));
-                            gl[1] = 0;
-                            unsafe { libc::ioctl(dupfd, KVM_IRQ_LINE_STATUS, gl.as_mut_ptr()) };
-                            std::thread::sleep(std::time::Duration::from_micros(700));
-                        }
-                    });
+            use vmm_sys_util::eventfd::EventFd;
+            let mk = |gsi: u32| -> Option<EventFd> {
+                match EventFd::new(libc::EFD_NONBLOCK) {
+                    Ok(efd) => match self.vm.register_irqfd(&efd, gsi) {
+                        Ok(()) => { tracing::info!(gsi, "irqfd registered"); Some(efd) }
+                        Err(e) => { tracing::warn!(gsi, "register_irqfd failed: {e}"); None }
+                    },
+                    Err(e) => { tracing::warn!("eventfd: {e}"); None }
                 }
+            };
+            // Timer tick on GSI0. Wait until systemd is up (guest IDT ready) before writing, so we
+            // never inject IRQ0 into an unready guest; then tick ~1kHz so the timer wheel advances.
+            if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
+                std::thread::spawn(move || {
+                    loop {
+                        if let Ok(t) = std::fs::read_to_string(&cpath) {
+                            if t.contains("Coldplug") || t.contains("Reached target") { break; }
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    loop {
+                        let _ = tickfd.write(1);
+                        std::thread::sleep(std::time::Duration::from_micros(1000));
+                    }
+                });
+            }
+            // COM1 RX on GSI4: write when bytes are queued for the guest.
+            if let Some(rxfd) = mk(4) {
+                let rx = self.serial_rx.clone();
+                std::thread::spawn(move || loop {
+                    if !rx.lock().unwrap().is_empty() { let _ = rxfd.write(1); }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                });
+            }
+            // virtio completion on its GSI.
+            if let Some(vfd) = mk(VIRTIO_GSI) {
+                self.blk_irqfd = Some(vfd);
             }
         }
         loop {
@@ -507,8 +544,9 @@ impl MicroVm {
                         let _ = f.flush();
                     }
                 }
-                VcpuExit::IoOut(addr, data) => {
-                    tracing::debug!(addr, ?data, "io out");
+                VcpuExit::IoOut(_addr, _data) => {
+                    // Most port writes are absorbed by the in-kernel PIT/PIC/serial stubs; unhandled
+                    // ones are ignored (reads return 0xff via IoIn below).
                 }
                 VcpuExit::IoIn(addr, data) => {
                     // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER. MEASURED: the decompressor

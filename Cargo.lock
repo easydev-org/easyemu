@@ -80,6 +80,7 @@ dependencies = [
  "virtio-bindings",
  "virtio-queue",
  "vm-memory",
+ "vmm-sys-util",
 ]
 
 [[package]]
