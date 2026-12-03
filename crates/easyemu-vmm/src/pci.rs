@@ -1,6 +1,6 @@
 //! A minimal PCI host bridge: legacy 0xCF8/0xCFC configuration mechanism plus a device list.
 //!
-//! SCOPE: this is the q35 prerequisite - enough PCI for a guest's PCI core to enumerate a bus with
+//! SCOPE: this is the pc-machine prerequisite - enough PCI for a guest's PCI core to enumerate a bus with
 //! one (or more) functions, read their type-0 config space, size their BARs, and assign addresses.
 //! qemu's `q35` uses ECAM (MCFG) on top of the same type-0 config space; the per-function config
 //! layout here matches the PCI spec (and qemu hw/pci) byte-for-byte, so adding ECAM later is just an

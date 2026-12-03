@@ -1,6 +1,6 @@
 [package]
 name = "easyemu-vmm"
-description = "KVM-backed x86_64 machine: memory, vCPU threads, microvm/q35 machine types."
+description = "KVM-backed x86_64 machine: memory, vCPU threads, microvm/pc machine types."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

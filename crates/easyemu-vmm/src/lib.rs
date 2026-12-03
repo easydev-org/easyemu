@@ -92,7 +92,7 @@ const EFER_LMA: u64 = 1 << 10;
 pub enum VmmError {
     #[error("KVM is not available: {0}")]
     Kvm(String),
-    #[error("only the microvm machine boots via the Linux boot protocol; {0:?} is a UEFI/q35 machine")]
+    #[error("only the microvm machine boots via the Linux boot protocol; {0:?} is a UEFI/pc machine")]
     NotMicrovm(MachineKind),
     #[error("kernel load failed: {0}")]
     Load(String),
@@ -178,7 +178,7 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 }
 
 impl MicroVm {
-    /// Build the VM and load+boot-prep the kernel for a `microvm`. q35 is rejected — it is a UEFI
+    /// Build the VM and load+boot-prep the kernel for a `microvm`. The `pc` machine is rejected here — it is a UEFI
     /// machine that grows its own constructor.
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
         if config.machine != MachineKind::Microvm {
@@ -368,7 +368,7 @@ impl MicroVm {
             });
         }
         // = PCI host bridge (q35 prerequisite) ============================================
-        // Enabled by EASYEMU_PCI (or a q35 machine later). Exposes a modern virtio-pci-blk on bus 0,
+        // Enabled by EASYEMU_PCI (or the `pc` machine later). Exposes a modern virtio-pci-blk on bus 0,
         // dev 2, fn 0, so a guest's PCI core enumerates a real function over legacy 0xCF8/0xCFC.
         let mut pci_bridge: Option<pci::PciBridge> = None;
         if std::env::var("EASYEMU_PCI").is_ok() {

@@ -1,4 +1,4 @@
-//! A minimal NVMe controller over PCIe - the modern q35 storage device (replaces AHCI/SATA).
+//! A minimal NVMe controller over PCIe - the modern pc-machine storage device (replaces AHCI/SATA).
 //!
 //! SCOPE: enough of NVMe 1.4 that Linux's `nvme` driver binds it, brings the controller up (CC.EN ->
 //! CSTS.RDY), runs the admin queue (IDENTIFY CONTROLLER / IDENTIFY NAMESPACE / SET/GET FEATURES /

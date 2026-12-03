@@ -3,7 +3,7 @@
 //! M1: `easyemu run --config FILE` loads easyemu's own machine config (TOML), validates it, builds a
 //! microvm on KVM, and runs the vCPU until the guest halts — capturing serial to `console.log`. This
 //! is the first milestone that BOOTS a guest. The built-in VNC/display and the input protocol land in
-//! later milestones; q35/UEFI is its own path.
+//! later milestones; the pc/UEFI machine is its own path.
 
 use std::process::ExitCode;
 
@@ -39,7 +39,7 @@ fn main() -> ExitCode {
 
 fn print_usage() {
     println!(
-        "easyemu — a KVM microvm/q35 daemon\n\nUSAGE:\n  easyemu run --config machine.toml\n"
+        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml\n"
     );
 }
 

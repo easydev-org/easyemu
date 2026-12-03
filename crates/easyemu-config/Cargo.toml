@@ -1,6 +1,6 @@
 [package]
 name = "easyemu-config"
-description = "easyemu's own machine configuration: microvm/q35, disks, kernel, display, input - NOT qemu's argv."
+description = "easyemu's own machine configuration: microvm/pc, disks, kernel, display, input - NOT qemu's argv."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

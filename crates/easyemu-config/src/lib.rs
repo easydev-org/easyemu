@@ -5,10 +5,10 @@
 //! of qemu's parser. The shape is chosen to describe the two machine families this daemon owns:
 //!
 //!   microvm   virtio-MMIO, direct `-kernel`-style boot, Linux desktops/minimal guests.
-//!   q35       PCIe + ACPI + UEFI (OVMF), Windows and macOS/OpenCore.
+//!   pc        PCIe + ACPI + UEFI (OVMF), Windows and macOS/OpenCore.
 //!
 //! A config is validated up front (`MachineConfig::validate`) so a missing kernel, a microvm that
-//! names firmware, or a q35 that names `-kernel` fails with a sentence rather than deep inside KVM.
+//! names firmware, or a pc machine that names `-kernel` fails with a sentence rather than deep inside KVM.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,8 +17,9 @@ use serde::{Deserialize, Serialize};
 pub enum MachineKind {
     /// virtio-MMIO, direct kernel boot.
     Microvm,
-    /// PCIe + ACPI + UEFI. Windows / macOS.
-    Q35,
+    /// PCIe + ACPI + UEFI (OVMF). Windows / macOS. Named `pc`, not the Intel "q35" chipset: this is
+    /// a modern UEFI machine, built from scratch with only the modern pipeline, not an ICH9 replica.
+    Pc,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -75,7 +76,7 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cmdline: Option<String>,
 
-    // --- q35: UEFI ------------------------------------------------------------------
+    // --- pc: UEFI -------------------------------------------------------------------
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub firmware: Option<Firmware>,
 
@@ -119,20 +120,20 @@ impl MachineConfig {
                     anyhow::bail!("a microvm needs `kernel` (the image it boots directly)");
                 }
                 if self.firmware.is_some() {
-                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for q35");
+                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for the pc machine");
                 }
             }
-            MachineKind::Q35 => {
+            MachineKind::Pc => {
                 if self.firmware.is_none() {
-                    anyhow::bail!("q35 needs `firmware` (OVMF code+vars)");
+                    anyhow::bail!("the pc machine needs `firmware` (OVMF code+vars)");
                 }
                 if self.kernel.is_some() {
-                    anyhow::bail!("q35 boots via firmware; `kernel` is for microvm");
+                    anyhow::bail!("the pc machine boots via firmware; `kernel` is for microvm");
                 }
             }
         }
-        if self.disks.is_empty() && self.machine == MachineKind::Q35 {
-            anyhow::bail!("q35 needs at least one disk");
+        if self.disks.is_empty() && self.machine == MachineKind::Pc {
+            anyhow::bail!("the pc machine needs at least one disk");
         }
         Ok(())
     }
@@ -171,9 +172,9 @@ mod tests {
     }
 
     #[test]
-    fn q35_needs_firmware_and_disk() {
+    fn pc_needs_firmware_and_disk() {
         let c = MachineConfig {
-            machine: MachineKind::Q35,
+            machine: MachineKind::Pc,
             memory_mib: 2048,
             vcpus: 4,
             kernel: None,

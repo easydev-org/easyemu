@@ -1,9 +1,9 @@
-//! A minimal AHCI (SATA AHCI 1.3) controller over PCI - the q35 storage prerequisite.
+//! A minimal AHCI (SATA AHCI 1.3) controller over PCI - a storage controller for the pc machine (optional; NVMe is primary).
 //!
 //! SCOPE: enough of the AHCI generic host control + one port that a guest's `ahci` driver binds it,
 //! resets the port, and sees a SATA device present (PxSSTS DET=3, PxSIG=ATA). Command execution
 //! (H2D FIS / IDENTIFY) is not modeled beyond accepting the command list base writes; the controller
-//! presents itself so PCI/q35 storage enumeration works. This is the incremental q35-storage step.
+//! presents itself so PCI/pc storage enumeration works. This is the incremental q35-storage step.
 //!
 //! Register layout per AHCI 1.3: generic host control at BAR+0x00..0x2F, port registers from BAR+0x100
 //! (stride 0x80). Matches qemu hw/ide/ahci.c register offsets.
