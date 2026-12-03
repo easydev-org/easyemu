@@ -105,6 +105,8 @@ pub struct VirtioBlkMmio {
     pub gsi: u32,
     /// Set when the device has a completion pending and the machine must inject `gsi`.
     pub irq_pending: bool,
+    /// Set when the guest acknowledged (INTERRUPT_ACK) and the level line should be lowered.
+    pub deassert: bool,
 }
 
 impl VirtioBlkMmio {
@@ -123,6 +125,7 @@ impl VirtioBlkMmio {
             config_generation: 0,
             gsi,
             irq_pending: false,
+            deassert: false,
         })
     }
 
@@ -189,6 +192,12 @@ impl VirtioBlkMmio {
             }
             INTERRUPT_ACK => {
                 self.interrupt_status &= !val;
+                // LEVEL semantics: once the guest acknowledges, the line may drop. The machine reads
+                // `irq_pending` each loop; we set it false here so the caller deasserts.
+                if self.interrupt_status == 0 {
+                    self.irq_pending = false;
+                    self.deassert = true;
+                }
             }
             STATUS => {
                 self.status = val;

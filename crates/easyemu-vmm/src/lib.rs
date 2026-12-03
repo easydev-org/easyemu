@@ -109,8 +109,11 @@ impl MicroVm {
         // and never reaches userspace - it needs a timer to calibrate the TSC.
         if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
             vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
-            vm.create_pit2(kvm_bindings::kvm_pit_config::default())
-                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            // PIT is optional; gate it so we can test with and without.
+            if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
+                vm.create_pit2(kvm_bindings::kvm_pit_config::default())
+                    .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            }
         }
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
@@ -273,10 +276,47 @@ impl MicroVm {
         // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
         // CPUID model faults. We take the host-supported CPUID and hand it to the vCPU before the
         // first KVM_RUN. (The CPU model is the host's; pinning a specific model is a later concern.)
-        let cpuid = self
+        let mut cpuid = self
             ._kvm
             .get_supported_cpuid(256usize)
             .map_err(|e| VmmError::Kvm(format!("get_supported_cpuid: {e}")))?;
+        // = KVM_CLOCK: THE GUEST'S TIME ONLY ADVANCES IF IT CAN SEE IT ======================
+        // MEASURED: without kvm-clock the boot STALLS at 'Coldplug All udev Devices' with kernel time
+        // frozen - the guest falls back to `tsc-early`, which cannot be a stable clocksource on this
+        // host, and no timer IRQ wakes the idle vCPU. QEMU's microvm calls `kvmclock_create(true)`;
+        // the guest half is discovering KVM_FEATURE_CLOCKSOURCE2 in CPUID leaf 0x40000001. We OR the
+        // KVM-clock feature bits into that leaf so the guest arms MSR_KVM_SYSTEM_TIME and reads host
+        // time directly - no interrupt needed for the clock to tick.
+        //   bit 0  KVM_FEATURE_CLOCKSOURCE      (legacy MSR 0x11)
+        //   bit 3  KVM_FEATURE_CLOCKSOURCE2      (MSR_KVM_SYSTEM_TIME_NEW)
+        //   bit 24 KVM_FEATURE_CLOCKSOURCE_STABLE_BIT
+        const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
+        const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
+        let entries = cpuid.as_mut_slice();
+        let mut have_sig = false;
+        for e in entries.iter_mut() {
+            // CPUID leaf 1 ECX bit 31 = "hypervisor present". Without it the Linux guest does not
+            // believe it runs under a hypervisor and SKIPS kvm-clock entirely - MEASURED: the clock
+            // then freezes and systemd's coldplug hangs.
+            if e.function == 1 && e.index == 0 {
+                e.ecx |= 1 << 31;
+            }
+            if e.function == KVM_CPUID_SIGNATURE && e.index == 0 {
+                have_sig = true;
+                // max basic leaf at least 0x40000001 so the guest reads the features leaf.
+                if e.eax < KVM_CPUID_FEATURES {
+                    e.eax = KVM_CPUID_FEATURES;
+                }
+            }
+            if e.function == KVM_CPUID_FEATURES && e.index == 0 {
+                e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
+            }
+        }
+        if !have_sig {
+            // If the host cpuid did not list the KVM leaves at all, add both. (FamStructWrapper has no
+            // push here, so this path only warns; supported_cpuid almost always includes them.)
+            tracing::warn!("KVM signature CPUID leaf missing; kvm-clock may not arm");
+        }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // bzImage 64-bit entry is the loaded protected-mode kernel + 0x200.
@@ -325,19 +365,38 @@ impl MicroVm {
                             Some(blk) => blk.write(off, data, &self.memory),
                             None => false,
                         };
-                        if kick {
-                            // the device posted used entries: raise its IRQ line via the in-kernel IOAPIC.
-                            let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
-                            let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
-                        }
+                        if off == 0x050 && kick { tracing::info!("QUEUE_NOTIFY kick"); }
+                        if off == 0x030 { tracing::info!(?data, "QUEUE_SEL write"); }
+                        // LEVEL-TRIGGERED IRQ. MEASURED: a pulse (assert then immediately deassert)
+                        // is missed for a level device, so udev's blocking IO waits forever. We keep
+                        // the line asserted while the device has an unacknowledged completion, and
+                        // lower it only when the guest writes INTERRUPT_ACK (device sets `deassert`).
+                        let _ = kick;
                     }
                 }
-                VcpuExit::Shutdown | VcpuExit::Hlt => {
-                    tracing::info!("guest halted");
+                VcpuExit::Shutdown => {
+                    tracing::info!("guest shutdown");
                     return Ok(());
+                }
+                VcpuExit::Hlt => {
+                    // with an in-kernel irqchip KVM should block inside KVM_RUN on HLT, not return;
+                    // if it returns here, the guest HLT'd and needs a wakeup interrupt.
+                    tracing::info!("guest HLT (waiting for an interrupt)");
+                    return Ok(());
+                }
+                VcpuExit::IrqWindowOpen => {
+                    tracing::debug!("irq window open");
                 }
                 other => {
                     tracing::warn!(?other, "unhandled KVM exit");
+                }
+            }
+            // drive the level-triggered virtio IRQ line from the device state each iteration.
+            if let Some(blk) = self.blk.as_mut() {
+                if std::mem::take(&mut blk.deassert) {
+                    let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
+                } else if blk.irq_pending {
+                    let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
                 }
             }
         }
