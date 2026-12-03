@@ -338,3 +338,13 @@ IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 
 挂载 root、`Pivoted into new rootfs`、启动 systemd**(2 核活跃),目前停在 systemd 首个服务的 exec
 (split 模式下还缺用户态 PIC/IOAPIC0——GSI 0-23 的 legacy 中断)。下一步:实现用户态 IOAPIC0(复用
 `ioapic.rs`)接管 GSI 0-23 + 用户态 PIT tick,即可推进到登录。
+
+### 进一步:IOAPIC0 用户态模拟会**恶化**启动(已证伪该方向)
+在 split 下抓取 IOAPIC0 原始访问(`0xfec00000` 选择器写 0/1/2,`0xfec00010` 读 id/ver):客机确实配置
+了 IOAPIC0。但**加入用户态 IOAPIC0 MMIO 拦截(0xfec00000-0xfed00000)+ GSI0 tick 后,启动回退到 386 行**
+(原本 split 无拦截可到 409/systemd)——说明 **KVM split-irqchip 已内建 IOAPIC0 服务,自己去 trap/模拟
+反而破坏它**。因此剩余卡点(systemd 首个服务 exec,409 行)**不是 IOAPIC0/定时器**,而是 2-CPU 下 systemd
+第一次 fork/exec 的**调度/AP 执行**(与此前 kthreadd 等待同源)。
+
+结论:split-irqchip 是正确方向且已让 2-vCPU 进入 systemd;要越过 systemd 首 exec 需解决 AP 被调度执行
+的问题,而非 IOAPIC0 模拟。
