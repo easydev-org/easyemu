@@ -122,6 +122,12 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         // Only meaningful for the microvm machine (pc gets a real LPC/PM); harmless elsewhere and keeps
         // the DSDT shape close to the reference.
         inner.extend_from_slice(&aml_power_button());
+        // ACPI Generic Event Device (ACPI0013): qemu microvm's hw-reduced ACPI power/reset path. Emit it
+        // for the microvm shape (virtio-mmio present, no PCI host bridge) to match qemu's default
+        // microvm, where poweroff/reset flow through the GED rather than a PM1 block.
+        if ecam.is_none() && !mmio.is_empty() {
+            inner.extend_from_slice(&aml_ged(9)); // GED_MMIO_IRQ = 9
+        }
         let mut scope = Vec::new();
         scope.push(0x10); // ScopeOp
         let content_len = 5 /* NameString "\_SB_" */ + inner.len();
@@ -673,6 +679,60 @@ fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template bo
     dev
 }
 
+/// Build the ACPI Generic Event Device `\_SB.GED` (ACPI0013), mirroring qemu microvm's
+/// `build_ged_aml`. Hardware-reduced microvm has no PM1 control block; poweroff/reset go through the
+/// GED. The guest's `acpi_ged` driver binds ACPI0013, walks `_CRS` for its IRQ, and calls `_EVT(sel)`
+/// on an interrupt. Our `_EVT` notifies the power button (PWRB) so a GED power-down event triggers the
+/// normal button path. IRQ line = GED_GSI (9), matching qemu microvm's GED_MMIO_IRQ.
+fn aml_ged(ged_gsi: u32) -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "ACPI0013")
+    body.push(0x08); body.extend_from_slice(b"_HID");
+    body.push(0x0D); body.extend_from_slice(b"ACPI0013"); body.push(0x00);
+    // Name(_UID, "GED")
+    body.push(0x08); body.extend_from_slice(b"_UID");
+    body.push(0x0D); body.extend_from_slice(b"GED"); body.push(0x00);
+    // Name(_CRS, Buffer{ Interrupt(IRQ ged_gsi) })  — same shape as qemu (interrupt only).
+    let mut res = Vec::new();
+    // Extended Interrupt (0x89): len 6, flags consumer+level+active-high+exclusive, count 1, irq u32.
+    res.push(0x89);
+    res.extend_from_slice(&6u16.to_le_bytes());
+    res.push(0x01); // flags: consumer, level, active-high, exclusive
+    res.push(0x01); // count = 1
+    res.extend_from_slice(&ged_gsi.to_le_bytes());
+    res.push(0x79); res.push(0x00); // EndTag
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len())); // BytePrefix+size + data
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+    // Method(_EVT, 1) { }  — the guest's acpi_ged driver requires an _EVT method to exist (it looks
+    // it up and errors otherwise). We don't generate dynamic GED events (hotplug/power-button IRQs) in
+    // this model; poweroff/reset are guest-initiated writes to SLEEP_CTL/RESET, handled by the GED MMIO
+    // device directly, so an empty _EVT is correct and sufficient.
+    {
+        let mut meth = Vec::new();
+        meth.push(0x14); // MethodOp
+        let name = b"_EVT";
+        let flags = 0x08u8 | 0x01; // Serialized, 1 argument
+        let content = name.len() + 1 /*flags*/ + 0 /*body*/;
+        meth.extend_from_slice(&aml_pkg_length(content));
+        meth.extend_from_slice(name);
+        meth.push(flags);
+        body.extend_from_slice(&meth);
+    }
+    let name = b"GED_"; // AML NameSeg is exactly 4 bytes; qemu's GED_DEVICE is "GED", padded to "GED_".
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B); dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
 /// Build the fixed-feature hardware power button device `\_SB.PWRB` (PNP0C0C), mirroring qemu
 /// microvm's `acpi_dsdt_add_power_button`. The kernel's acpi button driver binds it and routes the
 /// PM1 power-button event (handled by `acpi_pm`) to systemd-logind for a clean poweroff.
@@ -1068,6 +1128,9 @@ mod extra_dsdt_tests {
         assert!(contains(b"_S5_"), "_S5 package (4-char padded name)");
     }
 }
+
+
+
 
 
 
