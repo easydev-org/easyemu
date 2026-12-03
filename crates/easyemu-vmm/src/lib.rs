@@ -467,22 +467,29 @@ impl MicroVm {
                 let _ = vcpu.set_xcrs(&xcrs);
             }
         }
-        // = MTRR + fast-string: WE HAVE NO FIRMWARE, qemu DOES (SeaBIOS) ====================
-        // MEASURED (console diff): qemu's guest prints 'MTRR map: 4 entries' (SeaBIOS programmed
-        // MTRRs); ours prints 'MTRRs disabled by BIOS'. With MTRRs off, memory is treated UNCACHED and
-        // the guest crawls (the ~11 KVM-exits/sec we saw). qemu also enables fast-string. We program
-        // the same MSRs SeaBIOS would: MTRRcap, MTRRdefType(E|writeback), MISC_ENABLE(fast-string).
+        // = BOOT MSRs mirroring qemu's direct-boot (acpi=off) MSR set ========================
+        // MEASURED (ioctl dump of qemu with acpi=off, i.e. qemu drives the vCPU directly like us):
+        //   APICBASE=0xfee00900, IA32_BIOS_SIGN_ID(0x8b)=microcode sig, ARCH_CAPABILITIES(0x10a),
+        //   MISC_ENABLE(0x1a0)=fast-string, TSC_DEADLINE(0x6e0)=0 (cleared), PERF 0x345=0x2000,
+        //   and MTRRdefType(0x2ff)=0 (qemu does NOT enable MTRR in this path and still boots).
         {
             use kvm_bindings::{kvm_msr_entry, Msrs};
             let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
             let entries = [
-                e(0xFE, 0x508),          // MSR_MTRRcap: 8 variable ranges, fixed, WC
-                e(0x2FF, (1 << 11) | 0x6), // MTRRdefType: E=1, default type = write-back
-                e(0x1A0, 1),             // IA32_MISC_ENABLE: fast-string enable
+                e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
+                e(0x8b, 0xd00042100000000),   // IA32_BIOS_SIGN_ID (microcode signature)
+                e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
+                e(0x1a0, 1),                  // MISC_ENABLE: fast-string
+                e(0x2ff, (1 << 11) | 0x6),    // MTRRdefType: E=1, default write-back
+                e(0x345, 0x2000),             // PERF_CTL (qemu sets this)
+                e(0x6e0, 0),                  // TSC_DEADLINE cleared (qemu clears it)
             ];
             if let Ok(mut msrs) = Msrs::new(entries.len()) {
                 for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(entries.iter()) { *slot = *ent; }
-                let _ = vcpu.set_msrs(&msrs);
+                match vcpu.set_msrs(&msrs) {
+                    Ok(n) => tracing::info!(written = n, "boot MSRs (qemu acpi=off parity)"),
+                    Err(er) => tracing::warn!("boot msrs: {er}"),
+                }
             }
         }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
@@ -546,8 +553,61 @@ impl MicroVm {
                 self.blk_irqfd = Some(vfd);
             }
         }
+        // = LAPIC WATCHDOG (diagnostic) =====================================================
+        // After 3s of wall clock, read the guest's real in-kernel LAPIC state from a dup'd vCPU fd
+        // to decide whether the guest ever armed the LAPIC timer (LVT_TIMER), what the TPR/ISR are,
+        // and whether the current timer count is running. This distinguishes "guest never programmed
+        // a timer" from "guest programmed it but KVM does not deliver".
+        if std::env::var("EASYEMU_LAPIC_WATCH").is_ok() {
+            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+            let raw = vcpu.as_raw_fd();
+            let dupfd = unsafe { libc::dup(raw) };
+            if dupfd >= 0 {
+                std::thread::spawn(move || {
+                    let fd = unsafe { OwnedFd::from_raw_fd(dupfd) };
+                    // Sample the guest LAPIC every 500ms so we can see whether the one-shot timer is
+                    // actually decrementing or frozen, and whether the vCPU is HALTED (MP_STATE).
+                    const KVM_GET_LAPIC: libc::c_ulong = 0x8400_ae8e;
+                    const KVM_GET_MP_STATE: libc::c_ulong = 0x8000_ae98;
+                    for i in 0..10 {
+                        std::thread::sleep(std::time::Duration::from_millis(500));
+                        let mut regs = [0u8; 1024];
+                        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_LAPIC, regs.as_mut_ptr()) };
+                        if rc < 0 { tracing::warn!("LAPIC_GET failed"); return; }
+                        let rd = |off: usize| u32::from_le_bytes([regs[off], regs[off+1], regs[off+2], regs[off+3]]);
+                        let mut mp: u32 = 0;
+                        let mprc = unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_MP_STATE, &mut mp as *mut u32) };
+                        tracing::info!(
+                            i, mp_ok = mprc == 0, mp_state = mp,
+                            tpr = format!("{:#x}", rd(0x80)),
+                            isr = format!("{:#x}", rd(0x100)),
+                            irr = format!("{:#x}", rd(0x200)),
+                            lvt_timer = format!("{:#x}", rd(0x320)),
+                            tmict = format!("{:#x}", rd(0x380)),
+                            tmcct = format!("{:#x}", rd(0x390)),
+                            tdcr = format!("{:#x}", rd(0x3e0)),
+                            "LAPIC WATCHDOG"
+                        );
+                    }
+                });
+            }
+        }
+        // = EXIT PROFILER (diagnostic) ========================================================
+        let profile = std::env::var("EASYEMU_PROFILE").is_ok();
+        let mut cnt = [0u64; 8];
+        let mut last_report = std::time::Instant::now();
+        let mut mpstate = String::new();
         loop {
-            match vcpu.run()? {
+            let ex = vcpu.run()?;
+            let kind = if profile {
+                Some(match &ex {
+                    VcpuExit::IoOut(..) => 0, VcpuExit::IoIn(..) => 1,
+                    VcpuExit::MmioRead(..) => 2, VcpuExit::MmioWrite(..) => 3,
+                    VcpuExit::Hlt => 4, VcpuExit::Shutdown => 5,
+                    VcpuExit::Intr => 6, _ => 7,
+                })
+            } else { None };
+            match ex {
                 VcpuExit::IoOut(0x3f8, data) => {
                     if let Some(f) = self.serial.as_mut() {
                         let _ = f.write_all(data);
@@ -582,6 +642,9 @@ impl MicroVm {
                 }
                 VcpuExit::MmioRead(addr, data) => {
                     let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    if std::env::var("EASYEMU_MMIO_LOG").is_ok() && off < VIRTIO_MMIO_LEN {
+                        tracing::info!(off = format!("{:#x}", off), "MMIO READ");
+                    }
                     if off < VIRTIO_MMIO_LEN {
                         if let Some(blk) = self.blk.as_ref() {
                             blk.read(off, data);
@@ -594,6 +657,10 @@ impl MicroVm {
                 }
                 VcpuExit::MmioWrite(addr, data) => {
                     let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    if std::env::var("EASYEMU_MMIO_LOG").is_ok() && off < VIRTIO_MMIO_LEN {
+                        let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { 0 };
+                        tracing::info!(off = format!("{:#x}", off), val = format!("{:#x}", v), "MMIO WRITE");
+                    }
                     if off < VIRTIO_MMIO_LEN {
                         let kick = match self.blk.as_mut() {
                             Some(blk) => blk.write(off, data, &self.memory),
@@ -626,6 +693,18 @@ impl MicroVm {
                 }
                 other => {
                     tracing::warn!(?other, "unhandled KVM exit");
+                }
+            }
+            if let Some(idx) = kind {
+                cnt[idx] += 1;
+                if last_report.elapsed().as_secs() >= 1 {
+                    if let Ok(s) = vcpu.get_mp_state() { mpstate = format!("{:?}", s.mp_state); }
+                    tracing::info!(
+                        ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3],
+                        hlt=cnt[4], shutdown=cnt[5], intr=cnt[6], other=cnt[7],
+                        mp = %mpstate, "EXIT PROFILE"
+                    );
+                    cnt = [0u64; 8]; last_report = std::time::Instant::now();
                 }
             }
             // drive the level-triggered virtio IRQ line from the device state each iteration.

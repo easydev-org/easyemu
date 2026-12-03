@@ -342,6 +342,12 @@ impl VirtioBlkMmio {
             }
             _ => status = 2, // UNSUPP
         }
+        if std::env::var("EASYEMU_BLK_LOG").is_ok() {
+            let ndesc = data_descs.len();
+            let first_len = data_descs.first().map(|d| d.len).unwrap_or(0);
+            tracing::info!(req_type, sector = format!("{:#x}", sector), ndesc,
+                first_len, status, "BLK REQ");
+        }
         if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
             let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
         }
