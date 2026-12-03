@@ -973,6 +973,9 @@ impl MicroVm {
                     if let Some(br) = self.pci.as_mut() {
                         if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
                             br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                                tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
+                            }
                             continue;
                         }
                         if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
@@ -1075,6 +1078,9 @@ impl MicroVm {
                         if let Some(pb) = self.pci.as_mut() {
                             pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
                         }
+                        if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                            tracing::info!(bar, off = format!("{:#x}", off), len = data.len(), "BAR RD");
+                        }
                         continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
@@ -1109,6 +1115,10 @@ impl MicroVm {
                             let reg = ((o & 0xfff) & 0xfc) as u8;
                             let mut v = [0u8; 4];
                             for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
+                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                                tracing::info!(d = dev, off = format!("{:#x}", reg),
+                                    val = format!("{:#x}", u32::from_le_bytes(v)), "ECAM WR");
+                            }
                             br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
                         }
                         continue;
@@ -1118,6 +1128,9 @@ impl MicroVm {
                     if let Some((si, bar, off)) = mmio_hit {
                         if let Some(pb) = self.pci.as_mut() {
                             pb.slots[si].dev_obj.mmio_write(bar, off, data, &self.memory);
+                        }
+                        if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                            tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
                         }
                         continue;
                     }

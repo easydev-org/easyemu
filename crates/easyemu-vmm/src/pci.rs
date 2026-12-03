@@ -327,4 +327,14 @@ mod cap_tests {
         assert_eq!((br.read_config(0, 2, 0, 0x40, 4) >> 8) & 0xff, 0x50, "next cap 0x50");
         assert_eq!((br.read_config(0, 2, 0, 0x50, 4) >> 24) & 0xff, 2, "NOTIFY type");
     }
+
+    #[test]
+    fn read_0x40_single_byte() {
+        let mut br = PciBridge::new();
+        let f = std::fs::File::create(std::env::temp_dir().join(format!("pci-40-{}.img", std::process::id()))).unwrap();
+        let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
+        br.add(0, 2, 0, Box::new(dev));
+        // 1-byte read at 0x40 must be 0x09 (PCI_CAP_ID_VNDR).
+        assert_eq!(br.read_config(0, 2, 0, 0x40, 1) & 0xff, 0x09, "cap id at 0x40");
+    }
 }
