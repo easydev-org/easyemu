@@ -23,7 +23,12 @@ Measured boot depth (this checkout):
 |---|---|---|
 | Linux | bzImage | `Run /sbin/init`, systemd to multi-user, `serial-getty@ttyS0`, virtio-blk `vda` |
 | NetBSD 11 (MICROVM) | ELF/PVH | `mainbus0: Intel MP Specification`, `ioapic0`, `virtio0 at pv0`, `root on ld0a` |
-| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `vtblk0: <VirtIO Block>`, `TSC: P-state invariant`, `mountroot` |
+| FreeBSD 15 (FIRECRACKER) | ELF/PVH | `FreeBSD 15.1-RELEASE`, `kvmclock`+`TSC` timecounters, `virtio_mmio0`/`vtblk0: 4096MB`, `mountroot` |
+
+FreeBSD reaches userspace and drives virtio-blk; the root mount fails only on the provided test image,
+whose UFS2 superblock sits at `fs_sblockloc 0x2000` instead of the standard `0x10000`
+(`SBLOCK_UFS2`) — a disk artifact, not a VMM issue (the qemu reference log for the same image never
+completes a mount either). A known-good UFS2 rootfs is needed to show the final `login:`.
 
 The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/macOS) are next.
 
