@@ -34,6 +34,7 @@ pub type GuestMem = GuestMemoryMmap;
 pub mod uart8250;
 pub mod virtio_blk;
 pub mod virtio_gpu;
+pub mod vnc;
 pub mod virtio_net;
 
 use std::io::Write;
@@ -148,6 +149,8 @@ pub struct MicroVm {
     net: Option<VirtioNetMmio>,
     /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
     gpu: Option<VirtioGpuMmio>,
+    /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
+    display_fb: Option<virtio_gpu::SharedFb>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
     pci: Option<pci::PciBridge>,
     /// The ECAM (MMCONFIG) base address the machine advertises in MCFG, so the MMIO handler decodes
@@ -609,7 +612,8 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -669,6 +673,7 @@ impl MicroVm {
         // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
         const PC_ECAM_ADDR: u64 = 0xE000_0000; // 0xE0000000..0xE0FFFFFF (16 MiB), below firmware
         let mut br = pci::PciBridge::new();
+        let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
         br.add(0, 0, 0, Box::new(pci::HostBridge));
@@ -683,7 +688,9 @@ impl MicroVm {
         // virtio-gpu over PCIe (bus0/dev3): OVMF's VirtioGpuDxe binds it to give a GOP framebuffer,
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
         if config.display.is_some() {
-            br.add(0, 3, 0, Box::new(virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI)));
+            let gpu = virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI);
+            pc_display_fb = Some(gpu.shared_fb());
+            br.add(0, 3, 0, Box::new(gpu));
         }
         let pci_bridge = Some(br);
 
@@ -739,7 +746,7 @@ impl MicroVm {
 
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, display_fb: pc_display_fb,
             pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
@@ -961,6 +968,9 @@ impl MicroVm {
             }
         }
     }
+
+    /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
+    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> { self.display_fb.clone() }
 
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {

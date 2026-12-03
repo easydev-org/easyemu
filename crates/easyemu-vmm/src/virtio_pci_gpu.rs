@@ -32,10 +32,8 @@ impl VirtioPciGpu {
         VirtioPciGpu { core: GpuCore::new(), queue_select: 0, gsi }
     }
 
-    /// The current framebuffer (BGRA, fb_w*fb_h*4), for a display backend.
-    pub fn framebuffer(&self) -> (&[u8], u32, u32) {
-        self.core.framebuffer()
-    }
+    /// Share the framebuffer with a display backend (VNC).
+    pub fn shared_fb(&self) -> crate::virtio_gpu::SharedFb { self.core.shared_fb() }
 
     fn u16_at(data: &[u8]) -> u16 { u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)]) }
     fn u32_at(data: &[u8]) -> u32 {

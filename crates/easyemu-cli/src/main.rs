@@ -67,6 +67,15 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
     };
     tracing::info!("guest created; running until it halts (serial -> {:?})", config.serial_log);
+    if let Some(disp) = &config.display {
+        match vm.display_fb() {
+            Some(fb) => match easyemu_vmm::vnc::spawn(&disp.vnc, fb) {
+                Ok(addr) => tracing::info!(vnc = %addr, "built-in VNC server listening"),
+                Err(e) => tracing::warn!(err = %e, listen = %disp.vnc, "VNC bind failed"),
+            },
+            None => tracing::warn!("display configured but no virtio-gpu framebuffer is available"),
+        }
+    }
     vm.run()?;
     Ok(())
 }

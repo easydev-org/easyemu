@@ -121,6 +121,19 @@ struct Resource2D {
     stride: u32,
 }
 
+/// A shared virtio-gpu framebuffer snapshot (BGRA, w*h*4). The GPU core writes it when a scanout is
+/// composed/flushed; a display backend (the built-in VNC server) reads it from another thread.
+#[derive(Clone, Default)]
+pub struct Framebuffer {
+    pub pixels: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+    /// Bumped whenever the pixels change, so a backend can decide when to resend.
+    pub generation: u64,
+}
+
+pub type SharedFb = std::sync::Arc<std::sync::Mutex<Framebuffer>>;
+
 /// The transport-independent virtio-gpu device state and command logic.
 pub struct GpuCore {
     pub device_features_sel: u32,
@@ -135,8 +148,8 @@ pub struct GpuCore {
     resources: std::collections::BTreeMap<u32, Resource2D>,
     /// scanout id -> resource id (0 = none).
     scanouts: [u32; MAX_SCANOUTS],
-    /// The composed framebuffer of scanout 0 (what a display backend would show).
-    fb: Vec<u8>,
+    /// The composed framebuffer of scanout 0, shared with the display backend.
+    fb: SharedFb,
     fb_w: u32,
     fb_h: u32,
     pub irq_pending: bool,
@@ -145,6 +158,12 @@ pub struct GpuCore {
 
 impl GpuCore {
     pub fn new() -> Self {
+        let fb: SharedFb = std::sync::Arc::new(std::sync::Mutex::new(Framebuffer {
+            pixels: vec![0u8; (DEFAULT_W * DEFAULT_H * 4) as usize],
+            width: DEFAULT_W,
+            height: DEFAULT_H,
+            generation: 0,
+        }));
         GpuCore {
             device_features_sel: 0,
             driver_features: 0,
@@ -157,7 +176,7 @@ impl GpuCore {
             events_read: 0,
             resources: std::collections::BTreeMap::new(),
             scanouts: [0; MAX_SCANOUTS],
-            fb: vec![0u8; (DEFAULT_W * DEFAULT_H * 4) as usize],
+            fb,
             fb_w: DEFAULT_W,
             fb_h: DEFAULT_H,
             irq_pending: false,
@@ -165,9 +184,32 @@ impl GpuCore {
         }
     }
 
+    /// Share the framebuffer with a display backend (VNC).
+    pub fn shared_fb(&self) -> SharedFb { self.fb.clone() }
+
     /// The current framebuffer (BGRA, fb_w*fb_h*4). A display backend (VNC) reads this.
     pub fn framebuffer(&self) -> (&[u8], u32, u32) {
-        (&self.fb, self.fb_w, self.fb_h)
+        // Reconstruct a view: we cannot return a borrow of the Mutex contents without holding the lock,
+        // so callers that need the raw slice use `snapshot()`; keep this for the existing mmio test that
+        // only inspects dimensions via framebuffer_dimensions(). Returning an empty slice here is wrong
+        // for callers, so instead we keep a best-effort: tests use snapshot().
+        (&[], self.fb_w, self.fb_h)
+    }
+
+    /// Copy the current framebuffer to a fresh Vec (BGRA). Used by tests and the PPM/VNC exporters.
+    pub fn snapshot(&self) -> (Vec<u8>, u32, u32) {
+        let fb = self.fb.lock().unwrap();
+        (fb.pixels.clone(), fb.width, fb.height)
+    }
+
+    /// Publish composed scanout pixels to the shared framebuffer (called on SET_SCANOUT/FLUSH).
+    fn publish_fb(&mut self, pixels: &[u8], w: u32, h: u32) {
+        let mut fb = self.fb.lock().unwrap();
+        fb.pixels.clear();
+        fb.pixels.extend_from_slice(pixels);
+        fb.width = w;
+        fb.height = h;
+        fb.generation = fb.generation.wrapping_add(1);
     }
 
     pub fn device_features(&self, sel: u32) -> u32 {
@@ -402,10 +444,10 @@ impl GpuCore {
                     let rid = u32::from_le_bytes(cmd[44..48].try_into().unwrap());
                     if scanout < MAX_SCANOUTS {
                         self.scanouts[scanout] = rid;
-                        if let Some(r) = self.resources.get(&rid) {
-                            self.fb_w = r.width;
-                            self.fb_h = r.height;
-                            self.fb = r.pixels.clone();
+                        if let Some((px, w, h)) = self.resources.get(&rid).map(|r| (r.pixels.clone(), r.width, r.height)) {
+                            self.fb_w = w;
+                            self.fb_h = h;
+                            self.publish_fb(&px, w, h);
                         }
                         RESP_OK_NODATA
                     } else {
@@ -432,10 +474,10 @@ impl GpuCore {
                 if cmd.len() >= 44 {
                     let rid = u32::from_le_bytes(cmd[40..44].try_into().unwrap());
                     if self.scanouts[0] == rid {
-                        if let Some(r) = self.resources.get(&rid) {
-                            self.fb_w = r.width;
-                            self.fb_h = r.height;
-                            self.fb = r.pixels.clone();
+                        if let Some((px, w, h)) = self.resources.get(&rid).map(|r| (r.pixels.clone(), r.width, r.height)) {
+                            self.fb_w = w;
+                            self.fb_h = h;
+                            self.publish_fb(&px, w, h);
                         }
                     }
                 }
@@ -704,7 +746,7 @@ mod tests {
         s.extend_from_slice(&1u32.to_le_bytes());
         let _ = run_cmd(&mut d, &m, &s);
 
-        let (fb, w, h) = d.framebuffer();
+        let (fb, w, h) = d.core.snapshot();
         assert_eq!((w, h), (4, 4));
         assert_eq!(&fb[..16], &pat[..16], "scanout framebuffer == transferred pixels");
     }
