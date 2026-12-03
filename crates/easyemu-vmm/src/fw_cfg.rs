@@ -81,6 +81,14 @@ impl FwCfg {
         self.items.insert(0x03, bytes.to_le_bytes().to_vec());
     }
 
+    /// Set FW_CFG_NOGRAPHIC (key 0x0004): OVMF reads this to choose its console. When set (1) and
+    /// there is no usable GOP, firmware writes its console/UI to the serial port. qemu sets it to
+    /// `!enable_graphics` (hw/nvram/fw_cfg.c). We set it when the machine has no display so OVMF's
+    /// boot messages are visible on COM1 (matching qemu -nographic).
+    pub fn set_nographic(&mut self, nographic: bool) {
+        self.items.insert(0x04, (nographic as u16).to_le_bytes().to_vec());
+    }
+
     /// Add a plain keyed item (e.g. E820 is exposed as file "etc/e820" via add_file, but the
     /// BOOTORDER/ACPI legacy keys can be set directly).
     pub fn set_item(&mut self, key: u16, data: Vec<u8>) {

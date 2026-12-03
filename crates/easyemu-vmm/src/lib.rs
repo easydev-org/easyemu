@@ -665,6 +665,12 @@ impl MicroVm {
         // and the top-of-4GiB firmware region reserved.
         let mut fwc = fw_cfg::FwCfg::new();
         fwc.set_ram_size(mem_size);
+        // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
+        fwc.set_nographic(config.display.is_none());
+        // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console terminal to
+        // ConOut. Without this OVMF has no UEFI serial console handle, so it never writes COM1 even
+        // with nographic set. 0x3F8 = COM1.
+        fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         fwc.set_e820(&[
             (0, 0x9_FC00, 1),                                  // low RAM
             (0x9_FC00, 0x400, 2),                              // EBDA/BIOS reserved
@@ -1368,8 +1374,12 @@ impl MicroVm {
                         static START: OnceLock<std::time::Instant> = OnceLock::new();
                         let t0 = START.get_or_init(std::time::Instant::now);
                         let ns = t0.elapsed().as_nanos() as u64;
-                        // PM timer counts at 3.579545 MHz = 3579545 ticks/s.
-                        let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
+                        // PM timer counts at 3.579545 MHz = 3579545 ticks/s. It is a 24-bit
+                        // register (qemu acpi_pm_tmr_get(): `return d & 0xffffff`); returning the
+                        // full 32-bit counter makes OVMF's MicroSecondDelay arithmetic see a wrapped
+                        // value above bit 23 and never terminate its delay loop (measured).
+                        let ticks = ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF;
+
                         let bytes = ticks.to_le_bytes();
                         for (i, b) in data.iter_mut().enumerate() { *b = bytes.get(i).copied().unwrap_or(0); }
                         continue;
