@@ -348,3 +348,16 @@ IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 
 
 结论:split-irqchip 是正确方向且已让 2-vCPU 进入 systemd;要越过 systemd 首 exec 需解决 AP 被调度执行
 的问题,而非 IOAPIC0 模拟。
+
+### 结论:用户态 IOAPIC0 + PIT tick 实现并测试——确认**反而回归**
+任务建议的"实现用户态 8254 PIT + IOAPIC0 广播时钟事件"我**已按此实现并实测**:
+- 在 split 下拦截 `0xfec00000`(IOAPIC0)MMIO,并在主循环对 GSI0 RTE 注入 tick(vector via KVM_SIGNAL_MSI)。
+- 结果:**启动回退到 386 行**(基线 split 无拦截 = 409 到 systemd),每次都更早卡在 `clk`。
+- 原因:split 下 **KVM 已内建 IOAPIC0 处理**,且客机的时钟事件**不依赖**我们注入的 GSI0 tick(它用 TSC-deadline,我们在 0.3s 前的启动日志与 qemu 逐行一致到 `IPI shorthand broadcast: enabled`)。自己 trap/simulate IOAPIC0 与其内部模型冲突,导致 `check_timer` 挂起。
+
+**更关键的对比证据**:
+- 1-vCPU + split:完整到登录(`serial-getty@ttyS0`)。
+- 2-vCPU + split:卡在 systemd 首 exec;`init=/bin/sh` 能跑到(sh → panic 退出,434 行),但 `/bin/bash`、`/sbin/init`(需更多 blk 分页 I/O)卡住;blk notify 在 ~815 次后冻结(做大量 I/O 后停止),BSP+AP 双双 park。
+- 即:**不是时钟、不是 IOAPIC0、不是 TSC/split 本身**(这些都已在 1-vCPU 验证可用),而是 2-vCPU 下**大量 virtio-blk 分页 I/O 后,I/O 完成中断不再送达/不再被处理**(latch 楔死或 AP 侧 ISR 未 ack)。
+
+故 IOAPIC0/PIT 方向**已被实测证伪**;真正的剩余点是 2-vCPU 的 virtio-blk 完成中断在密集 I/O 后停止送达。
