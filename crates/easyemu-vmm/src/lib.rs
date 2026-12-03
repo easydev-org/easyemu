@@ -270,6 +270,40 @@ impl MicroVm {
             };
             tracing::info!(pvh_entry = format!("{:#x}", entry),
                 kernel_load = format!("{:#x}", loaded.kernel_load.0), "loaded ELF/PVH kernel");
+            // = ZERO THE .bss TAIL OF EVERY PT_LOAD ==========================================
+            // linux-loader copies only p_filesz bytes per segment; the trailing p_memsz-p_filesz
+            // region (.bss) is left as whatever was in guest RAM. MEASURED on FreeBSD: its global
+            // `kenvp` (char **) lives in .bss; a non-zero garbage value made kenv_acquire() walk an
+            // unterminated environment array and strtoq() spin parsing garbage digits forever - the
+            // "100% CPU, no exits" hang. A real loader zeroes BSS; we must too.
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let _ = image.seek(SeekFrom::Start(0));
+                let mut hdr = [0u8; 64];
+                if image.read_exact(&mut hdr).is_ok() && hdr[4] == 2 /* ELFCLASS64 */ {
+                    let e_phoff = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
+                    let e_phentsize = u16::from_le_bytes(hdr[54..56].try_into().unwrap()) as u64;
+                    let e_phnum = u16::from_le_bytes(hdr[56..58].try_into().unwrap()) as u64;
+                    for i in 0..e_phnum {
+                        let mut ph = [0u8; 56];
+                        if image.seek(SeekFrom::Start(e_phoff + i * e_phentsize)).is_err() { break; }
+                        if image.read_exact(&mut ph).is_err() { break; }
+                        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+                        if p_type != 1 { continue; } // PT_LOAD
+                        let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
+                        let p_paddr  = u64::from_le_bytes(ph[24..32].try_into().unwrap());
+                        let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
+                        let p_memsz  = u64::from_le_bytes(ph[40..48].try_into().unwrap());
+                        if p_memsz > p_filesz {
+                            let start = p_paddr + p_filesz;
+                            let len = p_memsz - p_filesz;
+                            let _ = mem.write_slice(&vec![0u8; len as usize], GuestAddress(start));
+                        }
+                        let _ = p_offset;
+                    }
+                    tracing::info!("zeroed ELF .bss tails");
+                }
+            }
             (KernelFormat::Pvh, None, Some(entry))
         } else {
             // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.
@@ -901,6 +935,46 @@ impl MicroVm {
             };
             let _ = vcpu.set_guest_debug(&dbg);
             tracing::info!("single-step trace ON");
+        }
+        // = HARDWARE EXEC BREAKPOINT (diagnostic): DR0 = a guest VIRTUAL address; a hit returns a
+        // Debug exit with RIP = that address, proving reachability even when the guest never exits
+        // otherwise. EASYEMU_HWBP=<hex vaddr>.
+        if let Ok(v) = std::env::var("EASYEMU_HWBP") {
+            if let Ok(addr) = u64::from_str_radix(v.trim_start_matches("0x"), 16) {
+                let mut dbg = kvm_bindings::kvm_guest_debug {
+                    control: kvm_bindings::KVM_GUESTDBG_ENABLE | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
+                    ..Default::default()
+                };
+                // DR0 = breakpoint address; DR7: L0 (bit0=1 enable local), RW0=00 (exec), LEN0=00.
+                dbg.arch.debugreg[0] = addr;
+                dbg.arch.debugreg[7] = 0x1;
+                match vcpu.set_guest_debug(&dbg) {
+                    Ok(()) => tracing::info!(addr = format!("{:#x}", addr), "HW breakpoint set"),
+                    Err(e) => tracing::warn!("HWBP set failed: {e}"),
+                }
+            }
+        }
+        // = GPA PEEK (diagnostic): a background thread reads guest physical memory after a delay and
+        // logs it. Works even when the guest never exits (the memory Arc is shared with the VMM).
+        if let Ok(spec) = std::env::var("EASYEMU_PEEK") {
+            // spec = "addr:len[:ms]" hex addr, decimal len, optional delay ms (default 3000)
+            let parts: Vec<&str> = spec.split(':').collect();
+            if parts.len() >= 2 {
+                let addr = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).unwrap_or(0);
+                let len: usize = parts[1].parse().unwrap_or(16);
+                let delay: u64 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(3000);
+                let mem = self.memory.clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(delay));
+                    let mut buf = vec![0u8; len];
+                    match mem.read_slice(&mut buf, GuestAddress(addr)) {
+                        Ok(()) => tracing::info!(addr = format!("{:#x}", addr),
+                            bytes = %buf.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
+                            "GPA PEEK"),
+                        Err(e) => tracing::warn!("peek failed: {e}"),
+                    }
+                });
+            }
         }
         // = EXIT PROFILER (diagnostic) ========================================================
         let profile = std::env::var("EASYEMU_PROFILE").is_ok();
