@@ -861,6 +861,18 @@ impl MicroVm {
                 });
             }
         }
+        // = SINGLE-STEP TRACE (diagnostic): step the first N instructions and log RIPs so an
+        // infinite guest loop (which never produces an exit) can be located. Env-gated.
+        let mut step_mode = std::env::var("EASYEMU_STEP").is_ok();
+        let mut step_count: u64 = 0;
+        if step_mode {
+            let dbg = kvm_bindings::kvm_guest_debug {
+                control: kvm_bindings::KVM_GUESTDBG_ENABLE | kvm_bindings::KVM_GUESTDBG_SINGLESTEP,
+                ..Default::default()
+            };
+            let _ = vcpu.set_guest_debug(&dbg);
+            tracing::info!("single-step trace ON");
+        }
         // = EXIT PROFILER (diagnostic) ========================================================
         let profile = std::env::var("EASYEMU_PROFILE").is_ok();
         let mut cnt = [0u64; 8];
@@ -960,6 +972,22 @@ impl MicroVm {
                     // if it returns here, the guest HLT'd and needs a wakeup interrupt.
                     tracing::info!("guest HLT (waiting for an interrupt)");
                     return Ok(());
+                }
+                VcpuExit::Debug(_) => {
+                    if step_mode {
+                        if let Ok(r) = vcpu.get_regs() {
+                            tracing::info!(step = step_count, rip = format!("{:#x}", r.rip),
+                                rsp = format!("{:#x}", r.rsp), rax = format!("{:#x}", r.rax),
+                                rbx = format!("{:#x}", r.rbx), "STEP");
+                        }
+                        step_count += 1;
+                        if step_count >= 400 {
+                            let dbg = kvm_bindings::kvm_guest_debug { control: 0, ..Default::default() };
+                            let _ = vcpu.set_guest_debug(&dbg);
+                            step_mode = false;
+                            tracing::info!("single-step trace OFF");
+                        }
+                    }
                 }
                 VcpuExit::IrqWindowOpen => {
                     tracing::debug!("irq window open");
