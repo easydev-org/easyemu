@@ -103,11 +103,15 @@ impl Nvme {
 
     fn cap_value(&self) -> u64 {
         // CAP: MQES(15:0)=MAX_Q-1, CQR(16)=1, TO(31:24)=0xf, DSTRD(35:32)=0, NSSRS(36)=0,
-        // CSS(44:37)=0 (NVM), MPSMIN(51:48)=0 (4KiB), MPSMAX(55:52)=0.
+        // CSS(44:37): bit37 (CSS bit0) must be 1 = the NVM command set is supported. MEASURED: OVMF's
+        // NvmExpressDxe NvmeControllerInit rejects the controller with "doesn't support NVMe command
+        // set" if CSS bit0 is clear, so it never binds the disk. MPSMIN(51:48)=0 (4KiB),
+        // MPSMAX(55:52)=0.
         let mqes = (MAX_Q - 1) as u64;
         let cqr = 1u64 << 16; // contiguous queues required
         let to = 0xfu64 << 24;
-        mqes | cqr | to
+        let css_nvm = 1u64 << 37; // CSS bit 0: NVM command set supported
+        mqes | cqr | to | css_nvm
     }
 }
 
@@ -119,23 +123,23 @@ impl PciDevice for Nvme {
     fn bars(&self) -> Vec<Bar> { vec![Bar::mem(BAR0_SIZE)] }
 
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
-        let v: u64 = match offset {
-            CAP => self.cap_value(),
-            VS => 0x0001_0400, // 1.4
-            INTMS => self.int_mask as u64,
-            INTMC => self.int_mask as u64,
-            CC => self.cc as u64,
-            CSTS => self.csts as u64,
-            AQA => self.aqa as u64,
-            ASQ => self.asq,
-            ACQ => self.acq,
-            _ => 0,
-        };
-        // Serve the register value little-endian from its start (callers pass the exact register
-        // offset: CAP=0x00, VS=0x08, CSTS=0x1c, ...). Reads are 4 or 8 bytes at that offset.
-        let bytes = v.to_le_bytes();
+        // Serve a byte range that may start inside a register: firmware reads CAP as two 32-bit
+        // accesses (0x00 and 0x04), and the CAP high dword (0x04) carries CSS. Matching only the exact
+        // register start (0x00) made 0x04 read 0 and CSS bit0 vanish -> NvmExpressDxe rejected the
+        // controller ("doesn't support NVMe command set"). Build the full register file and slice it.
+        let mut regs = [0u8; 0x38];
+        regs[0x00..0x08].copy_from_slice(&self.cap_value().to_le_bytes());   // CAP
+        regs[0x08..0x0c].copy_from_slice(&0x0001_0400u32.to_le_bytes());     // VS 1.4
+        regs[0x0c..0x10].copy_from_slice(&(self.int_mask).to_le_bytes());    // INTMS
+        regs[0x10..0x14].copy_from_slice(&(self.int_mask).to_le_bytes());    // INTMC
+        regs[0x14..0x18].copy_from_slice(&self.cc.to_le_bytes());            // CC
+        regs[0x1c..0x20].copy_from_slice(&self.csts.to_le_bytes());          // CSTS
+        regs[0x24..0x28].copy_from_slice(&self.aqa.to_le_bytes());           // AQA
+        regs[0x28..0x30].copy_from_slice(&self.asq.to_le_bytes());           // ASQ
+        regs[0x30..0x38].copy_from_slice(&self.acq.to_le_bytes());           // ACQ
+        let off = offset as usize;
         for (k, b) in data.iter_mut().enumerate() {
-            *b = if k < 8 { bytes[k] } else { 0 };
+            *b = regs.get(off + k).copied().unwrap_or(0);
         }
     }
 
@@ -211,7 +215,7 @@ impl Nvme {
             let cdw11 = u32::from_le_bytes(c[44..48].try_into().unwrap());
             let cdw12 = u32::from_le_bytes(c[48..52].try_into().unwrap());
             let prp2 = u64::from_le_bytes(c[32..40].try_into().unwrap());
-            self.sqs[qi].head = self.sqs[qi].head.wrapping_add(1);
+            self.sqs[qi].head = (self.sqs[qi].head + 1) % sq.size;
 
             let (status, cqid) = if qid == 0 {
                 self.admin_cmd(opcode, prp1, cdw10, cdw11, mem)
@@ -249,7 +253,14 @@ impl Nvme {
                     buf[8..16].copy_from_slice(&self.capacity_sectors.to_le_bytes()); // NCAP
                     buf[16..24].copy_from_slice(&self.capacity_sectors.to_le_bytes()); // NUSE
                     buf[26] = 0; // FLBAS format 0
-                    buf[128] = 9; // LBADS: 2^9 = 512-byte LBA
+                    // LBA Format 0 descriptor at offset 128 (4 bytes): Ms(15:0) at [128..130]=0,
+                    // Lbads(23:16) at [130]=9 (2^9 = 512-byte LBA), Rp(25:24) at [131]=0.
+                    // MEASURED: writing 9 to byte 128 set Ms (metadata size)=9, which OVMF rejects with
+                    // "NVME IDENTIFY NAMESPACE [1] Ms(9) is not supported". Lbads belongs at byte 130.
+                    buf[128] = 0; // Ms low
+                    buf[129] = 0; // Ms high
+                    buf[130] = 9; // Lbads
+                    buf[131] = 0; // Rp
                     let _ = mem.write_slice(&buf, GuestAddress(prp1));
                 }
                 (0, None)
@@ -308,34 +319,56 @@ impl Nvme {
         // PRP: PRP1 is the first page; PRP2 is either the second page address or a PRP list.
         let mut gbuf = vec![0u8; bytes as usize];
         if opcode == IO_READ || opcode == IO_WRITE {
-            // Read/write the guest buffer in <= 4KiB chunks across PRP1 then PRP2 (single extra page
-            // assumed; enough for the IDENTIFY-scale / typical 4K-64K requests the installer issues on
-            // a 512B-LBA namespace).
-            let mut done = 0usize;
-            let mut page_off = 0u64;
-            // PRP1 covers from prp1 to the end of its 4K page.
-            let page1_len = (4096 - (prp1 & 0xfff)) as usize;
-            let n1 = page1_len.min(bytes as usize);
-            if opcode == IO_READ {
-                if self.disk.read_exact_at(&mut gbuf[..n1], lba * SECTOR).is_err() { return (1, None); }
-                let _ = mem.write_slice(&gbuf[..n1], GuestAddress(prp1));
-            } else {
-                let _ = mem.read_slice(&mut gbuf[..n1], GuestAddress(prp1));
-                if self.disk.write_all_at(&gbuf[..n1], lba * SECTOR).is_err() { return (1, None); }
-            }
-            done = n1;
-            page_off = n1 as u64;
-            if done < bytes as usize {
-                // Remaining data via PRP2 (a single page; MVP).
-                let n2 = (bytes as usize - done).min(4096);
-                let addr2 = prp2;
-                if opcode == IO_READ {
-                    if self.disk.read_exact_at(&mut gbuf[done..done + n2], lba * SECTOR + page_off).is_err() { return (1, None); }
-                    let _ = mem.write_slice(&gbuf[done..done + n2], GuestAddress(addr2));
-                } else {
-                    let _ = mem.read_slice(&mut gbuf[done..done + n2], GuestAddress(addr2));
-                    if self.disk.write_all_at(&gbuf[done..done + n2], lba * SECTOR + page_off).is_err() { return (1, None); }
+            // Build the list of guest pages this transfer touches via the NVMe PRP mechanism:
+            //   - PRP1 is the first page (offset within it honoured);
+            //   - if the transfer spans more than (rest of page1 + 1 page), PRP2 points to a PRP LIST
+            //     (an array of page-aligned guest addresses); otherwise PRP2 is the second page.
+            // MEASURED: the GPT entry array is read as a 16 KiB (32-block) command spanning 4 pages;
+            // handling only PRP1+PRP2 (2 pages) truncated it, so PartitionDxe saw an invalid GPT
+            // ("Not Valid primary partition table") and the Ubuntu disk would not boot.
+            let mut pages: Vec<(u64, usize)> = Vec::new(); // (guest page addr, length in this page)
+            let first_len = (4096 - (prp1 & 0xfff)) as usize;
+            let n1 = first_len.min(bytes as usize);
+            pages.push((prp1, n1));
+            let mut remaining = bytes as usize - n1;
+            if remaining > 0 {
+                let mut prp = prp2;
+                let mut need_list = remaining > 4096;
+                // If more than one additional page is needed, PRP2 is a PRP list. Walk it.
+                let mut list_idx = 0usize;
+                while remaining > 0 {
+                    let page_addr = if need_list {
+                        // Read the next entry from the PRP list at `prp`.
+                        let mut b = [0u8; 8];
+                        if mem.read_slice(&mut b, GuestAddress(prp + (list_idx as u64) * 8)).is_err() {
+                            return (1, None);
+                        }
+                        list_idx += 1;
+                        u64::from_le_bytes(b)
+                    } else {
+                        prp
+                    };
+                    let n = remaining.min(4096);
+                    pages.push((page_addr, n));
+                    remaining -= n;
+                    if list_idx > 512 { return (1, None); } // safety
                 }
+            }
+            // Transfer each page chunk between disk and guest memory.
+            let mut off = 0usize;
+            for (addr, len) in pages {
+                if opcode == IO_READ {
+                    if self.disk.read_exact_at(&mut gbuf[off..off + len], lba * SECTOR + off as u64).is_err() {
+                        return (1, None);
+                    }
+                    let _ = mem.write_slice(&gbuf[off..off + len], GuestAddress(addr));
+                } else {
+                    let _ = mem.read_slice(&mut gbuf[off..off + len], GuestAddress(addr));
+                    if self.disk.write_all_at(&gbuf[off..off + len], lba * SECTOR + off as u64).is_err() {
+                        return (1, None);
+                    }
+                }
+                off += len;
             }
             return (0, None);
         }
@@ -348,12 +381,21 @@ impl Nvme {
         if cqi > MAX_Q as usize { return; }
         if self.cqs[cqi].size == 0 || self.cqs[cqi].base == 0 { return; }
         let idx = self.cqs[cqi].tail as u64 % self.cqs[cqi].size as u64;
+        // NVMe Completion Queue Entry (16 bytes):
+        //   DW0 (0..4)  command-specific / result
+        //   DW1 (4..8)  reserved
+        //   DW2 (8..12) SQHD(15:0) | SQID(31:16)
+        //   DW3 (12..16) CID(15:0) | P(16) | STS(31:17)
+        // MEASURED: OVMF polls Cq->Pt (DW3 bit16) to detect completion; with the fields shifted by 4
+        // bytes (written at 4..12 instead of 8..16) the phase bit read as 0 and every admin command
+        // timed out (Identify Controller -> EFI_NOT_FOUND, NVMe never bound, no boot device).
         let mut e = [0u8; 16];
-        e[4..6].copy_from_slice(&sq_head.to_le_bytes());
-        e[6..8].copy_from_slice(&sq_id.to_le_bytes());
-        e[8..10].copy_from_slice(&cid.to_le_bytes());
-        let st = (status << 1) | (self.cqs[cqi].phase & 1);
-        e[10..12].copy_from_slice(&st.to_le_bytes());
+        e[8..10].copy_from_slice(&sq_head.to_le_bytes());   // DW2 SQHD
+        e[10..12].copy_from_slice(&sq_id.to_le_bytes());    // DW2 SQID
+        e[12..14].copy_from_slice(&cid.to_le_bytes());      // DW3 CID
+        // DW3 upper half: bit16 = Phase (P), bits17.. = Status -> (status<<1 | phase) in bits 16..32.
+        let st: u16 = ((status << 1) | (self.cqs[cqi].phase & 1)) as u16;
+        e[14..16].copy_from_slice(&st.to_le_bytes());
         let _ = mem.write_slice(&e, GuestAddress(self.cqs[cqi].base + idx * 16));
         self.cqs[cqi].tail = self.cqs[cqi].tail.wrapping_add(1);
         if self.cqs[cqi].tail == self.cqs[cqi].size {

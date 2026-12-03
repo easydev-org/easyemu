@@ -55,7 +55,35 @@ impl Cmos {
 
     /// Read the selected data register.
     pub fn read_data(&self) -> u8 {
-        self.regs[(self.index & 0x7F) as usize]
+        let i = self.index & 0x7F;
+        // RTC time registers are synthesized from the host clock (BCD, per register B bit2=0), so
+        // firmware's PcRtc reads see a valid, advancing time. MEASURED: with static-0 time fields and
+        // a writable register D, OVMF's PcRtc wrote D=0 (clearing Vrt) and then RtcWaitToUpdate failed
+        // with EFI_DEVICE_ERROR -> ASSERT [PcRtc] PcRtcEntry.c(181) -> the pc machine never reached BDS.
+        match i {
+            0x00 => return bcd(self.rtc_now().1 as u32),  // seconds
+            0x02 => return bcd(self.rtc_now().2 as u32),  // minutes
+            0x04 => return bcd(self.rtc_now().3 as u32),  // hours (24h, register B bit1=1)
+            0x06 => return self.rtc_now().4,       // day of week (1..7)
+            0x07 => return bcd(self.rtc_now().5 as u32),  // day of month
+            0x08 => return bcd(self.rtc_now().6 as u32),  // month
+            0x09 => return bcd((self.rtc_now().0 % 100) as u32), // year (2-digit BCD)
+            0x32 => return bcd((self.rtc_now().0 / 100) as u32), // century (2-digit BCD)
+            // Register A: UIP (bit7) = 0 (never "update in progress"), DV=010, RS=0110.
+            0x0A => return 0x26,
+            // Register D: Vrt (bit7) is the "valid RAM and time" battery flag and MUST read 1; it is
+            // read-only. OVMF clears D then re-reads it and requires Vrt=1.
+            0x0D => return 0x80,
+            _ => {}
+        }
+        self.regs[i as usize]
+    }
+
+    /// Current broken-down UTC time as (year, month, day, hour, minute, second, day_of_week).
+    fn rtc_now(&self) -> (u32, u8, u8, u8, u8, u8, u8) {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        civil_from_unix(secs)
     }
 
     /// Write the selected data register (memory-size regs are read-only to the guest here, but RTC
@@ -66,8 +94,52 @@ impl Cmos {
         if matches!(i, 0x17|0x18|0x30|0x31|0x34|0x35|0x5b|0x5c|0x15|0x16) {
             return;
         }
+        // RTC time registers are synthesized on read; ignore writes to them.
+        if matches!(i, 0x00|0x02|0x04|0x06|0x07|0x08|0x09|0x32) {
+            return;
+        }
+        // Register D bit7 (Vrt) is read-only battery status; never let a write clear it.
+        if i == 0x0D {
+            self.regs[0x0D] = 0x80;
+            return;
+        }
+        // Register A/0x0A: keep DV/RS bits sane even if written.
+        if i == 0x0A {
+            self.regs[0x0A] = (v & 0x7F) & !0x80; // force UIP=0
+            return;
+        }
         self.regs[i] = v;
     }
+}
+
+/// Convert a value to 2-digit BCD.
+fn bcd(v: u32) -> u8 {
+    let d = (v % 100) as u8;
+    ((d / 10) << 4) | (d % 10)
+}
+
+/// Convert Unix seconds to (year, month, day, hour, minute, second, day_of_week[1..7]).
+/// Standard civil-from-days algorithm (Howard Hinnant).
+fn civil_from_unix(secs: u64) -> (u32, u8, u8, u8, u8, u8, u8) {
+    let days = (secs / 86400) as i64;
+    let sec_of_day = (secs % 86400) as u32;
+    let hour = (sec_of_day / 3600) as u8;
+    let minute = ((sec_of_day % 3600) / 60) as u8;
+    let second = (sec_of_day % 60) as u8;
+    // 1970-01-01 was a Thursday; UEFI day-of-week is 1=Sunday..7=Saturday.
+    let dow0 = (((days % 7) + 7) % 7) as u8; // 0 for Thursday
+    let dow = ((dow0 + 4) % 7) + 1;
+    let z = days + 719468;
+    let era = if z >= 0 { z } else { z - 146096 } / 146097;
+    let doe = (z - era * 146097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = (doy - (153 * mp + 2) / 5 + 1) as u8;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u8;
+    let year = (y + if m <= 2 { 1 } else { 0 }) as u32;
+    (year, m, d, hour, minute, second, dow)
 }
 
 #[cfg(test)]

@@ -465,3 +465,21 @@ mod gpucap_test {
         assert_eq!((v >> 24) & 0xff, 1, "COMMON cfg_type");
     }
 }
+
+#[cfg(test)]
+mod nvme_class_test {
+    use super::*;
+    #[test]
+    fn nvme_classcode_3byte_at_0x09() {
+        let mut br = PciBridge::new();
+        let f = std::fs::File::create(std::env::temp_dir().join(format!("nvme-cls-{}.img", std::process::id()))).unwrap();
+        let dev = crate::nvme::Nvme::new(f).unwrap();
+        br.add(0, 4, 0, Box::new(dev));
+        // 3-byte read at 0x09: prog-if=0x02, subclass=0x08, class=0x01
+        let v = br.read_config(0, 4, 0, 0x09, 3);
+        assert_eq!(v & 0xff, 0x02, "prog-if NVMHCI");
+        assert_eq!((v >> 8) & 0xff, 0x08, "subclass NVM");
+        assert_eq!((v >> 16) & 0xff, 0x01, "class mass storage");
+        assert_eq!(v, 0x010802, "full 3-byte class code");
+    }
+}

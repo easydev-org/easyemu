@@ -1475,7 +1475,12 @@ impl MicroVm {
                             let bus = ((o >> 20) & 0xff) as u8;
                             let dev = ((o >> 15) & 0x1f) as u8;
                             let func = ((o >> 12) & 0x7) as u8;
-                            let reg = ((o & 0xfff) & 0xfc) as u8;
+                            // The config-space byte offset is the low 12 bits. Do NOT mask to 0xFC:
+                            // firmware reads the 3-byte ClassCode at offset 0x09 (NvmExpressDxe's
+                            // Supported()), and a 3-byte read at 0x09 must return pi/sub/cls. Masking
+                            // to 0xFC turned 0x09 into 0x08 and returned rev/pi/sub, making the NVMe
+                            // class code wrong -> the driver returned UNSUPPORTED and never bound.
+                            let reg = (o & 0xfff) as u8;
                             let v = br.read_config(bus, dev, func, reg, data.len());
                             if std::env::var("EASYEMU_PCIDBG").is_ok() {
                                 tracing::info!(b = bus, d = dev, f = func,
@@ -1528,7 +1533,9 @@ impl MicroVm {
                             let bus = ((o >> 20) & 0xff) as u8;
                             let dev = ((o >> 15) & 0x1f) as u8;
                             let func = ((o >> 12) & 0x7) as u8;
-                            let reg = ((o & 0xfff) & 0xfc) as u8;
+                            // Keep the exact byte offset (see the read path); masking to 0xFC broke
+                            // 3-byte ClassCode accesses (NvmExpressDxe Supported()).
+                            let reg = (o & 0xfff) as u8;
                             let mut v = [0u8; 4];
                             for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
                             if std::env::var("EASYEMU_PCIDBG").is_ok() {
