@@ -326,3 +326,15 @@ clocks` 后)park 在 KVM_RUN**,只有 1 次 blk notify,BSP 心跳冻结,未到�
 与 CPU 数无关)。我们的用户态 MSI 让 1-vCPU 可用;但 >1-vCPU 需要每 vCPU 的 LAPIC timer/IPI 广播,在本环境
 内存取不到,故 SMP 仍为实验性(`EASYEMU_SMP=1`),默认单 vCPU 可用。这不是可在此环境内修复的 VMM 缺陷,
 而是宿主/嵌套虚拟化的中断投递限制;要在裸机 KVM 上验证 SMP 才更有意义。
+
+### 更正 (2026-12, 后续验证)
+上面"环境限制、qemu 也卡住"的结论**只对 `kernel-irqchip=on` 成立**。用 **qemu 默认 split-irqchip**
+(`-M microvm,accel=kvm` 不加 kernel-irqchip=on)+ 可写 qcow2 覆盖层,`-smp 2` **能完整启动到
+`easyvm-arch login: vmuser (automatic login)`**(638 行、134 行 systemd)。所以多 vCPU 的卡死**是
+in-kernel-irqchip 的问题,split-irqchip 才是正确路径**。
+
+已实现 `EASYEMU_SPLIT=1`(启用 `KVM_CAP_SPLIT_IRQCHIP`,替代 `KVM_CREATE_IRQCHIP`;跳过会 ENOENT 的
+IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 2-vCPU 已能**越过 `clk`,
+挂载 root、`Pivoted into new rootfs`、启动 systemd**(2 核活跃),目前停在 systemd 首个服务的 exec
+(split 模式下还缺用户态 PIC/IOAPIC0——GSI 0-23 的 legacy 中断)。下一步:实现用户态 IOAPIC0(复用
+`ioapic.rs`)接管 GSI 0-23 + 用户态 PIT tick,即可推进到登录。
