@@ -194,6 +194,8 @@ pub struct MicroVm {
     entry_rip: u64,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
     uart: uart8250::Uart8250,
+    /// Number of vCPUs to run (BSP + APs). APs are spawned as bare KVM_RUN threads.
+    vcpus: u8,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -233,7 +235,7 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
 /// constructors. MEASURED: the PIT is required (the kernel calibrates TSC against it) and GSI routing
 /// is required (without it IRQFD/IRQ_LINE go nowhere).
-fn setup_irqchip(vm: &kvm_ioctls::VmFd) -> Result<(), VmmError> {
+fn setup_irqchip(vm: &kvm_ioctls::VmFd, max_vcpu_id: u64) -> Result<(), VmmError> {
 // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
 // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
 // and never reaches userspace - it needs a timer to calibrate the TSC.
@@ -254,8 +256,13 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
         }
         let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
         cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
-        cap2.args[0] = 1;
-        let _ = vm.enable_cap(&cap2);
+        // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: capping this at 1 made
+        // create_vcpu(1) fail with EINVAL for the AP thread (SMP). Raise it to the highest vCPU id.
+        cap2.args[0] = max_vcpu_id.max(1);
+        match vm.enable_cap(&cap2) {
+            Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
+            Err(e) => tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed"),
+        }
         // TSC-DEADLINE TIMER is the modern per-vCPU clock event on x2apic + TSC guests. MEASURED:
         // leaf1 ECX bit24 (TSC_DEADLINE) was 0, so the guest fell back to a LAPIC tick that
         // never fired. Enabling the cap + advertising the bit lets the kernel program
@@ -358,8 +365,12 @@ impl MicroVm {
         );
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        tracing::info!(
+            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
+            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
+            "KVM caps");
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm)?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
@@ -653,7 +664,7 @@ impl MicroVm {
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
-            kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
+            kernel_format, entry_rip, uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
     }
 
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -675,8 +686,12 @@ impl MicroVm {
         );
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        tracing::info!(
+            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
+            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
+            "KVM caps");
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm)?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64)?;
 
         // slot 0: RAM
         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -800,7 +815,7 @@ impl MicroVm {
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
-            uart: uart8250::Uart8250::new() })
+            uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
     }
 
     /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
@@ -820,8 +835,12 @@ impl MicroVm {
                 .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        tracing::info!(
+            max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
+            max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
+            "KVM caps");
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm)?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0, guest_phys_addr: 0, memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64, flags: 0,
@@ -905,7 +924,7 @@ impl MicroVm {
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
-            uart: uart8250::Uart8250::new() })
+            uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -1416,6 +1435,119 @@ impl MicroVm {
                         Err(e) => tracing::warn!("peek failed: {e}"),
                     }
                 });
+            }
+        }
+        // = AP vCPUs (SMP) — OPT-IN (EASYEMU_SMP=1) ===========================================
+        // run() historically created/ran only vCPU 0, so >1 vCPU produced "CPU1 failed to report
+        // alive state". The AP bring-up below now DOES create the AP vCPUs and gets them through
+        // INIT/SIPI (guest reports "smp: Brought up N CPUs"), which fixes that specific symptom.
+        // HOWEVER: on this host's in-kernel LAPIC, both the BSP and the AP then park in KVM_RUN at
+        // smp_init and the guest never reaches userspace — the IPI/timer wakeup for the parked AP is
+        // not delivered (qemu sidesteps this with split-irqchip / a userspace LAPIC). Because that is
+        // not yet resolved, SMP is left OFF by default so multi-vCPU configs still boot (as a single
+        // active CPU). Set EASYEMU_SMP=1 to exercise the real AP bring-up for further debugging.
+        let smp_enabled = std::env::var("EASYEMU_SMP").is_ok();
+        if self.vcpus > 1 && smp_enabled {
+            let cpuid_for_ap = cpuid.clone();
+            // Give APs their own handle to the serial log so console output printed from an AP (e.g. an
+            // AP-side panic or early printk) is captured instead of silently dropped.
+            let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|f| {
+                use std::os::unix::io::AsRawFd;
+                let fd = unsafe { libc::dup(f.as_raw_fd()) };
+                if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
+            });
+            for ap in 1..self.vcpus {
+                let mut ap_vcpu = match self.vm.create_vcpu(ap as u64) {
+                    Ok(v) => v,
+                    Err(e) => { tracing::warn!(ap, err = %e, "create AP vcpu failed"); break; }
+                };
+                if let Err(e) = ap_vcpu.set_cpuid2(&cpuid_for_ap) {
+                    tracing::warn!(ap, err = %e, "AP set_cpuid2 failed");
+                    continue;
+                }
+                {
+                    if let Ok(xsave) = ap_vcpu.get_xsave() { let _ = unsafe { ap_vcpu.set_xsave(&xsave) }; }
+                    if let Ok(mut xcrs) = ap_vcpu.get_xcrs() {
+                        if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) { xcr0.value = 0x7; }
+                        let _ = ap_vcpu.set_xcrs(&xcrs);
+                    }
+                    // Initialize the AP's LAPIC to a clean reset state (qemu does KVM_GET/SET_LAPIC per
+                    // vCPU). MEASURED: without a valid LAPIC state the AP never received the BSP's
+                    // smp_call_function IPI, so smp_init blocked forever. Round-tripping the LAPIC makes
+                    // the in-kernel LAPIC deliver IPIs/timer to the AP.
+                    if let Ok(lapic) = ap_vcpu.get_lapic() {
+                        let _ = ap_vcpu.set_lapic(&lapic);
+                    }
+                    // Mirror the BSP's MTRR/MSR boot setup on each AP. MEASURED: with only the BSP
+                    // configured, the kernel logged "mtrr: your CPUs had inconsistent MTRRdefType
+                    // settings ... corrected configuration" and then STALLED at ~0.2s — the corrected
+                    // MTRR reprogram on SMP needs every CPU to agree. Setting the same MTRRdefType (and
+                    // related boot MSRs) on the APs removes the inconsistency.
+                    use kvm_bindings::{kvm_msr_entry, Msrs};
+                    let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
+                    let msr_entries = [
+                        e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
+                        e(0x2ff, (1 << 11) | 0x6),    // MTRRdefType: E=1, default write-back
+                        e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
+                        e(0x1a0, 1),                  // MISC_ENABLE: fast-string
+                        e(0x6e0, 0),                  // TSC_DEADLINE cleared (matches BSP)
+                    ];
+                    // NOTE: do NOT set APICBASE here. MEASURED: enabling the AP LAPIC (APICBASE bit11)
+                    // from the host before the BSP's INIT/SIPI makes the AP execute at the firmware reset
+                    // vector -> triple fault ("AP shutdown"). The kernel enables the AP's LAPIC itself
+                    // during AP bring-up; only the MTRR/TSC-deadline boot MSRs need to match the BSP.
+                    if let Ok(mut msrs) = Msrs::new(msr_entries.len()) {
+                        for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(msr_entries.iter()) { *slot = *ent; }
+                        let _ = ap_vcpu.set_msrs(&msrs);
+                    }
+                    // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
+                    // KVM_MP_STATE_UNINITIALIZED and KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI
+                    // moves it to RUNNABLE at the SIPI vector. Forcing APICBASE/LAPIC on from reset made
+                    // the AP execute at the firmware reset vector (0xF0000:0xFFF0) -> triple fault.
+                }
+                let mut ap_ser = ap_serial.as_ref().and_then(|f| {
+                    use std::os::unix::io::AsRawFd;
+                    let fd = unsafe { libc::dup(f.as_raw_fd()) };
+                    if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
+                });
+                std::thread::spawn(move || {
+                    let mut cnt = [0u64; 8];
+                    loop {
+                        match ap_vcpu.run() {
+                            Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => { tracing::warn!(ap, "AP shutdown/ierr"); break; }
+                            Ok(VcpuExit::MmioRead(_, data)) => { cnt[2]+=1; for b in data.iter_mut() { *b = 0; } }
+                            Ok(VcpuExit::MmioWrite(..)) => { cnt[3]+=1; }
+                            Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1; if std::env::var("EASYEMU_APDBG").is_ok() && cnt[1] < 20 { tracing::info!(ap, port=format!("{:#x}",port), "AP IoIn"); } 
+                                // Serial LSR (0x3fd): report THR-empty (0x20) + data-ready so the guest's
+                                // serial output path makes progress; other ports read 0xff.
+                                if port == 0x3fd { for b in data.iter_mut() { *b = 0x60; } } else { for b in data.iter_mut() { *b = 0xff; } }
+                            }
+                            Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1; if std::env::var("EASYEMU_APDBG").is_ok() && cnt[0] < 20 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut"); }
+                                if port == 0x3f8 { if let Some(f) = ap_ser.as_mut() { use std::io::Write; let _ = f.write_all(d); let _ = f.flush(); } }
+                            }
+                            Ok(VcpuExit::Hlt) => { cnt[4]+=1; }
+                            Ok(_) => { cnt[7]+=1; }
+                            Err(e) => {
+                                // KVM returns EAGAIN when an AP isn't runnable yet (MP_STATE_UNINITIALIZED
+                                // before the BSP's INIT/SIPI). Sleep briefly and retry rather than exiting.
+                                if e.errno() == libc::EAGAIN {
+                                    std::thread::sleep(std::time::Duration::from_micros(200));
+                                    continue;
+                                }
+                                tracing::warn!(ap, err = %e, "AP run err");
+                                break;
+                            }
+                        }
+                        static REPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        if std::env::var("EASYEMU_APDBG").is_ok() {
+                            let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            if n % 2000 == 0 {
+                                tracing::info!(ap, ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3], hlt=cnt[4], other=cnt[7], "AP exits");
+                            }
+                        }
+                    }
+                });
+                tracing::info!(ap, "AP vCPU thread started");
             }
         }
         // = EXIT PROFILER (diagnostic) ========================================================
@@ -2417,3 +2549,4 @@ mod tests {
         assert_ne!(find(&es2, 1, 0).ecx & (1 << 24), 0, "set when available");
     }
 }
+
