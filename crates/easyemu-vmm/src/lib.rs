@@ -75,6 +75,8 @@ pub struct MicroVm {
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
+    /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
+    serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
 }
 
 fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
@@ -211,7 +213,32 @@ impl MicroVm {
             .as_ref()
             .and_then(|p| std::fs::File::create(p).ok());
 
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk })
+        // COM1 RX: if a serial_in path is given, a background thread tails it into a queue the IoIn
+        // handler drains. This is how a person (or a test) types into the guest console.
+        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
+        if let Some(path) = config.serial_in.as_ref() {
+            match std::fs::OpenOptions::new().read(true).write(true).create(true).open(path) {
+                Ok(mut f) => {
+                    let q = serial_rx.clone();
+                    std::thread::spawn(move || {
+                        use std::io::Read;
+                        let mut buf = [0u8; 256];
+                        loop {
+                            match f.read(&mut buf) {
+                                Ok(0) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                                Ok(n) => {
+                                    let mut g = q.lock().unwrap();
+                                    for &b in &buf[..n] { g.push_back(b); }
+                                }
+                                Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                            }
+                        }
+                    });
+                }
+                Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
+            }
+        }
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, serial_rx })
     }
 
     fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
@@ -402,7 +429,16 @@ impl MicroVm {
                     // 8250 UART answers "transmitter empty" so its putc makes progress; every other
                     // port reads 0xFF (nothing there), which is the honest value of an absent device.
                     let v = match addr {
-                        0x3f8..=0x3ff => 0x60, // LSR: THR empty + transmitter empty -> ready to write
+                        0x3f8 => {
+                            // RBR: hand over one queued input byte, or 0.
+                            self.serial_rx.lock().unwrap().pop_front().unwrap_or(0)
+                        }
+                        0x3fd => {
+                            // LSR: 0x60 = THR empty + transmitter empty; bit0 (DR) set when input pending.
+                            let dr = if self.serial_rx.lock().unwrap().is_empty() { 0u8 } else { 1 };
+                            0x60 | dr
+                        }
+                        0x3f8..=0x3ff => 0x60,
                         _ => 0xff,
                     };
                     for b in data.iter_mut() {

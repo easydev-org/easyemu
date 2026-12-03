@@ -91,6 +91,10 @@ pub struct MachineConfig {
     /// Where the guest's serial output goes (the `console.log` a watcher reads).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub serial_log: Option<String>,
+    /// A path (fifo/file) read as COM1 input, so a person or test can type into the guest console.
+    /// easyemu forwards bytes read here into the guest's 8250 RX register.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serial_in: Option<String>,
 }
 
 fn default_memory() -> u32 {
@@ -158,6 +162,7 @@ mod tests {
             display: None,
             work_dir: "/work".into(),
             serial_log: Some("/work/console.log".into()),
+            serial_in: None,
         };
         assert!(c.validate().is_ok());
         let mut bad = c.clone();
@@ -179,6 +184,7 @@ mod tests {
             display: None,
             work_dir: "/work".into(),
             serial_log: None,
+            serial_in: None,
         };
         assert!(c.validate().is_ok());
         let mut bad = c.clone();
