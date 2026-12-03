@@ -118,6 +118,10 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
         }
+        // Fixed-feature power button (PNP0C0C), matching qemu microvm's acpi_dsdt_add_power_button.
+        // Only meaningful for the microvm machine (pc gets a real LPC/PM); harmless elsewhere and keeps
+        // the DSDT shape close to the reference.
+        inner.extend_from_slice(&aml_power_button());
         let mut scope = Vec::new();
         scope.push(0x10); // ScopeOp
         let content_len = 5 /* NameString "\_SB_" */ + inner.len();
@@ -125,6 +129,8 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         scope.extend_from_slice(&[0x5C, 0x5F, 0x53, 0x42, 0x5F]); // '\' '_' 'S' 'B' '_'
         scope.extend_from_slice(&inner);
         dsdt_body.extend_from_slice(&scope);
+        // Root \_S5 package (clean ACPI S5 poweroff), as qemu microvm emits.
+        dsdt_body.extend_from_slice(&aml_s5());
     }
     let dsdt_tbl = table(b"DSDT", &oem_id, b"EASYEMDS", 1, &dsdt_body);
 
@@ -667,6 +673,51 @@ fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template bo
     dev
 }
 
+/// Build the fixed-feature hardware power button device `\_SB.PWRB` (PNP0C0C), mirroring qemu
+/// microvm's `acpi_dsdt_add_power_button`. The kernel's acpi button driver binds it and routes the
+/// PM1 power-button event (handled by `acpi_pm`) to systemd-logind for a clean poweroff.
+fn aml_power_button() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0C0C")
+    body.push(0x08); body.extend_from_slice(b"_HID");
+    body.push(0x0D); body.extend_from_slice(b"PNP0C0C"); body.push(0x00);
+    // Name(_UID, 0)
+    body.push(0x08); body.extend_from_slice(b"_UID"); push_aml_int(&mut body, 0);
+    // Name(_STA, 0x0F): present+enabled+shown+functioning so the ACPI button driver binds it.
+    body.push(0x08); body.extend_from_slice(b"_STA");
+    body.push(0x0A); body.push(0x0F);
+    let name = b"PWRB";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B); dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Build the root `\_S5` System State package (ACPI 5.0 Table 7-209): Package{ SLP_TYP_S5=0, 0, 0, 0 }.
+/// qemu microvm wraps this in `Scope(\) { Name(_S5, ...) }`; a bare top-level Name is not valid AML.
+fn aml_s5() -> Vec<u8> {
+    // Name(_S5, Package(4){0,0,0,0})
+    let mut name = Vec::new();
+    name.push(0x08);          // NameOp
+    name.extend_from_slice(b"_S5_");
+    name.push(0x12);          // PackageOp
+    name.extend_from_slice(&aml_pkg_length(1 + 4)); // NumElements + 4 Zero bytes
+    name.push(0x04);
+    name.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
+    // Scope(\) { Name(...) } : ScopeOp, PkgLength, RootChar(0x5C) + NullName(0x00)
+    let mut scope = Vec::new();
+    scope.push(0x10);         // ScopeOp
+    let name_str_len = 2;     // '\' + NullName
+    scope.extend_from_slice(&aml_pkg_length(name_str_len + name.len()));
+    scope.push(0x5C);         // RootChar '\'
+    scope.push(0x00);         // NullName terminates the scope NameString
+    scope.extend_from_slice(&name);
+    scope
+}
+
 /// Encode an AML PkgLength for a package whose CONTENTS after the PkgLength are `content_len` bytes.
 /// The encoded value includes its own length.
 fn aml_pkg_length(content_len: usize) -> Vec<u8> {
@@ -1000,19 +1051,23 @@ mod loader_dump {
 
 
 #[cfg(test)]
-mod tmpdump3 {
+mod extra_dsdt_tests {
     #[test]
-    fn dump_pci_dsdt3() {
-        let a = super::build_with_pci(1, 0, &[], Some(super::Ecam{base:0xB000_0000,bus_end:0xff}), Some(0x608), &[(2,0,15),(3,0,16),(4,0,17)]);
-        let t = &a.tables; let mut off = 0;
-        while off + 36 <= t.len() {
-            let sig = String::from_utf8_lossy(&t[off..off+4]).to_string();
-            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
-            std::fs::write(format!("/tmp/d3-{}.aml",sig.trim()), &t[off..off+len]).unwrap();
-            off += len;
-        }
-        std::fs::write("/tmp/d3-rsdt.bin", &a.rsdp).unwrap();
+    fn dsdt_has_power_button_and_s5() {
+        // microvm builds a DSDT with virtio-mmio devices; it must also carry the fixed-feature power
+        // button (\_SB.PWRB, PNP0C0C) and the root \_S5 package, matching qemu microvm's
+        // acpi_dsdt_add_power_button + _S5 so the guest can power off cleanly.
+        let a = super::build(1, 0, &[super::MmioDev { uid: 0, addr: 0xFEB0_0000, len: 0x200, gsi: 16 }]);
+        let dsdt = a.tables.windows(4).position(|w| w == b"DSDT").and_then(|off| {
+            let len = u32::from_le_bytes(a.tables[off+4..off+8].try_into().unwrap()) as usize;
+            Some(&a.tables[off..off+len])
+        }).expect("DSDT present");
+        let contains = |needle: &[u8]| dsdt.windows(needle.len()).any(|w| w == needle);
+        assert!(contains(b"PWRB"), "power button device PWRB");
+        assert!(contains(b"PNP0C0C"), "power button _HID");
+        assert!(contains(b"_S5_"), "_S5 package (4-char padded name)");
     }
 }
+
 
 
