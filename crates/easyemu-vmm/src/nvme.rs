@@ -147,6 +147,9 @@ impl PciDevice for Nvme {
         let mut v = [0u8; 8];
         for (i, b) in data.iter().take(8).enumerate() { v[i] = *b; }
         let val = u64::from_le_bytes(v);
+        if std::env::var("EASYEMU_NVW").is_ok() {
+            tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", val), "NVW");
+        }
         match offset {
             INTMS => self.int_mask |= val as u32,
             INTMC => self.int_mask &= !(val as u32),

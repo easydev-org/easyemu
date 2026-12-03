@@ -497,15 +497,19 @@ fn aml_pci_host_bridge(ecam: &Ecam) -> Vec<u8> {
     res.push(0x01); // length
     res.push(0x79); res.push(0x00); // EndTag
 
-    // _CRS as a Buffer.
+    // _CRS as a Buffer(BytePrefix size, data). AML BufferOp encoding:
+    //   0x11 <PkgLength> 0x0A <size> <data...>
+    // PkgLength counts everything AFTER the PkgLength byte(s): BytePrefix(1) + size(1) + data(res.len()).
+    // MEASURED: this was off by one (emitted res.len()+3 instead of res.len()+2), so Linux's ACPI parser
+    // failed "_CRS method, error code -5", could not read the bus-number resource, reported
+    // "Bus 0000:00 not present in PCI namespace", and the NVMe probe failed with -EINVAL.
     let mut crs = Vec::new();
     crs.push(0x11); // BufferOp
-    let size_obj_len = 2;
-    let total = size_obj_len + res.len();
-    assert!(total + 1 < 0x40, "PCI _CRS too big");
-    crs.push((total + 1) as u8);
-    crs.push(0x0A);
-    crs.push(res.len() as u8);
+    let pkg_len = res.len() + 2; // BytePrefix(0x0A) + size byte + resource bytes
+    assert!(pkg_len + 1 < 0x3F, "PCI _CRS PkgLength too big for 1-byte encoding");
+    crs.push(pkg_len as u8);
+    crs.push(0x0A);              // BytePrefix: the buffer size is one byte
+    crs.push(res.len() as u8);   // buffer size
     crs.extend_from_slice(&res);
 
     let mut body = Vec::new();
@@ -929,3 +933,4 @@ mod loader_dump {
         eprintln!("total entries {}", n);
     }
 }
+
