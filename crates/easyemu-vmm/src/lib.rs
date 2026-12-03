@@ -275,6 +275,42 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
     Ok(())
 }
 
+/// Open a disk for read+write. When `overlay` is true, the guest must NOT mutate the source image, so
+/// we make a per-boot copy-on-write copy in `work_dir` and open that. We try a reflink (FICLONE) first
+/// (cheap, copy-on-write at the filesystem level) and fall back to a plain copy. MEASURED: the pc path
+/// previously opened the source read+write directly, so repeated boots dirtied/shrunk the base image.
+fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::fs::File> {
+    if !overlay {
+        return std::fs::OpenOptions::new().read(true).write(true).open(path);
+    }
+    let base = std::path::Path::new(path)
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "disk.img".into());
+    let ov = std::path::Path::new(work_dir).join(format!("{base}.overlay"));
+    let _ = std::fs::create_dir_all(work_dir);
+    // (Re)create the overlay each boot so it starts from the pristine source.
+    let _ = std::fs::remove_file(&ov);
+    let src = std::fs::File::open(path)?;
+    let dst = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&ov)?;
+    // Try reflink (FICLONE = 0x40049409 on Linux); ignore failure and fall back to a full copy.
+    use std::os::unix::io::AsRawFd;
+    const FICLONE: libc::c_ulong = 0x4004_9409;
+    let r = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
+    if r != 0 {
+        // Full sparse copy.
+        drop(dst);
+        let mut s = std::fs::File::open(path)?;
+        let mut d = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&ov)?;
+        std::io::copy(&mut s, &mut d)?;
+        d.sync_all()?;
+        return std::fs::OpenOptions::new().read(true).write(true).open(&ov);
+    }
+    drop(src);
+    drop(dst);
+    std::fs::OpenOptions::new().read(true).write(true).open(&ov)
+}
+
 impl MicroVm {
     /// Build the VM and load+boot-prep the kernel for a `microvm`. The `pc` machine is rejected here — it is a UEFI
     /// machine that grows its own constructor.
@@ -394,7 +430,7 @@ impl MicroVm {
         let mut blk: Option<VirtioBlkMmio> = None;
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         if let Some(d) = config.disks.first() {
-            let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
+            let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             blk = Some(VirtioBlkMmio::new(file, VIRTIO_GSI)
                 .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?);
@@ -409,7 +445,7 @@ impl MicroVm {
         if std::env::var("EASYEMU_PCI").is_ok() {
             let mut br = pci::PciBridge::new();
             if let Some(d) = config.disks.first() {
-                let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
+                let file = open_disk(&d.path, d.overlay, &config.work_dir)
                     .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
                 let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
@@ -639,7 +675,7 @@ impl MicroVm {
         // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
-            let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
+            let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
                 .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
