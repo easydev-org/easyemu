@@ -402,6 +402,9 @@ impl MicroVm {
         const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
         let entries = cpuid.as_mut_slice();
         let raw_cpuid = std::env::var("EASYEMU_RAW_CPUID").is_ok();
+        // Always present the hypervisor bit (leaf1 ECX bit31); KVM's supported cpuid already sets it
+        // for -cpu host, but be explicit so kvm-clock never silently disables.
+        for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
         if !raw_cpuid {
         let mut have_sig = false;
         for e in entries.iter_mut() {
@@ -444,63 +447,6 @@ impl MicroVm {
         } // end !raw_cpuid
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
-        // = CONFIGURE THE LAPIC LINT PINS (Firecracker's `set_lint`) ==========================
-        // THIS IS THE MISSING PIECE. The LAPIC's LVT0 handles EXTERNAL interrupts (the path the
-        // IOAPIC/PIC uses to deliver the PIT timer and every legacy IRQ). Its reset delivery mode is
-        // not ExtINT, so external interrupts are DROPPED - which is exactly our symptom: the vCPU
-        // parks in HLT, the timer line is raised, and nothing reaches the core. Firecracker sets:
-        //   LVT0 (0x350) delivery mode = ExtINT (7)
-        //   LVT1 (0x360) delivery mode = NMI    (4)
-        // preserving the other bits. With LVT0 = ExtINT the timer tick and virtio IRQs are delivered.
-        if let Ok(mut lapic) = vcpu.get_lapic() {
-            let get = |lapic: &kvm_bindings::kvm_lapic_state, off: usize| -> u32 {
-                u32::from_le_bytes([
-                    lapic.regs[off] as u8, lapic.regs[off+1] as u8,
-                    lapic.regs[off+2] as u8, lapic.regs[off+3] as u8,
-                ])
-            };
-            let put = |lapic: &mut kvm_bindings::kvm_lapic_state, off: usize, v: u32| {
-                let b = v.to_le_bytes();
-                for i in 0..4 { lapic.regs[off+i] = b[i] as std::os::raw::c_char; }
-            };
-            let set_mode = |reg: u32, mode: u32| (reg & !0x700) | (mode << 8);
-            let l0 = get(&lapic, 0x350);
-            put(&mut lapic, 0x350, set_mode(l0, 7)); // APIC_MODE_EXTINT
-            let l1 = get(&lapic, 0x360);
-            put(&mut lapic, 0x360, set_mode(l1, 4)); // APIC_MODE_NMI
-            match vcpu.set_lapic(&lapic) {
-                Ok(()) => tracing::info!("lapic LINT configured (LVT0=ExtINT, LVT1=NMI)"),
-                Err(e) => tracing::warn!("set_lapic(lint) failed: {e}"),
-            }
-        }
-        // = BOOT MSRs (Firecracker's create_boot_msr_entries) ================================
-        // MEASURED: without these the guest runs GLACIALLY (a few KVM exits/second). The important
-        // one is MSR_MTRRdefType: set default memory type to WRITE-BACK (MTRR enable bit 11 | type 6),
-        // otherwise memory outside the initial ranges is treated as UNcacheable and every access crawls.
-        // Also MISC_ENABLE fast-string, and the SYSCALL/SYSENTER/STAR MSRs the 64-bit kernel expects.
-        {
-            use kvm_bindings::{kvm_msr_entry, Msrs};
-            let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
-            let entries = [
-                e(0x174, 0), e(0x175, 0), e(0x176, 0),      // SYSENTER_CS/ESP/EIP
-                e(0xC0000081, 0),                             // STAR
-                e(0xC0000082, 0),                             // LSTAR
-                e(0xC0000083, 0),                             // CSTAR
-                e(0xC0000084, 0),                             // SYSCALL_MASK
-                e(0xC0000102, 0),                             // KERNEL_GS_BASE
-                e(0x1A0, 1),                                  // IA32_MISC_ENABLE = FAST_STRING
-                e(0x2FF, (1 << 11) | 0x6),                    // MTRRdefType = enable | write-back
-            ];
-            if let Ok(mut msrs) = Msrs::new(entries.len()) {
-                for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(entries.iter()) {
-                    *slot = *ent;
-                }
-                match vcpu.set_msrs(&msrs) {
-                    Ok(n) => tracing::info!(written = n, "boot MSRs set"),
-                    Err(e) => tracing::warn!("boot msrs failed: {e}"),
-                }
-            }
-        }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
