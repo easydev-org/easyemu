@@ -123,6 +123,14 @@ impl MicroVm {
                 cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
                 cap2.args[0] = 1;
                 let _ = vm.enable_cap(&cap2);
+                // TSC-DEADLINE TIMER is the modern per-vCPU clock event on x2apic + TSC guests. MEASURED:
+                // leaf1 ECX bit24 (TSC_DEADLINE) was 0, so the guest fell back to a LAPIC tick that
+                // never fired. Enabling the cap + advertising the bit lets the kernel program
+                // MSR_IA32_TSCDEADLINE, which KVM arms precisely - an idle vCPU then wakes exactly when
+                // the next timer is due.
+                let mut cap3: kvm_bindings::kvm_enable_cap = Default::default();
+                cap3.cap = kvm_bindings::KVM_CAP_TSC_DEADLINE_TIMER;
+                let _ = vm.enable_cap(&cap3);
             }
             // PIT is optional; gate it so we can test with and without.
             if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
@@ -334,7 +342,13 @@ impl MicroVm {
             }
             // LEAF 1 EBX[31:24] = initial APIC ID. Force it to 0 so it agrees with the MADT.
             if e.function == 1 && e.index == 0 {
+                e.ecx |= 1 << 24; // TSC_DEADLINE_TIMER
                 e.ebx = (e.ebx & 0x00ff_ffff) | (0u32 << 24);
+                if std::env::var("EASYEMU_DUMP_CPUID").is_ok() {
+                    tracing::info!(ecx = format!("{:#x}", e.ecx),
+                        apic = e.ecx & (1<<9) != 0,
+                        tsc_deadline = e.ecx & (1<<24) != 0, "leaf1");
+                }
             }
         }
         if !have_sig {
@@ -344,6 +358,30 @@ impl MicroVm {
         }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
+        // = ARM THE LAPIC TIMER: A PERIODIC TICK, OR AN IDLE vCPU NEVER WAKES ==================
+        // MEASURED: the guest parks in in-kernel HLT at systemd coldplug and time (kernel timestamp)
+        // freezes at 0.65s - no periodic timer interrupt arrives. We program the local APIC timer to
+        // PERIODIC with vector 0xEC (Linux's LOCAL_TIMER_VECTOR) before the first run, so KVM delivers
+        // a tick that lets the guest's timer subsystem make progress. This is the Firecracker-style
+        // explicit LAPIC timer bring-up. (Now that kvm-clock works, time itself advances; this is the
+        // per-tick IRQ source.)
+        //   LVT Timer      offset 0x320: vector 0xEC | periodic (bit 17)
+        //   Divide Config  offset 0x3E0: 0xB
+        //   Initial Count  offset 0x380: 0x100000
+        if let Ok(mut lapic) = vcpu.get_lapic() {
+            let put = |lapic: &mut kvm_bindings::kvm_lapic_state, off: usize, v: u32| {
+                let b = v.to_le_bytes();
+                for i in 0..4 { lapic.regs[off + i] = b[i] as std::os::raw::c_char; }
+            };
+            put(&mut lapic, 0x3E0, 0x0000_000B);
+            put(&mut lapic, 0x320, 0x0002_00EC);
+            put(&mut lapic, 0x380, 0x0010_0000);
+            if let Err(e) = vcpu.set_lapic(&lapic) {
+                tracing::warn!("set_lapic failed: {e}");
+            } else {
+                tracing::info!("lapic periodic timer armed (vector 0xEC)");
+            }
+        }
         // bzImage 64-bit entry is the loaded protected-mode kernel + 0x200.
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
 
