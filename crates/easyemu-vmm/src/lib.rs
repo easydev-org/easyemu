@@ -385,31 +385,24 @@ impl MicroVm {
         }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
-        // = ARM THE LAPIC TIMER: A PERIODIC TICK, OR AN IDLE vCPU NEVER WAKES ==================
-        // MEASURED: the guest parks in in-kernel HLT at systemd coldplug and time (kernel timestamp)
-        // freezes at 0.65s - no periodic timer interrupt arrives. We program the local APIC timer to
-        // PERIODIC with vector 0xEC (Linux's LOCAL_TIMER_VECTOR) before the first run, so KVM delivers
-        // a tick that lets the guest's timer subsystem make progress. This is the Firecracker-style
-        // explicit LAPIC timer bring-up. (Now that kvm-clock works, time itself advances; this is the
-        // per-tick IRQ source.)
-        //   LVT Timer      offset 0x320: vector 0xEC | periodic (bit 17)
-        //   Divide Config  offset 0x3E0: 0xB
-        //   Initial Count  offset 0x380: 0x100000
+        // = INITIALIZE THE LAPIC TO ITS RESET STATE ONCE =====================================
+        // Firecracker sets a reset LAPIC before the first run; some KVM versions need this to bring
+        // the in-kernel LAPIC timer hardware up (all LVT entries MASKED with the architectural mask
+        // bit 16, divide config 0, initial count 0). The GUEST then programs its own timer; we do NOT
+        // leave a periodic timer of our own armed.
         if let Ok(mut lapic) = vcpu.get_lapic() {
             let put = |lapic: &mut kvm_bindings::kvm_lapic_state, off: usize, v: u32| {
                 let b = v.to_le_bytes();
                 for i in 0..4 { lapic.regs[off + i] = b[i] as std::os::raw::c_char; }
             };
-            put(&mut lapic, 0x3E0, 0x0000_000B);
-            put(&mut lapic, 0x320, 0x0002_00EC);
-            put(&mut lapic, 0x380, 0x0010_0000);
-            if let Err(e) = vcpu.set_lapic(&lapic) {
-                tracing::warn!("set_lapic failed: {e}");
-            } else {
-                tracing::info!("lapic periodic timer armed (vector 0xEC)");
+            // mask every LVT entry (bits set so they are disabled): timer/lint0/lint1/error/perf/thermal
+            for off in [0x320usize, 0x350, 0x360, 0x370, 0x340] {
+                put(&mut lapic, off, 0x0001_0000); // bit16 = masked
             }
+            put(&mut lapic, 0x3E0, 0x0); // divide config
+            put(&mut lapic, 0x380, 0x0); // initial count
+            let _ = vcpu.set_lapic(&lapic);
         }
-        // bzImage 64-bit entry is the loaded protected-mode kernel + 0x200.
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
 
         loop {
