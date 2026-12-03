@@ -443,3 +443,17 @@ mp_state=0(RUNNABLE) iflag=false(IF=0) cpl=0 rip=固定(port in/out 指令)
 很可能是它对 CPUID(尤其扩展/离散步进 feature)做了更严格的过滤使该 WARN 不触发。**可在 VMM 侧修**:
 把 guest CPUID 中触发 `setup_clear_cpu_cap` 的那个 feature 位屏蔽掉(需定位该位),或让 AP 与 BSP 的
 `early_init_intel` 路径一致。
+
+### 进一步(2026-12):CPUID 对照 + leaf1 修正无效
+从 upstream qemu(`-cpu host`)打桩导出 guest CPUID:
+```
+leaf1:    eax=606a6 ebx=20800(logical=2,apic=0) ecx=f7fab227 edx=1fabfbff
+leaf7.0:  eax=0 ebx=f1bf07ab ecx=415f4e edx=bc000410
+80000001: eax=606a6 ecx=121 edx=2c100800
+```
+easyemu 合成 Skylake:leaf1 ebx=10800(logical=1)、leaf7 ecx/edx=0、80000001 edx=28100800。
+按 qemu 修正 **leaf1 EBX 逻辑核数=ncpus、初始 APIC id=本 vCPU、EDX bit28 HTT**:2-vCPU 下 **仍 409,`do_clear_cpu_cap` 警告仍 10 次**——leaf1 计数/HTT 不是根因。
+
+再次确认:AP `ioout` 在 ~13000 **停住(t8==t18 不再增长)**,即 AP 写完 4 段 WARN backtrace 后**在固定 RIP + IF=0 自旋(锁)**;且 `EASYEMU_RAW_CPUID`(宿主 CPUID,与 qemu 同源)仍触发该 WARN,而 qemu `-cpu host` 0 次。故差异不在 CPUID 内容(host vs host 应相同),而在**我们给 AP 施加的某个非 CPUID 内容的状态**或 qemu 对 CPUID 的额外规范化,导致 guest 7.3.7 内核在 AP 上判定某 feature 越界(WARN_ON(feature>=MAX_FEATURE_BITS))并自旋。
+
+已穷尽的可控项:AP MSR/SREGS/MP_STATE/LAPIC(等价 qemu)、leaf1 计数/HTT、IOAPIC0/PIT、TSC、latch、idle/nohz。剩余需对 guest 内核在 AP 上 `do_clear_cpu_cap` 的**确切 feature 号**做内核级定位(需对该内核反汇编/符号化,当前 bzImage 提取的 vmlinux 已 strip),或换裸机 KVM 验证。
