@@ -1247,6 +1247,15 @@ fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline:
                 // ECX: ABM | LAHF_LM | 3DNOWPREFETCH (AND'd with KVM's).
                 e.ecx &= 0x0000_0121;
             }
+            0x8000_0005 | 0x8000_0006 | 0x8000_0007 => {
+                // AMD-style L1/L2/L3 cache + TLB (0x80000005/06) and APM (0x80000007). These are AMD
+                // leaves; a Skylake-Client does not define them with the host's values. Passing the
+                // host's through would advertise the HOST's cache/TLB geometry (often an AMD or a
+                // different core) under an Intel Skylake identity - the same class of inconsistency
+                // as the LA57 leak. Zero them so the model is self-consistent; guests that need cache
+                // geometry use leaf 4 (deterministic cache), which we model.
+                e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+            }
             0x8000_0008 => {
                 // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
                 e.eax = (48 << 8) | 39;
@@ -1350,6 +1359,9 @@ mod tests {
             ent(0x15, 0, 0x02, 0x00c0, 0x18, 0x0),
             ent(0x16, 0, 0x08fc, 0x08fc, 0x64, 0x0),
             ent(0x80000000, 0, 0x8000001f, 0, 0, 0),
+            ent(0x80000005, 0, 0x11111111, 0x22222222, 0x33333333, 0x44444444),
+            ent(0x80000006, 0, 0x55555555, 0x66666666, 0x77777777, 0x88888888),
+            ent(0x80000007, 0, 0x99999999, 0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc),
             ent(0x80000008, 0, 0x00003030, 0, 0, 0),
             ent(0x8000001e, 0, 1, 2, 3, 4),
             ent(0x40000000, 0, 0x40000001, 0, 0, 0), // KVM signature
@@ -1445,6 +1457,16 @@ mod tests {
         assert_eq!(l6.eax & 0x04, 0x04, "ARAT (always-running APIC timer) set");
         assert_eq!(l6.ebx | l6.ecx | l6.edx, 0, "no digital thermal / power fields");
         assert_eq!(l6.eax, 0x04, "exactly ARAT, nothing else");
+    }
+
+    #[test]
+    fn cpu_model_zeroes_amd_cache_leaves() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        for f in [0x8000_0005u32, 0x8000_0006, 0x8000_0007] {
+            let e = find(&es, f, 0);
+            assert_eq!(e.eax | e.ebx | e.ecx | e.edx, 0, "AMD leaf {f:#x} must be zeroed");
+        }
     }
 
     #[test]
