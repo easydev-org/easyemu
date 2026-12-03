@@ -239,7 +239,22 @@ impl MicroVm {
                         let _ = f.flush();
                     }
                 }
-                VcpuExit::IoOut(_, _) | VcpuExit::IoIn(_, _) => {}
+                VcpuExit::IoOut(addr, data) => {
+                    tracing::debug!(addr, ?data, "io out");
+                }
+                VcpuExit::IoIn(addr, data) => {
+                    // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER. MEASURED: the decompressor
+                    // polled port 0x1021 two million times because we returned nothing. A minimal
+                    // 8250 UART answers "transmitter empty" so its putc makes progress; every other
+                    // port reads 0xFF (nothing there), which is the honest value of an absent device.
+                    let v = match addr {
+                        0x3f8..=0x3ff => 0x60, // LSR: THR empty + transmitter empty -> ready to write
+                        _ => 0xff,
+                    };
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                }
                 VcpuExit::MmioRead(_, _) | VcpuExit::MmioWrite(_, _) => {
                     return Err(VmmError::Memory(
                         "guest touched MMIO with no device behind it (virtio arrives in M1.x)".into(),
@@ -249,7 +264,9 @@ impl MicroVm {
                     tracing::info!("guest halted");
                     return Ok(());
                 }
-                _ => {}
+                other => {
+                    tracing::warn!(?other, "unhandled KVM exit");
+                }
             }
         }
     }

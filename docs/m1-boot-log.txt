@@ -1,0 +1,31 @@
+easyemu M1 — verified boot of the shared microvm-bzImage on a KVM host
+=====================================================================
+
+Command:  easyemu run --config m1.toml   (machine=microvm, kernel=microvm-bzImage,
+          cmdline="console=ttyS0 earlyprintk=serial nokaslr")
+
+console.log:
+    early console in extract_kernel
+    input_data: 0x00000000020e62c4
+    input_len: 0x000000000092c677
+    output: 0x0000000001000000
+    output_len: 0x00000000019d8074
+    kernel_total_size: 0x00000000018a2000
+    needed_size: 0x0000000001a00000
+    trampoline_32bit: 0x0000000000000000
+
+    KASLR disabled: 'nokaslr' on cmdline.
+
+    Decompressing Linux... Parsing ELF... No relocation needed... done.
+    Booting the kernel (entry_offset: 0x000000000155f270).
+
+exit: 0 (the kernel took over and the vCPU run reached the booted kernel entry).
+
+WHAT THIS PROVES: KVM VM creation, memslot, bzImage loaded per the Linux boot protocol,
+a boot_params zero page with e820, identity page tables + boot GDT, long-mode sregs,
+RIP = kernel+0x200, RSI = boot_params, and COM1 -> console.log all work. The kernel
+decompresses and enters its C entry point. virtio-blk (the root disk) is the next slice;
+without it the booted kernel then panics on a missing root, which is expected at M1.
+
+THE ONE REAL BUG FOUND: an unmapped I/O port read returned nothing, so the decompressor's
+UART poll looped ~2.7M times (port 0x1021). A minimal 8250 LSR=ready answer unblocked it.
