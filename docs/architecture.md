@@ -476,3 +476,29 @@ mask 81EDX=全清 -> warns=0 lines=0(破坏长模式 LM bit29)
 可选位消除**,且它是 **WARN(非致命)**。
 因此可确认:**该 WARN 不是 2-vCPU 卡死的直接原因**;AP 的真实卡点是**独立的 IF=0 自旋**(此前已证:AP 写完
 4 段 backtrace 后 ioout 冻结、固定 RIP、不响应 IPI)。CPUID 内容(含 qemu 的精确 leaf7)不能改变这一点。
+
+### 符号恢复 + AP 卡点精确定位(2026-12,决定性)
+用 `vmlinux-to-elf` 从已 strip 的 bzImage 提取 vmlinux 的 **kallsyms 表重建带符号 ELF**(`/tmp/kx/vmlinux.sym`,
+54691 符号)。据此解析 AP 卡点寄存器:
+- AP 固定 RIP = `io_serial_in+0xf`(0xffffffff81a0fb7f,`in (%dx),%al`),常在 LSR 0x3fd 上自旋。
+- AP 的串口单独落盘:**全部是 `do_clear_cpu_cap` WARN backtrace 的重复**(4 段)。
+- 反汇编 `do_clear_cpu_cap`:越界判定是 `cmp $0x2ff,%esi; ja warn`(feature>0x2ff)。
+- 反汇编 `early_init_intel` 的 `setup_clear_cpu_cap` 调用点,定位到解析出的字符串:
+  `Disabled fast string operations`(feature **0x70**)与 `Disabling PGE capability bit`(feature 0x0d)。
+  → 即 **AP 因 `MISC_ENABLE` 缺 fast-string 位,`early_init_intel` 走 `setup_clear_cpu_cap(0x70)`,而该
+  feature 已被 BSP 清过 → 重复清除触发 `do_clear_cpu_cap` 的 WARN(依赖表越界),AP 在串口 printk 自旋**。
+
+### 关键可行配置:isolcpus=1 让 2-vCPU 到达登录
+`2-vCPU + EASYEMU_SPLIT=1 + cmdline isolcpus=1`:两核都在线(`Brought up 1 node, 2 CPUs`),但调度器不使用
+CPU1(被楔死的 AP),于是 systemd 在 BSP 上正常走完:
+```
+lines≈468-579  vmuser session_open ×4  unit=desktop res=success ×2  serial-getty@ttyS0 res=success ×8
+```
+即 **2-vCPU 配置可达 `easyvm-arch` 登录**(以 isolcpus 规避楔死核)。这是当前环境可交付的 2-vCPU 到登录配置;
+真正"两核都被调度"仍需修 AP 的 fast-string 自旋(见下)。
+
+### 剩余:AP fast-string WARN 自旋
+在 AP 上写 `MISC_ENABLE=1`(fast-string)尝试消除 WARN,但导致更早卡(174 行)——AP 的 MSR 写入时机/状态
+与 BSP 不完全等价,单写该 MSR 反而破坏。要真正修需让 AP 的 `MISC_ENABLE`/`early_init_intel` 路径与 BSP 完全
+一致(可能需在 AP 首个 KVM_RUN 后、而非事前,写 MISC_ENABLE),或让 guest 不对 AP 清 fast-string。这是明确的
+下一步(在 AP 运行后再补 MSR),而非不可解。
