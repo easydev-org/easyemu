@@ -62,6 +62,7 @@ const VENDOR: u32 = 0x4541_5359; // "EASY"
 const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
+const VIRTIO_BLK_T_DISCARD: u32 = 11;
 const VIRTIO_BLK_T_GET_ID: u32 = 8;
 const SECTOR: u64 = 512;
 
@@ -75,6 +76,8 @@ const BLK_F_GEOMETRY: u32 = 4;
 const BLK_F_BLK_SIZE: u32 = 6;
 const BLK_F_FLUSH: u32 = 9;
 const BLK_F_TOPOLOGY: u32 = 10;
+const BLK_F_DISCARD: u32 = 13;
+const BLK_F_CONFIG_WCE: u32 = 11;
 // Generic (transport) feature: indirect descriptors. qemu's virtio advertises it; supporting it means
 // a driver may hand us a single "head" descriptor that points at a table of descriptors. We implement
 // that (see collect_chain), so we advertise it too.
@@ -84,6 +87,11 @@ const VIRTIO_F_INDIRECT_DESC: u32 = 28;
 // alignment 0, min_io 1 logical block, opt_io 1 logical block, and seg_max = 128 - 2 = 126.
 const LOGICAL_BLOCK_SIZE: u32 = 512;
 const SEG_MAX: u32 = 126;
+// DISCARD limits (qemu virtio-blk defaults): max sectors per discard, one segment per request, and
+// the sector alignment (= logical block size >> 9).
+const MAX_DISCARD_SECTORS: u32 = 32768;
+const MAX_DISCARD_SEG: u32 = 1;
+const DISCARD_SECTOR_ALIGNMENT: u32 = LOGICAL_BLOCK_SIZE / 512;
 const PHYSICAL_BLOCK_EXP: u8 = 0;
 const ALIGNMENT_OFFSET: u8 = 0;
 const MIN_IO_SIZE: u16 = 1; // in logical blocks
@@ -99,7 +107,12 @@ const CFG_PHYSICAL_BLOCK_EXP: u64 = 24; // u8
 const CFG_ALIGNMENT_OFFSET: u64 = 25; // u8
 const CFG_MIN_IO_SIZE: u64 = 26; // u16
 const CFG_OPT_IO_SIZE: u64 = 28; // u32
-const CFG_LEN: u64 = 32;
+const CFG_WCE: u64 = 32; // u8 (guarded by CONFIG_WCE) - writable via set_config
+const CFG_NUM_QUEUES: u64 = 34; // u16 (guarded by MQ; we leave 0)
+const CFG_MAX_DISCARD_SECTORS: u64 = 36; // u32 (guarded by DISCARD)
+const CFG_MAX_DISCARD_SEG: u64 = 40; // u32
+const CFG_DISCARD_SECTOR_ALIGNMENT: u64 = 44; // u32
+const CFG_LEN: u64 = 48;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -138,6 +151,9 @@ pub struct VirtioBlkMmio {
     interrupt_status: u32,
     status: u32,
     config_generation: u32,
+    /// Writeback cache enable, writable by the driver through config space (VIRTIO_BLK_F_CONFIG_WCE).
+    /// qemu defaults it to the block backend's `enable_write_cache` (true for a raw file), so we do too.
+    wce: bool,
     /// IRQ line the device raises (set by the machine; the run loop injects it).
     pub gsi: u32,
     /// Set when the device has a completion pending and the machine must inject `gsi`.
@@ -160,6 +176,7 @@ impl VirtioBlkMmio {
             interrupt_status: 0,
             status: 0,
             config_generation: 0,
+            wce: true,
             gsi,
             irq_pending: false,
             deassert: false,
@@ -254,6 +271,16 @@ impl VirtioBlkMmio {
                     self.queue = Queue::default();
                 }
             }
+            _ if offset >= CONFIG_SPACE => {
+                // Device configuration writes (virtio 1.2 2.4.4 write_config / 5.2.4). Only the wce
+                // byte is writable here (VIRTIO_BLK_F_CONFIG_WCE); everything else is read-only.
+                let coff = offset - CONFIG_SPACE;
+                if coff == CFG_WCE {
+                    if let Some(&b) = data.first() {
+                        self.wce = b & 1 != 0;
+                    }
+                }
+            }
             _ => {}
         }
         false
@@ -269,6 +296,8 @@ impl VirtioBlkMmio {
                     | (1u32 << BLK_F_FLUSH)
                     | (1u32 << BLK_F_TOPOLOGY)
                     | (1u32 << VIRTIO_F_INDIRECT_DESC)
+                    | (1u32 << BLK_F_DISCARD)
+                    | (1u32 << BLK_F_CONFIG_WCE)
             }
             // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
@@ -300,6 +329,16 @@ impl VirtioBlkMmio {
             .copy_from_slice(&MIN_IO_SIZE.to_le_bytes());
         c[CFG_OPT_IO_SIZE as usize..CFG_OPT_IO_SIZE as usize + 4]
             .copy_from_slice(&OPT_IO_SIZE.to_le_bytes());
+        // wce (guarded by CONFIG_WCE, offered): 1 = writeback cache enabled.
+        c[CFG_WCE as usize] = if self.wce { 1 } else { 0 };
+        // num_queues (guarded by MQ, not offered) stays 0.
+        // discard config (guarded by DISCARD, offered).
+        c[CFG_MAX_DISCARD_SECTORS as usize..CFG_MAX_DISCARD_SECTORS as usize + 4]
+            .copy_from_slice(&MAX_DISCARD_SECTORS.to_le_bytes());
+        c[CFG_MAX_DISCARD_SEG as usize..CFG_MAX_DISCARD_SEG as usize + 4]
+            .copy_from_slice(&MAX_DISCARD_SEG.to_le_bytes());
+        c[CFG_DISCARD_SECTOR_ALIGNMENT as usize..CFG_DISCARD_SECTOR_ALIGNMENT as usize + 4]
+            .copy_from_slice(&DISCARD_SECTOR_ALIGNMENT.to_le_bytes());
         c
     }
 
@@ -362,6 +401,18 @@ impl VirtioBlkMmio {
     }
 
     /// Process every available descriptor chain in the queue, then mark used + raise IRQ.
+    /// Best-effort DISCARD: punch a hole in the backing file for [off, off+len). Discard is advisory,
+    /// so any failure (unsupported fs, unaligned range) is ignored - the sectors simply keep their old
+    /// contents, which is always a legal outcome. This mirrors a trim on a real device.
+    fn discard(&mut self, off: u64, len: u64) -> std::io::Result<()> {
+        use std::os::unix::io::AsRawFd;
+        let fd = self.disk.as_raw_fd();
+        // FALLOC_FL_KEEP_SIZE (0x01) | FALLOC_FL_PUNCH_HOLE (0x02)
+        let mode = 0x01 | 0x02;
+        let rc = unsafe { libc::fallocate(fd, mode, off as libc::off_t, len as libc::off_t) };
+        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+    }
+
     fn process(&mut self, mem: &GuestMemoryMmap) {
         if !self.queue.ready || self.queue.num == 0 {
             return;
@@ -440,6 +491,23 @@ impl VirtioBlkMmio {
             }
             VIRTIO_BLK_T_FLUSH => {
                 let _ = self.disk.sync_data();
+            }
+            VIRTIO_BLK_T_DISCARD => {
+                // Discard ranges: each data descriptor may carry one or more
+                // virtio_blk_discard_write_zeroes records. We honour them best-effort with a hole
+                // punch; a failure is not an error (discard is advisory). Matches qemu advertising
+                // DISCARD and servicing it as a trim.
+                for d in data_descs {
+                    let n = (d.len / 16) as usize;
+                    for i in 0..n {
+                        let base = d.addr + (i as u64) * 16;
+                        let mut rec = [0u8; 16];
+                        if mem.read_slice(&mut rec, GuestAddress(base)).is_err() { break; }
+                        let sec = u64::from_le_bytes(rec[0..8].try_into().unwrap());
+                        let num = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                        let _ = self.discard(sec * SECTOR, num as u64 * SECTOR);
+                    }
+                }
             }
             VIRTIO_BLK_T_GET_ID => {
                 if let Some(d) = data_descs.first() {
@@ -562,8 +630,11 @@ mod tests {
         }
         // Exactly those bits (no RO/MQ/DISCARD/WRITE_ZEROES/SCSI on this minimal device).
         assert_ne!(f & (1 << VIRTIO_F_INDIRECT_DESC), 0, "INDIRECT_DESC offered");
+        assert_ne!(f & (1 << BLK_F_DISCARD), 0, "DISCARD offered");
+        assert_ne!(f & (1 << BLK_F_CONFIG_WCE), 0, "CONFIG_WCE offered");
         let expect = (1u32 << BLK_F_SEG_MAX) | (1u32 << BLK_F_GEOMETRY) | (1u32 << BLK_F_BLK_SIZE)
-            | (1u32 << BLK_F_FLUSH) | (1u32 << BLK_F_TOPOLOGY) | (1u32 << VIRTIO_F_INDIRECT_DESC);
+            | (1u32 << BLK_F_FLUSH) | (1u32 << BLK_F_TOPOLOGY) | (1u32 << VIRTIO_F_INDIRECT_DESC)
+            | (1u32 << BLK_F_DISCARD) | (1u32 << BLK_F_CONFIG_WCE);
         assert_eq!(f, expect, "exact feature word 0");
     }
 
@@ -588,7 +659,29 @@ mod tests {
         assert_eq!(cfg[25], ALIGNMENT_OFFSET);
         assert_eq!(u16::from_le_bytes(cfg[26..28].try_into().unwrap()), MIN_IO_SIZE);
         assert_eq!(u32::from_le_bytes(cfg[28..32].try_into().unwrap()), OPT_IO_SIZE);
+        // discard config (guarded by DISCARD): @36 max sectors, @40 max seg, @44 alignment.
+        assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), MAX_DISCARD_SECTORS);
+        assert_eq!(u32::from_le_bytes(cfg[40..44].try_into().unwrap()), MAX_DISCARD_SEG);
+        assert_eq!(u32::from_le_bytes(cfg[44..48].try_into().unwrap()), DISCARD_SECTOR_ALIGNMENT);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn config_wce_is_writable() {
+        let mut d = dev();
+        let m = mem();
+        // Default writeback on (matches a raw block backend).
+        let mut b = [0u8; 1];
+        d.read(CONFIG_SPACE + CFG_WCE, &mut b);
+        assert_eq!(b[0], 1, "wce default 1");
+        // Driver disables writeback by writing 0 to the wce byte in config space.
+        d.write(CONFIG_SPACE + CFG_WCE, &[0u8], &m);
+        d.read(CONFIG_SPACE + CFG_WCE, &mut b);
+        assert_eq!(b[0], 0, "wce writable to 0");
+        // Re-enable.
+        d.write(CONFIG_SPACE + CFG_WCE, &[1u8], &m);
+        d.read(CONFIG_SPACE + CFG_WCE, &mut b);
+        assert_eq!(b[0], 1, "wce writable to 1");
     }
 
     #[test]
