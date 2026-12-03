@@ -69,6 +69,8 @@ pub enum VmmError {
 }
 
 /// A booted-or-bootable microvm.
+static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 pub struct MicroVm {
     _kvm: Kvm,
     vm: kvm_ioctls::VmFd,
@@ -163,7 +165,10 @@ impl MicroVm {
                 // the next timer is due.
                 let mut cap3: kvm_bindings::kvm_enable_cap = Default::default();
                 cap3.cap = kvm_bindings::KVM_CAP_TSC_DEADLINE_TIMER;
-                let _ = vm.enable_cap(&cap3);
+                match vm.enable_cap(&cap3) {
+                    Ok(()) => { tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER enabled"); TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed); }
+                    Err(e) => { tracing::warn!("TSC_DEADLINE cap NOT available: {e}"); }
+                }
             }
             // PIT is optional; gate it so we can test with and without.
             if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") {
@@ -248,6 +253,9 @@ impl MicroVm {
         params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
         params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
         params.hdr.boot_flag = 0xAA55;
+        // Point the kernel straight at our RSDP (Firecracker sets this too); the guest otherwise has
+        // to scan 0xE0000..0xFFFFF for it.
+        params.acpi_rsdp_addr = acpi::RSDP_ADDR;
         // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.
         add_e820(&mut params, 0, 0x9_FC00, 1)?;
         add_e820(&mut params, KERNEL_LOAD_ADDR, MEM_SIZE - KERNEL_LOAD_ADDR, 1)?;
@@ -365,6 +373,12 @@ impl MicroVm {
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
         let mut vcpu = self.vm.create_vcpu(0)?;
+        // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms
+        // against a correct rate. MEASURED: qemu does KVM_GET_TSC_KHZ/KVM_SET_TSC_KHZ; without a
+        // sane TSC rate the deadline timer mis-arms.
+        if let Ok(khz) = vcpu.get_tsc_khz() {
+            if khz > 0 { let _ = vcpu.set_tsc_khz(khz); }
+        }
         // = KVM_SET_CPUID2 IS MANDATORY, AND ITS ABSENCE IS WHY THE KERNEL HALTED ==============
         // MEASURED: without it the decompressor ran fine but the booted kernel executed `hlt` at
         // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
@@ -415,7 +429,7 @@ impl MicroVm {
             }
             // LEAF 1 EBX[31:24] = initial APIC ID. Force it to 0 so it agrees with the MADT.
             if e.function == 1 && e.index == 0 {
-                e.ecx |= 1 << 24; // TSC_DEADLINE_TIMER
+                if TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed) { e.ecx |= 1 << 24; }
                 e.ebx = (e.ebx & 0x00ff_ffff) | (0u32 << 24);
                 if std::env::var("EASYEMU_DUMP_CPUID").is_ok() {
                     tracing::info!(ecx = format!("{:#x}", e.ecx),
@@ -474,7 +488,6 @@ impl MicroVm {
                 e(0xC0000083, 0),                             // CSTAR
                 e(0xC0000084, 0),                             // SYSCALL_MASK
                 e(0xC0000102, 0),                             // KERNEL_GS_BASE
-                e(0x10, 0),                                   // IA32_TSC
                 e(0x1A0, 1),                                  // IA32_MISC_ENABLE = FAST_STRING
                 e(0x2FF, (1 << 11) | 0x6),                    // MTRRdefType = enable | write-back
             ];
