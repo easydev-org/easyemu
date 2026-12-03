@@ -16,6 +16,7 @@
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
+pub mod acpi_pm;
 pub mod mptable;
 pub mod ahci;
 pub mod nvme;
@@ -135,6 +136,8 @@ pub struct MicroVm {
     cmos: cmos::Cmos,
     /// ISA DMA controller (8237 master+slave) at 0x00-0x0F / 0xC0-0xDF / page regs.
     dma: dma::Dma8237,
+    /// ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604); pc machine's ACPI init uses it.
+    acpi_pm: acpi_pm::AcpiPm,
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -567,7 +570,7 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -693,7 +696,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1204,6 +1207,29 @@ impl MicroVm {
                         }
                         continue;
                     }
+                    if std::env::var("EASYEMU_PMDBG").is_ok() && (0x600..=0x60f).contains(&addr) {
+                        tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
+                    }
+                    // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
+                    if acpi_pm::AcpiPm::owns(addr) {
+                        if data.len() >= 2 && (addr == 0x600 || addr == 0x602 || addr == 0x604) {
+                            // 16-bit write at the register base.
+                            let v = u16::from_le_bytes([data[0], data[1]]);
+                            match addr {
+                                0x600 => { self.acpi_pm.write(0x600, v as u8); self.acpi_pm.write(0x601, (v >> 8) as u8); }
+                                0x602 => { self.acpi_pm.write(0x602, v as u8); self.acpi_pm.write(0x603, (v >> 8) as u8); }
+                                0x604 => self.acpi_pm.write_cnt(v),
+                                _ => {}
+                            }
+                        } else {
+                            for (i, &b) in data.iter().enumerate() { self.acpi_pm.write(addr + i as u16, b); }
+                        }
+                        if self.acpi_pm.power_off {
+                            tracing::info!("guest requested ACPI S5 poweroff");
+                            return Ok(());
+                        }
+                        continue;
+                    }
                     // = Port 0x92 (A20 / fast reset): accept silently ======================
                     if addr == 0x92 { continue; }
                     // = ISA DMA controller (8237) ==========================================
@@ -1265,8 +1291,13 @@ impl MicroVm {
                         if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
                             let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
                             if en {
-                                let val = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                                br.write_config(bus, dev, func, reg, data.len(), val);
+                                // Fold the byte lane (0xCFC..0xCFF) into the config offset and shift
+                                // the written value into place, so `outw 0xCFE` targets DeviceID etc.
+                                let lane = (addr - pci::CONFIG_DATA) as u8;
+                                let coff = reg.wrapping_add(lane);
+                                let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                                let val = raw << (8 * lane.min(3) as u32);
+                                br.write_config(bus, dev, func, coff, data.len(), val);
                             }
                             continue;
                         }
@@ -1310,6 +1341,26 @@ impl MicroVm {
                         if n % 400000 == 0 {
                             tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
                         }
+                    }
+                    // = ACPI PM block (0x600-0x60f) debug =================================
+                    if std::env::var("EASYEMU_PMDBG").is_ok() && (0x600..=0x60f).contains(&addr) {
+                        tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
+                    }
+                    // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
+                    if acpi_pm::AcpiPm::owns(addr) {
+                        // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
+                        let overflow = {
+                            use std::sync::OnceLock;
+                            static START: OnceLock<std::time::Instant> = OnceLock::new();
+                            let t0 = START.get_or_init(std::time::Instant::now);
+                            let ns = t0.elapsed().as_nanos() as u64;
+                            let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
+                            ticks & (1 << 23) != 0
+                        };
+                        for (i, b) in data.iter_mut().enumerate() {
+                            *b = self.acpi_pm.read(addr + i as u16, overflow);
+                        }
+                        continue;
                     }
                     // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
                     if addr == 0x608 {
@@ -1368,9 +1419,15 @@ impl MicroVm {
                     if let Some(br) = self.pci.as_mut() {
                         if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
                             let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
-                            let v = if en { br.read_config(bus, dev, func, reg, data.len()) } else { 0xFFFF_FFFF };
+                            // The port address within 0xCFC..0xCFF selects the byte lane inside the
+                            // 32-bit config DWORD. OVMF reads the DeviceID with `inw 0xCFE` (lane 2);
+                            // ignoring the lane returned the VendorID instead (measured: it looped
+                            // reading 0x8086 as the device id). Fold the lane into the config offset.
+                            let lane = (addr - pci::CONFIG_DATA) as u8;
+                            let coff = reg.wrapping_add(lane);
+                            let v = if en { br.read_config(bus, dev, func, coff, data.len()) } else { 0xFFFF_FFFF };
                             if std::env::var("EASYEMU_PCIDBG").is_ok() {
-                                tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", reg),
+                                tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", coff),
                                     val = format!("{:#x}", v), "CFC RD");
                             }
                             for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
