@@ -126,10 +126,12 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     }
     let dsdt_tbl = table(b"DSDT", &oem_id, b"EASYEMDS", 1, &dsdt_body);
 
-    // Lay out XSDT -> FADT -> MADT -> DSDT -> [MCFG]. NOTE: the DSDT is NOT listed in the XSDT (per
-    // ACPI it is referenced only by the FADT's DSDT/X_DSDT fields). Listing it in the XSDT made OVMF's
-    // Process2ndPassCmdAddPointer try to install it as a standalone table and mis-handle the set.
-    let n_xsdt = if ecam.is_some() { 3 } else { 2 }; // FADT, MADT [, MCFG]
+    // Lay out XSDT -> FADT -> MADT -> DSDT -> [MCFG].
+    // NOTE: EDK2's AcpiTableDxe (AcpiTableProtocol.c) treats an installed DSDT specially: it records
+    // it as Dsdt3 and REWRITES the FADT's Dsdt/X_Dsdt to point at its own copy. For that to work the
+    // DSDT must ALSO be visible as an installable table, so we list it in the XSDT (qemu lists all its
+    // tables the same way for the loader path). Removing it left Fadt3->Dsdt = 0 and broke FADT.
+    let n_xsdt = if ecam.is_some() { 4 } else { 3 }; // FADT, MADT, DSDT [, MCFG]
     let xsdt_len = 36 + 8 * n_xsdt;
     let fadt_addr = TABLES_ADDR + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
@@ -157,8 +159,11 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     let mcfg_addr = dsdt_addr + dsdt_tbl.len() as u64;
     let _ = &mcfg_tbl;
 
-    // ---- XSDT: header + 64-bit pointers to FADT, MADT [, MCFG] ----
+    // ---- XSDT: 64-bit pointers. ORDER MATTERS: EDK2's AcpiTableDxe expects the DSDT installed before
+    // the FADT ("the caller installs the tables in DSDT, FADT order") so it can point FADT->Dsdt at its
+    // own Dsdt3 copy. We therefore list DSDT first, then FADT, MADT, MCFG.
     let mut xsdt_body = Vec::new();
+    xsdt_body.extend_from_slice(&dsdt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&fadt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&madt_addr.to_le_bytes());
     if mcfg_tbl.is_some() {
@@ -237,20 +242,27 @@ pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Opt
     }
     // FADT internal DSDT pointers: 32-bit at offset 40, 64-bit X_DSDT at 0x8C. Their absolute value was
     // DSDT's address; convert to relative offset of the DSDT within the blob.
-    // Locate FADT: the XSDT's first entry points to it; find its offset by its signature.
     let fadt_off = find_table(&tables, b"FACP");
     let dsdt_off = find_table(&tables, b"DSDT");
     let mut fadt_dsdt_fields = Vec::new(); // (offset_in_blob, size)
     if let Some(fo) = fadt_off {
         if dsdt_off.is_some() {
-            // DSDT (32-bit) at table offset 40.
             let p = fo + 40;
             tables[p..p + 4].copy_from_slice(&(dsdt_off.unwrap() as u32).to_le_bytes());
             fadt_dsdt_fields.push((p, 4usize));
-            // X_DSDT (64-bit) at table offset 0x8C.
             let p64 = fo + 0x8C;
             tables[p64..p64 + 8].copy_from_slice(&(dsdt_off.unwrap() as u64).to_le_bytes());
             fadt_dsdt_fields.push((p64, 8usize));
+        }
+    }
+    // CRITICAL: zero the checksum byte (offset 9) of every table we will re-checksum via AddChecksum
+    // (XSDT and FACP). OVMF's ProcessCmdAddChecksum does `byte = CalculateCheckSum8(range)` WITHOUT
+    // clearing the byte first, so a nonzero stale checksum corrupts the result (MEASURED: the FACP
+    // kept a bad checksum -> Process2ndPass reported "not found; marking fw_cfg blob as opaque" -> the
+    // FADT was never installed -> Linux "Unable to enable ACPI"). qemu emits these with checksum 0.
+    for sig in [b"XSDT", b"FACP"] {
+        if let Some(toff) = find_table(&tables, sig) {
+            tables[toff + 9] = 0;
         }
     }
 
@@ -845,5 +857,75 @@ mod loader_tests {
         assert!(sigs.contains(&"FACP".to_string()), "FADT present");
         assert!(sigs.contains(&"XSDT".to_string()), "XSDT present");
         assert!(sigs.contains(&"MCFG".to_string()), "MCFG present");
+    }
+}
+
+#[cfg(test)]
+mod facp_check {
+    use super::*;
+    fn sum8(b: &[u8]) -> u8 { b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) }
+    #[test]
+    fn facp_valid_after_full_load() {
+        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608));
+        let mut mem = la.tables.clone();
+        let base: u64 = 0x3F000000;
+        let mut i = 0usize;
+        while i + QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
+            let e = &la.loader[i..i + QEMU_LOADER_ENTRY_SIZE];
+            let t = u32::from_le_bytes([e[0],e[1],e[2],e[3]]);
+            if t == CMD_ADD_POINTER {
+                let po = 4 + 2*QEMU_LOADER_FNAME_SIZE;
+                let off = u32::from_le_bytes([e[po],e[po+1],e[po+2],e[po+3]]) as usize;
+                let size = e[po+4] as usize;
+                let mut v=[0u8;8]; v[..size].copy_from_slice(&mem[off..off+size]);
+                let val=u64::from_le_bytes(v)+base;
+                mem[off..off+size].copy_from_slice(&val.to_le_bytes()[..size]);
+            } else if t == CMD_ADD_CHECKSUM {
+                let p=4+QEMU_LOADER_FNAME_SIZE;
+                let res=u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]) as usize;
+                let st=u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]) as usize;
+                let ln=u32::from_le_bytes([e[p+8],e[p+9],e[p+10],e[p+11]]) as usize;
+                mem[res]=0; let s=sum8(&mem[st..st+ln]); mem[res]=(!s).wrapping_add(1);
+            }
+            i += QEMU_LOADER_ENTRY_SIZE;
+        }
+        let fo = find_table(&mem, b"FACP").expect("FACP present");
+        let flen = u32::from_le_bytes(mem[fo+4..fo+8].try_into().unwrap()) as usize;
+        eprintln!("FACP off={} len={} checksum_sum={} sig={:?}", fo, flen, sum8(&mem[fo..fo+flen]), String::from_utf8_lossy(&mem[fo..fo+4]));
+        assert_eq!(sum8(&mem[fo..fo+flen]), 0, "FACP checksum must be 0");
+        assert!(flen >= 36 && flen <= mem.len()-fo);
+        // XSDT entry 0 should point to FACP (base+fo).
+        let xso = find_table(&mem, b"XSDT").unwrap();
+        let e0 = u64::from_le_bytes(mem[xso+36..xso+44].try_into().unwrap());
+        eprintln!("XSDT entry0 = {:#x}, FACP at {:#x}", e0, base+fo as u64);
+        // XSDT is now DSDT-first; find the entry that points at the FACP and assert it exists.
+        let mut found = false;
+        for k in 0..4 { let o=xso+36+k*8; if o+8<=mem.len() { let e=u64::from_le_bytes(mem[o..o+8].try_into().unwrap()); if e==base+fo as u64 { found=true; } } }
+        assert!(found, "some XSDT entry must point at FACP");
+    }
+}
+
+#[cfg(test)]
+mod loader_dump {
+    use super::*;
+    #[test]
+    fn dump_loader_cmds() {
+        let la = build_loader(1, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0}), Some(0x608));
+        let mut i=0; let mut n=0;
+        while i+QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
+            let e=&la.loader[i..i+QEMU_LOADER_ENTRY_SIZE];
+            let t=u32::from_le_bytes([e[0],e[1],e[2],e[3]]);
+            let name=String::from_utf8_lossy(&e[4..4+QEMU_LOADER_FNAME_SIZE]).trim_end_matches('\0').to_string();
+            match t {
+                1=>eprintln!("ALLOC  {:?} align={} zone={}", name, u32::from_le_bytes([e[60],e[61],e[62],e[63]]), e[64]),
+                2=>{let po=4+2*QEMU_LOADER_FNAME_SIZE; eprintln!("ADDPTR {:?} pointee={:?} off={} size={}", name, String::from_utf8_lossy(&e[4+QEMU_LOADER_FNAME_SIZE..4+2*QEMU_LOADER_FNAME_SIZE]).trim_end_matches('\0'), u32::from_le_bytes([e[po],e[po+1],e[po+2],e[po+3]]), e[po+4]);}
+                3=>{let p=4+QEMU_LOADER_FNAME_SIZE; eprintln!("CHKSUM {:?} res={} start={} len={}", name, u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]), u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]), u32::from_le_bytes([e[p+8],e[p+9],e[p+10],e[p+11]]));}
+                4=>{let p=4+2*QEMU_LOADER_FNAME_SIZE; eprintln!("WRPTR  {:?} pointee={:?} off={} poff={} size={}", name, String::from_utf8_lossy(&e[4+QEMU_LOADER_FNAME_SIZE..4+2*QEMU_LOADER_FNAME_SIZE]).trim_end_matches('\0'), u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]), u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]), e[p+8]);}
+                _=>eprintln!("UNK {}",t),
+            }
+            n+=1; i+=QEMU_LOADER_ENTRY_SIZE;
+        }
+        eprintln!("FACP offset in blob = {:?}", find_table(&la.tables, b"FACP"));
+        eprintln!("total entries {}", n);
     }
 }

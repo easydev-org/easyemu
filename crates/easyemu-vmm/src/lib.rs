@@ -82,7 +82,7 @@ const VIRTIO_GPU_GSI: u32 = 14;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
 const PCI_ECAM_ADDR: u64 = 0xB000_0000;
-const PCI_ECAM_SIZE: u64 = 0x0100_0000; // 16 MiB (16 buses' worth; we use bus 0)
+const PCI_ECAM_SIZE: u64 = 0x1000_0000; // 256 MiB = 256 buses * 1MiB (ECAM covers bus 0..0xff)
 const PCI_BLK_GSI: u32 = 15;
 /// IRQ line for the pc machine's virtio-gpu (PCI function) so the firmware/OS sees its completion.
 const PCI_GPU_GSI: u32 = 16;
@@ -656,7 +656,7 @@ impl MicroVm {
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         let _ = &mut mmio_devs;
         let lacpi = acpi::build_loader(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
-            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0 }), Some(0x608));
+            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608));
         // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
         let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
         let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
