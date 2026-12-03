@@ -15,6 +15,8 @@
 //!   4. Build identity page tables (first 1 GiB, 2 MiB pages) and a boot GDT; set CR0/CR3/CR4/EFER and
 //!      the segments for 64-bit long mode.
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
+pub mod acpi;
+pub mod virtio_blk;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -23,6 +25,7 @@ use kvm_ioctls::{Kvm, VcpuExit};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use easyemu_config::{MachineConfig, MachineKind};
+use virtio_blk::VirtioBlkMmio;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
 const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
@@ -33,6 +36,12 @@ const PML4_START: u64 = 0x9000;
 const PDPTE_START: u64 = 0xA000;
 const PDE_START: u64 = 0xB000;
 const BOOT_STACK_POINTER: u64 = 0x8FF0;
+
+// virtio-mmio transport region and its IRQ (a GSI above the legacy lines).
+const VIRTIO_MMIO_ADDR: u64 = 0xD000_0000;
+const VIRTIO_MMIO_LEN: u64 = 0x200;
+const VIRTIO_GSI: u32 = 5;
+const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
 const X86_CR0_PE: u64 = 1 << 0;
@@ -64,6 +73,8 @@ pub struct MicroVm {
     vm: kvm_ioctls::VmFd,
     memory: Arc<GuestMemoryMmap>,
     serial: Option<std::fs::File>,
+    /// The virtio-blk device behind the mmio transport, if a disk was given.
+    blk: Option<VirtioBlkMmio>,
 }
 
 fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
@@ -93,6 +104,14 @@ impl MicroVm {
 
         let kvm = Kvm::new().map_err(|e| VmmError::Kvm(e.to_string()))?;
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
+        // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
+        // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
+        // and never reaches userspace - it needs a timer to calibrate the TSC.
+        if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
+            vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
+            vm.create_pit2(kvm_bindings::kvm_pit_config::default())
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        }
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
@@ -116,6 +135,27 @@ impl MicroVm {
         let setup_header = loaded.setup_header.ok_or_else(|| {
             VmmError::Load("bzImage did not return a setup header".into())
         })?;
+
+        // virtio-blk over the first disk, described in ACPI so the guest finds it (no CMDLINE_DEVICES).
+        let mut blk: Option<VirtioBlkMmio> = None;
+        let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
+        if let Some(d) = config.disks.first() {
+            let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
+                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
+            blk = Some(VirtioBlkMmio::new(file, VIRTIO_GSI)
+                .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?);
+            mmio_devs.push(acpi::MmioDev {
+                uid: 0, addr: VIRTIO_MMIO_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_GSI,
+            });
+        }
+        // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
+        if std::env::var("EASYEMU_ACPI").ok().as_deref() != Some("0") {
+            let acpi = acpi::build(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs);
+            mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+        }
 
         // 2. zero page (boot_params) at 0x7000: setup header + loader tag + e820.
         let mut params = linux_loader::loader::bootparam::boot_params {
@@ -145,7 +185,7 @@ impl MicroVm {
             .as_ref()
             .and_then(|p| std::fs::File::create(p).ok());
 
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial })
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk })
     }
 
     fn setup_long_mode(&self, vcpu: &kvm_ioctls::VcpuFd, rip: u64) -> Result<(), VmmError> {
@@ -228,6 +268,17 @@ impl MicroVm {
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
         let mut vcpu = self.vm.create_vcpu(0)?;
+        // = KVM_SET_CPUID2 IS MANDATORY, AND ITS ABSENCE IS WHY THE KERNEL HALTED ==============
+        // MEASURED: without it the decompressor ran fine but the booted kernel executed `hlt` at
+        // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
+        // CPUID model faults. We take the host-supported CPUID and hand it to the vCPU before the
+        // first KVM_RUN. (The CPU model is the host's; pinning a specific model is a later concern.)
+        let cpuid = self
+            ._kvm
+            .get_supported_cpuid(256usize)
+            .map_err(|e| VmmError::Kvm(format!("get_supported_cpuid: {e}")))?;
+        vcpu.set_cpuid2(&cpuid)
+            .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // bzImage 64-bit entry is the loaded protected-mode kernel + 0x200.
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
 
@@ -255,10 +306,31 @@ impl MicroVm {
                         *b = v;
                     }
                 }
-                VcpuExit::MmioRead(_, _) | VcpuExit::MmioWrite(_, _) => {
-                    return Err(VmmError::Memory(
-                        "guest touched MMIO with no device behind it (virtio arrives in M1.x)".into(),
-                    ));
+                VcpuExit::MmioRead(addr, data) => {
+                    let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    if off < VIRTIO_MMIO_LEN {
+                        if let Some(blk) = self.blk.as_ref() {
+                            blk.read(off, data);
+                        } else {
+                            for b in data.iter_mut() { *b = 0; }
+                        }
+                    } else {
+                        for b in data.iter_mut() { *b = 0xff; }
+                    }
+                }
+                VcpuExit::MmioWrite(addr, data) => {
+                    let off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    if off < VIRTIO_MMIO_LEN {
+                        let kick = match self.blk.as_mut() {
+                            Some(blk) => blk.write(off, data, &self.memory),
+                            None => false,
+                        };
+                        if kick {
+                            // the device posted used entries: raise its IRQ line via the in-kernel IOAPIC.
+                            let _ = self.vm.set_irq_line(VIRTIO_GSI, true);
+                            let _ = self.vm.set_irq_line(VIRTIO_GSI, false);
+                        }
+                    }
                 }
                 VcpuExit::Shutdown | VcpuExit::Hlt => {
                     tracing::info!("guest halted");

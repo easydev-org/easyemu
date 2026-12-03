@@ -1,0 +1,345 @@
+//! A modern virtio-mmio transport carrying one virtio-blk device.
+//!
+//! WHY MMIO: on `-machine microvm` there is no PCIe, and the shared kernel has
+//! `CONFIG_VIRTIO_MMIO=y` (VERIFIED). The guest finds this device through ACPI's DSDT (`LNRO0005`,
+//! see `acpi.rs`) because the kernel has no `VIRTIO_MMIO_CMDLINE_DEVICES`.
+//!
+//! SCOPE (M1.x): a synchronous, single-queue (queue 0) virtio-blk over a raw disk file, enough to let
+//! the guest mount its root filesystem read/write. Multi-queue, flush barriers, and discard come later.
+//!
+//! THE MMIO REGISTER MAP (virtio spec 1.2, "MMIO Device Register Layout"), 0x200 bytes:
+//!   0x000 MagicValue 0x74726976 ("virt")   0x004 Version 0x2
+//!   0x008 DeviceID  0x02 (block)           0x00c VendorID
+//!   0x010 DeviceFeatures                   0x014 DeviceFeaturesSel
+//!   0x020 DriverFeatures                   0x024 DriverFeaturesSel
+//!   0x030 QueueSel                         0x034 QueueNumMax
+//!   0x038 QueueNum                         0x044 QueueReady
+//!   0x050 QueueNotify                      0x060 InterruptStatus
+//!   0x064 InterruptACK                     0x070 Status
+//!   0x080 QueueDescLow/High  0x090 DriverLow/High  0x0a0 DeviceLow/High  0x0b0 ConfigGeneration
+//!   0x100+ device config (virtio-blk: capacity in 512-byte sectors, u64)
+//!
+//! DESCRIPTOR/QUEUE MEMORY lives in guest RAM; this transport copies what the driver wrote via the
+//! dart-style `GuestMemory` accessors and writes avail/used ring entries back.
+
+use std::fs::File;
+use std::os::unix::fs::FileExt;
+use std::sync::Arc;
+
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+// virtio-mmio register offsets
+const MAGIC: u64 = 0x000;
+const VERSION: u64 = 0x004;
+const DEVICE_ID: u64 = 0x008;
+const VENDOR_ID: u64 = 0x00c;
+const DEVICE_FEATURES: u64 = 0x010;
+const DEVICE_FEATURES_SEL: u64 = 0x014;
+const DRIVER_FEATURES: u64 = 0x020;
+const DRIVER_FEATURES_SEL: u64 = 0x024;
+const QUEUE_SEL: u64 = 0x030;
+const QUEUE_NUM_MAX: u64 = 0x034;
+const QUEUE_NUM: u64 = 0x038;
+const QUEUE_READY: u64 = 0x044;
+const QUEUE_NOTIFY: u64 = 0x050;
+const INTERRUPT_STATUS: u64 = 0x060;
+const INTERRUPT_ACK: u64 = 0x064;
+const STATUS: u64 = 0x070;
+const QUEUE_DESC_LOW: u64 = 0x080;
+const QUEUE_DESC_HIGH: u64 = 0x084;
+const QUEUE_DRIVER_LOW: u64 = 0x090;
+const QUEUE_DRIVER_HIGH: u64 = 0x094;
+const QUEUE_DEVICE_LOW: u64 = 0x0a0;
+const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
+const CONFIG_GENERATION: u64 = 0x0fc;
+const CONFIG_SPACE: u64 = 0x100;
+
+const MAGIC_VIRT: u32 = 0x7472_6976; // "virt"
+const DEVICE_ID_BLOCK: u32 = 2;
+const VENDOR: u32 = 0x4541_5359; // "EASY"
+
+// virtio-blk request types
+const VIRTIO_BLK_T_IN: u32 = 0;
+const VIRTIO_BLK_T_OUT: u32 = 1;
+const VIRTIO_BLK_T_FLUSH: u32 = 4;
+const VIRTIO_BLK_T_GET_ID: u32 = 8;
+const SECTOR: u64 = 512;
+
+const VIRTQ_DESC_F_NEXT: u16 = 1;
+const VIRTQ_DESC_F_WRITE: u16 = 2;
+
+const QUEUE_MAX: u32 = 128;
+
+#[derive(Clone, Copy)]
+struct Desc {
+    addr: u64,
+    len: u32,
+    flags: u16,
+    next: u16,
+}
+
+/// State of the one queue this transport exposes.
+#[derive(Default, Clone, Copy)]
+struct Queue {
+    num: u32,
+    ready: bool,
+    desc: u64,
+    avail: u64,
+    used: u64,
+    last_avail: u16,
+}
+
+/// A virtio-blk device behind a virtio-mmio transport at one guest-physical region.
+pub struct VirtioBlkMmio {
+    disk: File,
+    capacity_sectors: u64,
+    device_features_sel: u32,
+    driver_features: u64,
+    driver_features_sel: u32,
+    queue_sel: u32,
+    queue: Queue,
+    interrupt_status: u32,
+    status: u32,
+    config_generation: u32,
+    /// IRQ line the device raises (set by the machine; the run loop injects it).
+    pub gsi: u32,
+    /// Set when the device has a completion pending and the machine must inject `gsi`.
+    pub irq_pending: bool,
+}
+
+impl VirtioBlkMmio {
+    pub fn new(disk: File, gsi: u32) -> std::io::Result<Self> {
+        let len = disk.metadata()?.len();
+        Ok(VirtioBlkMmio {
+            disk,
+            capacity_sectors: len / SECTOR,
+            device_features_sel: 0,
+            driver_features: 0,
+            driver_features_sel: 0,
+            queue_sel: 0,
+            queue: Queue::default(),
+            interrupt_status: 0,
+            status: 0,
+            config_generation: 0,
+            gsi,
+            irq_pending: false,
+        })
+    }
+
+    /// Read an MMIO register (or device config) at `offset`.
+    pub fn read(&self, offset: u64, data: &mut [u8]) {
+        let val: u32 = match offset {
+            MAGIC => MAGIC_VIRT,
+            VERSION => 2,
+            DEVICE_ID => DEVICE_ID_BLOCK,
+            VENDOR_ID => VENDOR,
+            QUEUE_NUM_MAX => QUEUE_MAX,
+            INTERRUPT_STATUS => self.interrupt_status,
+            STATUS => self.status,
+            CONFIG_GENERATION => self.config_generation,
+            DEVICE_FEATURES => self.device_features(),
+            _ if offset >= CONFIG_SPACE => {
+                // virtio-blk config: capacity (u64 LE) at 0x100.
+                let cfg = self.capacity_sectors.to_le_bytes();
+                let i = (offset - CONFIG_SPACE) as usize;
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = cfg.get(i + k).copied().unwrap_or(0);
+                }
+                return;
+            }
+            _ => 0,
+        };
+        // little-endian 32-bit for a 4-byte access; fuse for smaller.
+        let bytes = val.to_le_bytes();
+        for (k, b) in data.iter_mut().enumerate() {
+            *b = bytes.get(k).copied().unwrap_or(0);
+        }
+    }
+
+    /// Write an MMIO register. Returns true when the driver kicked the queue (QUEUE_NOTIFY), so the
+    /// caller can process it and schedule an IRQ.
+    pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
+        let mut v = [0u8; 4];
+        for (i, b) in data.iter().take(4).enumerate() {
+            v[i] = *b;
+        }
+        let val = u32::from_le_bytes(v);
+        match offset {
+            DEVICE_FEATURES_SEL => self.device_features_sel = val,
+            DRIVER_FEATURES => {
+                if self.driver_features_sel == 0 {
+                    self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
+                } else {
+                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
+                }
+            }
+            DRIVER_FEATURES_SEL => self.driver_features_sel = val,
+            QUEUE_SEL => self.queue_sel = val,
+            QUEUE_NUM => self.queue.num = val,
+            QUEUE_READY => self.queue.ready = val != 0,
+            QUEUE_DESC_LOW => self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64,
+            QUEUE_DESC_HIGH => self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32),
+            QUEUE_DRIVER_LOW => self.queue.avail = (self.queue.avail & !0xffff_ffff) | val as u64,
+            QUEUE_DRIVER_HIGH => self.queue.avail = (self.queue.avail & 0xffff_ffff) | ((val as u64) << 32),
+            QUEUE_DEVICE_LOW => self.queue.used = (self.queue.used & !0xffff_ffff) | val as u64,
+            QUEUE_DEVICE_HIGH => self.queue.used = (self.queue.used & 0xffff_ffff) | ((val as u64) << 32),
+            QUEUE_NOTIFY => {
+                self.process(mem);
+                return true;
+            }
+            INTERRUPT_ACK => {
+                self.interrupt_status &= !val;
+            }
+            STATUS => {
+                self.status = val;
+                if val == 0 {
+                    // device reset: reinit the queue bookkeeping
+                    self.queue = Queue::default();
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn device_features(&self) -> u32 {
+        // Feature bits (word 0): VIRTIO_BLK_F_SEG_MAX (bit 2)? Keep it minimal: expose nothing beyond
+        // the transport-mandatory features. Word 1 is 0 (no VIRTIO_F_VERSION_1 advertisement here; the
+        // modern transport implies 1.0). Returning 0 is safe for a basic read/write block device.
+        match self.device_features_sel {
+            0 => 0,
+            _ => 0,
+        }
+    }
+
+    #[allow(dead_code)]
+    fn driver_ok(&self) -> bool {
+        self.status & 0x4 != 0 // DRIVER_OK bit
+    }
+
+    fn read_desc(&self, mem: &GuestMemoryMmap, idx: u16) -> Desc {
+        let base = self.queue.desc + (idx as u64) * 16;
+        let mut b = [0u8; 16];
+        mem.read_slice(&mut b, GuestAddress(base)).ok();
+        Desc {
+            addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+            len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
+            next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
+        }
+    }
+
+    /// Process every available descriptor chain in the queue, then mark used + raise IRQ.
+    fn process(&mut self, mem: &GuestMemoryMmap) {
+        if !self.queue.ready || self.queue.num == 0 {
+            return;
+        }
+        // avail ring: [flags u16][idx u16][ring: u16 * num][used_event u16]
+        let avail_idx_addr = self.queue.avail + 2;
+        let mut idx_b = [0u8; 2];
+        mem.read_slice(&mut idx_b, GuestAddress(avail_idx_addr)).ok();
+        let avail_idx = u16::from_le_bytes(idx_b);
+        let ring_base = self.queue.avail + 4;
+        let num = self.queue.num as u16;
+
+        while self.queue.last_avail != avail_idx {
+            let slot = (self.queue.last_avail % num) as u64;
+            let mut head_b = [0u8; 2];
+            mem.read_slice(&mut head_b, GuestAddress(ring_base + slot * 2)).ok();
+            let head = u16::from_le_bytes(head_b);
+            let written = self.handle_chain(mem, head);
+            // used ring: [flags u16][idx u16][ring: {id u32,len u32} * num][avail_event u16]
+            let used_idx_addr = self.queue.used + 2;
+            let mut uidx_b = [0u8; 2];
+            mem.read_slice(&mut uidx_b, GuestAddress(used_idx_addr)).ok();
+            let used_idx = u16::from_le_bytes(uidx_b);
+            let used_ring = self.queue.used + 4;
+            let entry = used_ring + (used_idx as u64 % num as u64) * 8;
+            let _ = mem.write_obj(head as u32, GuestAddress(entry));
+            let _ = mem.write_obj(written, GuestAddress(entry + 4));
+            let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(used_idx_addr));
+            self.queue.last_avail = self.queue.last_avail.wrapping_add(1);
+        }
+        // raise the interrupt for the completions we just posted
+        self.interrupt_status |= 1; // used ring update
+        self.irq_pending = true;
+    }
+
+    /// Serve one descriptor chain: header / data / status, per the virtio-blk request layout.
+    fn handle_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> u32 {
+        // collect the chain
+        let mut chain = Vec::new();
+        let mut idx = head;
+        loop {
+            let d = self.read_desc(mem, idx);
+            chain.push(d);
+            if d.flags & VIRTQ_DESC_F_NEXT == 0 || chain.len() > 64 {
+                break;
+            }
+            idx = d.next;
+        }
+        if chain.len() < 2 {
+            return 0;
+        }
+        // header: {type u32, reserved u32, sector u64}
+        let mut hdr = [0u8; 16];
+        mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
+        let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
+        let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
+        // the last descriptor is the status byte
+        let status_desc = *chain.last().unwrap();
+        let data_descs = &chain[1..chain.len() - 1];
+
+        let mut status: u8 = 0; // OK
+        match req_type {
+            VIRTIO_BLK_T_IN => {
+                let mut off = sector * SECTOR;
+                for d in data_descs {
+                    let mut buf = vec![0u8; d.len as usize];
+                    if self.disk.read_exact_at(&mut buf, off).is_err() {
+                        status = 1; // IOERR
+                        break;
+                    }
+                    let _ = mem.write_slice(&buf, GuestAddress(d.addr));
+                    off += d.len as u64;
+                }
+            }
+            VIRTIO_BLK_T_OUT => {
+                let mut off = sector * SECTOR;
+                for d in data_descs {
+                    let mut buf = vec![0u8; d.len as usize];
+                    let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
+                    if self.disk.write_all_at(&buf, off).is_err() {
+                        status = 1;
+                        break;
+                    }
+                    off += d.len as u64;
+                }
+            }
+            VIRTIO_BLK_T_FLUSH => {
+                let _ = self.disk.sync_data();
+            }
+            VIRTIO_BLK_T_GET_ID => {
+                if let Some(d) = data_descs.first() {
+                    let id = b"easyemu-blk\0";
+                    let n = id.len().min(d.len as usize);
+                    let _ = mem.write_slice(&id[..n], GuestAddress(d.addr));
+                }
+            }
+            _ => status = 2, // UNSUPP
+        }
+        if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
+            let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
+        }
+        // used length: for an IN request, the data bytes written; else the status byte.
+        let used = if req_type == VIRTIO_BLK_T_IN {
+            data_descs.iter().map(|d| d.len).sum::<u32>() + 1
+        } else {
+            1
+        };
+        0.max(used)
+    }
+}
+
+/// Convenience: the whole device wrapped for shared access by the MMIO exit path.
+pub type SharedBlk = Arc<std::sync::Mutex<VirtioBlkMmio>>;

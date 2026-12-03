@@ -24,3 +24,7 @@ kvm-ioctls = "0.25"
 kvm-bindings = { version = "0.14", features = ["fam-wrappers"] }
 vm-memory = { version = "0.18", features = ["backend-mmap"] }
 linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
+# ACPI table/AML generation for virtio-mmio discovery (the shared kernel has no CMDLINE_DEVICES).
+acpi_tables = "0.2"
+virtio-queue = "0.18"
+virtio-bindings = "0.2"
