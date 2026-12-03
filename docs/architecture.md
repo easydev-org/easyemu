@@ -530,3 +530,23 @@ log 打印出来后停在同一 io_serial_in。
 - 用户态 IOAPIC0 模拟(含/不含 GSI0 tick、masked-default RTE):**均使启动回退到 267 行**——KVM
   split-irqchip 内部仍处理 IOAPIC0,外部 trap/模拟反而破坏 → 排除。
 - `console=tty0`(不走串口):仍停在同处 → 非串口锁竞争。
+
+### 决定性诊断:卡点时 BSP/AP 均 park 在 KVM_RUN,ioctl 阻塞(2026-12)
+用 dup'd vcpu fd 在后台线程做 KVM_GET_REGS/SREGS:卡点(~systemd bpf-restrict-fs)时**这些 ioctl 阻塞**
+(不返回)——说明 **vCPU 正停在一次 KVM_RUN 内**(不在退出点之间),即两核都被 KVM 挂起等待唤醒。
+- 这与"BSP 在 ioapic/serial/vm_notify 间循环"的早期采样并不矛盾:早期是**启动阶段**频繁退出;真正稳定后
+  两核都 HLT/park。
+- AP 寄存器(早期可采样时):`rip=io_serial_in+0xf, iflag=0, cpl=0, mp_state=RUNNABLE`,即 AP 停在
+  内核态、关中断、串口代码处。
+- `maxcpus=1`(AP 离线)、`isolcpus=1`(AP 不调度)均到登录;仅 AP 在线且被调度时卡住。
+
+### 已逐一排除(本轮)
+- TSC-deadline vs LAPIC 周期定时器:`EASYEMU_NO_TSD` 仍停同处。
+- `nohz=off` / `highres=off`:仍停同处(289-294 行)。
+- 用户态 IOAPIC0 模拟(含/不含 tick):回归到 267 → KVM split 已内建处理,排除。
+- `console=tty0`(不走串口):仍停同处 → 非串口锁竞争。
+
+结论:AP 被调度后,两者进入需要跨 CPU 的同步(systemd bpf-restrict-fs 之后),而 AP 以 IF=0 停在串口
+代码/HLT 无法推进 RCU 静默或完成同步。这是本嵌套 KVM 下 AP 运行期可调度性的深层缺陷;1-vCPU 与
+AP-offline/isolcpus 均正常。真正的修复需让 AP 在 IF=0 串口自旋处被正确唤醒或不再进入该自旋——需对 AP
+的该状态做运行期注入验证(例如强制 AP 串口写路径快速返回),或换裸机 KVM 复核。
