@@ -75,6 +75,10 @@ const BLK_F_GEOMETRY: u32 = 4;
 const BLK_F_BLK_SIZE: u32 = 6;
 const BLK_F_FLUSH: u32 = 9;
 const BLK_F_TOPOLOGY: u32 = 10;
+// Generic (transport) feature: indirect descriptors. qemu's virtio advertises it; supporting it means
+// a driver may hand us a single "head" descriptor that points at a table of descriptors. We implement
+// that (see collect_chain), so we advertise it too.
+const VIRTIO_F_INDIRECT_DESC: u32 = 28;
 
 // Geometry / topology values. qemu defaults: logical block size 512, no physical-block exponent,
 // alignment 0, min_io 1 logical block, opt_io 1 logical block, and seg_max = 128 - 2 = 126.
@@ -99,6 +103,7 @@ const CFG_LEN: u64 = 32;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
+const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descriptors
 
 const QUEUE_MAX: u32 = 128;
 
@@ -263,6 +268,7 @@ impl VirtioBlkMmio {
                     | (1u32 << BLK_F_BLK_SIZE)
                     | (1u32 << BLK_F_FLUSH)
                     | (1u32 << BLK_F_TOPOLOGY)
+                    | (1u32 << VIRTIO_F_INDIRECT_DESC)
             }
             // Word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A version-2 (modern) mmio transport
             // MUST offer it; MEASURED: without it the kernel refuses the device with
@@ -300,6 +306,47 @@ impl VirtioBlkMmio {
     #[allow(dead_code)]
     fn driver_ok(&self) -> bool {
         self.status & 0x4 != 0 // DRIVER_OK bit
+    }
+
+    /// Walk a descriptor chain from `head`, expanding indirect tables. A descriptor with
+    /// VIRTQ_DESC_F_INDIRECT is not "next"-linked DAG-wise: its `addr`/`len` point at a contiguous
+    /// array of `len/16` descriptors that REPLACE it in the chain (virtio 1.2 2.4.5.3). This is what
+    /// VIRTIO_F_INDIRECT_DESC buys: a driver can describe a large scatter/gather list by one head
+    /// table instead of linking many descriptors.
+    fn collect_chain(&self, mem: &GuestMemoryMmap, head: u16) -> Vec<Desc> {
+        let mut chain = Vec::new();
+        let mut idx = head;
+        // Bound total work regardless of guest input.
+        let mut guard = 0usize;
+        loop {
+            guard += 1;
+            if guard > 1024 { break; }
+            let d = self.read_desc(mem, idx);
+            if d.flags & VIRTQ_DESC_F_INDIRECT != 0 {
+                // `d.addr` points at the table, `d.len` is its byte length (multiple of 16).
+                let count = (d.len / 16) as u16;
+                for i in 0..count {
+                    if chain.len() >= 512 { break; }
+                    let mut b = [0u8; 16];
+                    let base = d.addr + (i as u64) * 16;
+                    if mem.read_slice(&mut b, GuestAddress(base)).is_err() { break; }
+                    chain.push(Desc {
+                        addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
+                        len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+                        flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
+                        next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
+                    });
+                }
+                // The INDIRECT descriptor must not also be NEXT-linked (spec); stop after the table.
+                break;
+            }
+            chain.push(d);
+            if d.flags & VIRTQ_DESC_F_NEXT == 0 {
+                break;
+            }
+            idx = d.next;
+        }
+        chain
     }
 
     fn read_desc(&self, mem: &GuestMemoryMmap, idx: u16) -> Desc {
@@ -352,17 +399,7 @@ impl VirtioBlkMmio {
 
     /// Serve one descriptor chain: header / data / status, per the virtio-blk request layout.
     fn handle_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> u32 {
-        // collect the chain
-        let mut chain = Vec::new();
-        let mut idx = head;
-        loop {
-            let d = self.read_desc(mem, idx);
-            chain.push(d);
-            if d.flags & VIRTQ_DESC_F_NEXT == 0 || chain.len() > 64 {
-                break;
-            }
-            idx = d.next;
-        }
+        let chain = self.collect_chain(mem, head);
         if chain.len() < 2 {
             return 0;
         }
@@ -524,8 +561,9 @@ mod tests {
             assert_ne!(f & (1 << bit), 0, "feature bit {bit} offered");
         }
         // Exactly those bits (no RO/MQ/DISCARD/WRITE_ZEROES/SCSI on this minimal device).
+        assert_ne!(f & (1 << VIRTIO_F_INDIRECT_DESC), 0, "INDIRECT_DESC offered");
         let expect = (1u32 << BLK_F_SEG_MAX) | (1u32 << BLK_F_GEOMETRY) | (1u32 << BLK_F_BLK_SIZE)
-            | (1u32 << BLK_F_FLUSH) | (1u32 << BLK_F_TOPOLOGY);
+            | (1u32 << BLK_F_FLUSH) | (1u32 << BLK_F_TOPOLOGY) | (1u32 << VIRTIO_F_INDIRECT_DESC);
         assert_eq!(f, expect, "exact feature word 0");
     }
 
@@ -561,4 +599,81 @@ mod tests {
         wr(&mut d, INTERRUPT_ACK, 1, &m);
         assert_eq!(rd(&d, INTERRUPT_STATUS), 0);
     }
+
+    #[test]
+    fn indirect_descriptor_chain_reads_disk() {
+        use vm_memory::Bytes;
+        // Backing disk with a known 512-byte sector at LBA 1.
+        let path = std::env::temp_dir().join(format!("easyemu-ind-{}.img", std::process::id()));
+        {
+            let mut f = std::fs::File::create(&path).unwrap();
+            use std::io::Write;
+            f.write_all(&[0u8; 512]).unwrap();          // sector 0
+            f.write_all(&[0xAB; 512]).unwrap();         // sector 1 (the one we read)
+        }
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut d = VirtioBlkMmio::new(f, 12).unwrap();
+        let m = mem();
+
+        // Layout in guest memory:
+        //  0x1000: the indirect descriptor table (3 entries: header, data, status)
+        //  0x2000: header (type=IN, sector=1)
+        //  0x3000: data buffer (512 bytes, guest writable)
+        //  0x4000: status byte
+        //  0x5000: the real queue: 1 head descriptor that is INDIRECT -> table at 0x1000
+        //  desc ring at 0x6000, avail at 0x7000, used at 0x8000
+        let ind = 0x1000u64;
+        let write_desc = |base: u64, addr: u64, len: u32, flags: u16, next: u16| {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&addr.to_le_bytes());
+            b[8..12].copy_from_slice(&len.to_le_bytes());
+            b[12..14].copy_from_slice(&flags.to_le_bytes());
+            b[14..16].copy_from_slice(&next.to_le_bytes());
+            m.write_slice(&b, GuestAddress(base)).unwrap();
+        };
+        // Indirect table entries: [0]=header(read), [1]=data(write), [2]=status(write)
+        write_desc(ind + 0, 0x2000, 16, 0, 0);
+        write_desc(ind + 16, 0x3000, 512, VIRTQ_DESC_F_WRITE, 0);
+        write_desc(ind + 32, 0x4000, 1, VIRTQ_DESC_F_WRITE, 0);
+        // header: type=VIRTIO_BLK_T_IN(0), reserved, sector=1
+        let mut hdr = [0u8; 16];
+        hdr[0..4].copy_from_slice(&VIRTIO_BLK_T_IN.to_le_bytes());
+        hdr[8..16].copy_from_slice(&1u64.to_le_bytes());
+        m.write_slice(&hdr, GuestAddress(0x2000)).unwrap();
+        // status init to 0xff
+        m.write_obj(0xffu8, GuestAddress(0x4000)).unwrap();
+        // The real descriptor ring: desc[0] = INDIRECT pointing at table (len 48 = 3*16)
+        let desc_ring = 0x6000u64;
+        write_desc(desc_ring + 0, ind, 48, VIRTQ_DESC_F_INDIRECT, 0);
+        let avail = 0x7000u64;
+        let used = 0x8000u64;
+        // avail: flags=0, idx=1, ring[0]=0
+        m.write_obj(0u16, GuestAddress(avail)).unwrap();
+        m.write_obj(1u16, GuestAddress(avail + 2)).unwrap();
+        m.write_obj(0u16, GuestAddress(avail + 4)).unwrap();
+        // used: flags=0, idx=0
+        m.write_obj(0u16, GuestAddress(used)).unwrap();
+        m.write_obj(0u16, GuestAddress(used + 2)).unwrap();
+
+        // Program the queue.
+        let mm = mem();
+        wr(&mut d, QUEUE_DESC_LOW, desc_ring as u32, &mm);
+        wr(&mut d, QUEUE_DRIVER_LOW, avail as u32, &mm);
+        wr(&mut d, QUEUE_DEVICE_LOW, used as u32, &mm);
+        wr(&mut d, QUEUE_NUM, 16, &mm);
+        wr(&mut d, QUEUE_READY, 1, &mm);
+        // notify
+        d.write(QUEUE_NOTIFY, &0u32.to_le_bytes(), &m);
+
+        // Verify: data buffer contains 0xAB bytes, status==0, used idx advanced.
+        let mut data = [0u8; 512];
+        m.read_slice(&mut data, GuestAddress(0x3000)).unwrap();
+        assert!(data.iter().all(|&b| b == 0xAB), "indirect data read from sector 1");
+        let status: u8 = m.read_obj(GuestAddress(0x4000)).unwrap();
+        assert_eq!(status, 0, "status OK");
+        let used_idx: u16 = m.read_obj(GuestAddress(used + 2)).unwrap();
+        assert_eq!(used_idx, 1, "used ring advanced");
+        let _ = std::fs::remove_file(&path);
+    }
+
 }
