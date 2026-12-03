@@ -118,6 +118,9 @@ impl PciDevice for VirtioPciGpu {
     fn bars(&self) -> Vec<Bar> { vec![Bar::mem(BAR0_SIZE)] }
 
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
+        if std::env::var("EASYEMU_VGDBG").is_ok() {
+            tracing::info!(off = format!("{:#x}", offset), len = data.len(), "VRD RAW");
+        }
         match offset {
             o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => { self.read_common(o - COMMON_OFF, data); return; }
             o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => { for b in data.iter_mut() { *b = 0; } return; }
@@ -141,6 +144,10 @@ impl PciDevice for VirtioPciGpu {
     }
 
     fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+        if std::env::var("EASYEMU_VGDBG").is_ok() {
+            let v = data.iter().rev().fold(0u64,|a,&b|(a<<8)|b as u64);
+            tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "VWR RAW");
+        }
         match offset {
             o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => self.write_common(o - COMMON_OFF, data),
             o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
