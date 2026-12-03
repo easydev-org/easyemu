@@ -20,6 +20,7 @@ pub mod mptable;
 pub mod ahci;
 pub mod nvme;
 pub mod firmware;
+pub mod fw_cfg;
 pub mod pci;
 pub mod virtio_pci_blk;
 /// The guest memory type used throughout the device models.
@@ -123,6 +124,8 @@ pub struct MicroVm {
     memory: Arc<GuestMemoryMmap>,
     /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
     _fw_memory: Option<Arc<GuestMemoryMmap>>,
+    /// QEMU fw_cfg (firmware config) for the pc/UEFI machine; None for microvm.
+    fw_cfg: Option<fw_cfg::FwCfg>,
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -552,7 +555,7 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -634,13 +637,23 @@ impl MicroVm {
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
         }
 
+        // fw_cfg: OVMF's boot inputs. e820: low 640K RAM, 1MiB..top-of-RAM as RAM, ACPI area reserved,
+        // and the top-of-4GiB firmware region reserved.
+        let mut fwc = fw_cfg::FwCfg::new();
+        fwc.set_e820(&[
+            (0, 0x9_FC00, 1),                                  // low RAM
+            (0x9_FC00, 0x400, 2),                              // EBDA/BIOS reserved
+            (0x10_0000, mem_size - 0x10_0000, 1),              // RAM from 1MiB
+            (0xE000_0000, 0x0100_0000, 2),                     // ECAM reserved
+            (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
+        ]);
         let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
 
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
-            pci: pci_bridge, serial_rx,
+            pci: pci_bridge, fw_cfg: Some(fwc), serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1135,6 +1148,19 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::IoOut(addr, data) => {
+                    // = fw_cfg selector port (0x510): big-endian 16-bit key ==================
+                    if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
+                        let mut v = 0u16;
+                        for &b in data.iter().take(2) { v = (v << 8) | b as u16; }
+                        self.fw_cfg.as_mut().unwrap().write_selector(v);
+                        continue;
+                    }
+                    if addr == fw_cfg::DMA_PORT && self.fw_cfg.is_some() {
+                        let mut v = 0u64;
+                        for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
+                        self.fw_cfg.as_mut().unwrap().write_dma(v);
+                        continue;
+                    }
                     // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
                     if let Some(br) = self.pci.as_mut() {
                         if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
@@ -1186,6 +1212,11 @@ impl MicroVm {
                     for b in data.iter_mut() { *b = v; }
                 }
                 VcpuExit::IoIn(addr, data) => {
+                    // = fw_cfg data port (0x511): next byte of the selected item ============
+                    if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
+                        for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
+                        continue;
+                    }
                     // = PCI legacy config data read (0xCFC..0xCFF) ==========================
                     if let Some(br) = self.pci.as_mut() {
                         if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
