@@ -361,3 +361,11 @@ IRQCHIP GSI 路由与 create_pit2)。实测 `EASYEMU_SMP=1 EASYEMU_SPLIT=1` 的 
 - 即:**不是时钟、不是 IOAPIC0、不是 TSC/split 本身**(这些都已在 1-vCPU 验证可用),而是 2-vCPU 下**大量 virtio-blk 分页 I/O 后,I/O 完成中断不再送达/不再被处理**(latch 楔死或 AP 侧 ISR 未 ack)。
 
 故 IOAPIC0/PIT 方向**已被实测证伪**;真正的剩余点是 2-vCPU 的 virtio-blk 完成中断在密集 I/O 后停止送达。
+
+### 更正:latch 并未楔死;2-vCPU 卡点仍未定位到可修的单点
+后续插桩(`EASYEMU_MSIDBG` VSIG)显示 virtio MSI latch **正常循环**(pending=true→deassert→latch=false,4075 次),**没有楔死**。进一步实测:
+- 增大内存(2048MiB)仍 414 卡 systemd;**不是分页 I/O 量**。
+- 在 QUEUE_NOTIFY 的 MMIO 处理里**同步注入** blk 完成 MSI(`EASYEMU_SYNC_BLK_IRQ`)仍 414;**不是注入时机**。
+- 用户态 IOAPIC0+PIT 反而回归到 386(见上)。
+
+所以此前"virtio-blk 完成中断楔死"的判断也被证伪。2-vCPU 卡在 `Hostname set` 后是 **BSP+AP 同时 park**,且 1-vCPU 全好、时钟/IOAPIC/TSD/split 都已在 1-vCPU 验证可用。剩余只能靠**给 qemu 打桩导出其 AP 首次运行时的 KVM_GET_LAPIC/SREGS/MSR**,逐字段对比我们的 AP 初始化——需要在 pod 内拉 qemu 源码并重编译(较重),或换裸机 KVM。这是当前唯一未做、有据可依的路径。
