@@ -216,6 +216,7 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn gsi(&self) -> Option<u32> { Some(self.gsi) }
+    fn interrupt_pin(&self) -> u8 { 1 } // INTA
     fn irq_actions(&mut self) -> (bool, bool) {
         let assert = self.irq_pending && !self.deassert;
         let deassert = std::mem::take(&mut self.deassert);

@@ -113,6 +113,11 @@ pub trait PciDevice {
     fn config_write(&mut self, _off: u8, _val: u8) {}
     /// The IRQ line (GSI) this function asserts, if any.
     fn gsi(&self) -> Option<u32> { None }
+    /// PCI interrupt pin: 0 = none, 1 = INTA, 2 = INTB, 3 = INTC, 4 = INTD. Devices that raise a legacy
+    /// INTx interrupt must report their pin here (config 0x3d) or the OS sees IRQ 0 / no route and
+    /// request_irq() fails (e.g. virtio-pci "failed to find virt queues"). The pin is mapped to a GSI
+    /// through the ACPI _PRT.
+    fn interrupt_pin(&self) -> u8 { 0 }
     /// Called by the loop to drive IRQs; returns (assert, deassert) work for the machine.
     fn irq_actions(&mut self) -> (bool, bool) { (false, false) }
     /// Optional vendor capability chain placed in config space starting at byte 0x40. Returns the
@@ -226,8 +231,8 @@ impl PciBridge {
             0x2f => (did >> 8) as u8,
             0x34 => if caps.is_some() { 0x40 } else { 0x00 }, // capability list pointer
             0x06 => if caps.is_some() { 0x10 } else { 0x00 }, // status low: CAPABILITIES_LIST (bit4)
-            0x3c => 0x00, // interrupt line (filled by guest)
-            0x3d => 0x00, // interrupt pin
+            0x3c => 0x00, // interrupt line (filled by guest / ACPI)
+            0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
             0x3f => 0x00,
             _ if off >= 0x40 => {

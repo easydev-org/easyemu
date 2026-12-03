@@ -188,6 +188,7 @@ impl PciDevice for VirtioPciGpu {
     }
 
     fn gsi(&self) -> Option<u32> { Some(self.gsi) }
+    fn interrupt_pin(&self) -> u8 { 1 } // INTA -> routed to the GPU GSI via ACPI _PRT
     fn irq_actions(&mut self) -> (bool, bool) {
         let assert = self.core.irq_pending && !self.core.deassert;
         let deassert = std::mem::take(&mut self.core.deassert);
