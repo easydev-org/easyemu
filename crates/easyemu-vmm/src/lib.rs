@@ -72,16 +72,22 @@ const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
 const E820_RAM: u32 = 1;
 const E820_RESERVED: u32 = 2;
 
-// virtio-mmio transport region and its IRQ (a GSI above the legacy lines).
-const VIRTIO_MMIO_ADDR: u64 = 0xFEB0_0E00;
+// virtio-mmio transport region and its IRQ. Aligned to qemu's microvm reference
+// (hw/i386/microvm.c + include/hw/i386/microvm.h): VIRTIO_MMIO_BASE = 0xfeb00000, one transport per
+// `base + i*512` slot, and — with ACPI enabled — virtio IRQ lines at GSIs 16..23 (virtio_irq_base=16).
+// Matches qemu's device ordering: blk=i0, net=i1, gpu=i2.
+const VIRTIO_MMIO_BASE: u64 = 0xFEB0_0000;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
-const VIRTIO_GSI: u32 = 12;
-// Second virtio-mmio transport for the NIC (next 0x200 slot), own GSI.
-const VIRTIO_NET_ADDR: u64 = 0xFEB0_1000;
-const VIRTIO_NET_GSI: u32 = 13;
-// Third virtio-mmio transport for the GPU (next 0x200 slot), own GSI.
-const VIRTIO_GPU_ADDR: u64 = 0xFEB0_1200;
-const VIRTIO_GPU_GSI: u32 = 14;
+const VIRTIO_IRQ_BASE: u32 = 16;
+// Slot 0: virtio-blk.
+const VIRTIO_MMIO_ADDR: u64 = VIRTIO_MMIO_BASE + 0 * VIRTIO_MMIO_LEN;
+const VIRTIO_GSI: u32 = VIRTIO_IRQ_BASE + 0;
+// Slot 1: virtio-net.
+const VIRTIO_NET_ADDR: u64 = VIRTIO_MMIO_BASE + 1 * VIRTIO_MMIO_LEN;
+const VIRTIO_NET_GSI: u32 = VIRTIO_IRQ_BASE + 1;
+// Slot 2: virtio-gpu.
+const VIRTIO_GPU_ADDR: u64 = VIRTIO_MMIO_BASE + 2 * VIRTIO_MMIO_LEN;
+const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
 const PCI_ECAM_ADDR: u64 = 0xB000_0000;
