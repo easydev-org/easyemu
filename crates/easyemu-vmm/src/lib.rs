@@ -1071,6 +1071,14 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
     use std::collections::HashSet;
     use std::sync::Mutex;
     use std::sync::OnceLock;
+    // Ports that are DELIBERATELY absent (not a model gap), so no warning:
+    //  - PCI config (0xCF8/0xCFC/0xCF9): qemu microvm with pcie=off has no PCI bus; reading them as
+    //    0xFF is exactly what the reference does. FreeBSD probes them and correctly finds no device.
+    //  - 0x80 (POST/delay), 0x92 (A20), 0x70/0x71 (CMOS index/data), 0x61 (speaker, handled by KVM PIT).
+    const KNOWN_ABSENT: &[u16] = &[0xCF8, 0xCFC, 0xCFD, 0xCFE, 0xCFF, 0xCF9, 0x80, 0x92, 0x70, 0x71, 0x61];
+    if KNOWN_ABSENT.contains(&port) {
+        return;
+    }
     static SEEN: OnceLock<Mutex<HashSet<(String, u16)>>> = OnceLock::new();
     let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     let mut g = set.lock().unwrap();
