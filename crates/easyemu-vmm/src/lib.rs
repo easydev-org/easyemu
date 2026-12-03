@@ -648,18 +648,18 @@ impl MicroVm {
         }
         let pci_bridge = Some(br);
 
-        // ACPI: MADT + MCFG (ECAM). The pc machine uses ACPI for enumeration; the firmware then boots
-        // the disk. We place tables as for microvm but with the ECAM window.
+        // ACPI: MADT + MCFG (ECAM). Linux needs MCFG to use ECAM for PCI config; without it the kernel
+        // prints "PCI: Fatal: No config space access function found" and never sees the NVMe disk.
+        // OVMF installs ACPI ONLY through the etc/table-loader script (QemuFwCfgAcpiPlatform), so build
+        // a loader-compatible payload: etc/acpi/tables (XSDT first, internal pointers relative),
+        // etc/table-loader (allocate + AddPointer + AddChecksum + WritePointer), etc/acpi/rsdp.
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         let _ = &mut mmio_devs;
-        // Build ACPI once; OVMF reads it from fw_cfg (etc/acpi/tables + etc/acpi/rsdp), Linux/microvm
-        // would scan the RSDP in RAM. We do both: place in RAM AND expose via fw_cfg.
-        let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
+        let lacpi = acpi::build_loader(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
             Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0 }), Some(0x608));
-        mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
-        mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
-            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
+        let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
+        let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
 
         // fw_cfg: OVMF's boot inputs. e820: low 640K RAM, 1MiB..top-of-RAM as RAM, ACPI area reserved,
         // and the top-of-4GiB firmware region reserved.
@@ -678,24 +678,11 @@ impl MicroVm {
             (0xE000_0000, 0x0100_0000, 2),                     // ECAM reserved
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
         ]);
-        // OVMF locates ACPI through fw_cfg: "etc/acpi/tables" is a u16 LE count of tables followed by
-        // all the tables concatenated; "etc/acpi/rsdp" is the 36-byte RSDP.
-        {
-            let mut t = Vec::with_capacity(2 + acpi.tables.len());
-            // count the tables in the blob (walk by Length).
-            let mut n: u16 = 0;
-            let mut off = 0usize;
-            while off + 36 <= acpi.tables.len() {
-                let len = u32::from_le_bytes([acpi.tables[off+4], acpi.tables[off+5], acpi.tables[off+6], acpi.tables[off+7]]) as usize;
-                if len < 36 { break; }
-                n += 1;
-                off += len;
-            }
-            t.extend_from_slice(&n.to_le_bytes());
-            t.extend_from_slice(&acpi.tables);
-            fwc.add_file("etc/acpi/tables", t);
-            fwc.add_file("etc/acpi/rsdp", acpi.rsdp.clone());
-        }
+        // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
+        fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
+        fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
+        fwc.add_file("etc/table-loader", lacpi.loader.clone());
+        fwc.add_file("etc/table-loader", lacpi.loader.clone());
         let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
 

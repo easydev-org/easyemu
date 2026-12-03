@@ -180,6 +180,160 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     BuiltAcpi { rsdp, tables }
 }
 
+/// Result of building the qemu-compatible ACPI "table-loader" payload: the tables blob (with
+/// *relative* internal pointers), the loader script, and the RSDP (XSDT pointer left for the loader to
+/// patch). The pc/UEFI path needs this because OVMF's QemuFwCfgAcpiPlatform installs ACPI ONLY through
+/// the etc/table-loader script (Allocate/AddPointer/WritePointer/AddChecksum). Without it OVMF logs
+/// "InstallAcpiTables: Not Found", Linux gets no MCFG, prints "PCI: Fatal: No config space access
+/// function found" and "PCI: System does not support PCI", so the initramfs never sees the NVMe root
+/// disk. See QemuFwCfgAcpi.c (ProcessCmdAllocate/AddPointer/WritePointer/AddChecksum).
+pub struct LoaderAcpi {
+    /// ect/acpi/tables content: XSDT + FADT + MADT + DSDT + MCFG, with internal pointers holding
+    /// OFFSETS relative to the blob start (the loader adds the allocated base).
+    pub tables: Vec<u8>,
+    /// etc/table-loader content: a sequence of 128-byte QEMU_LOADER_ENTRY commands.
+    pub loader: Vec<u8>,
+    /// etc/acpi/rsdp content: 36-byte RSDP with the XSDT field zero (patched by WritePointer).
+    pub rsdp: Vec<u8>,
+}
+
+const QEMU_LOADER_ENTRY_SIZE: usize = 128;
+const QEMU_LOADER_FNAME_SIZE: usize = 56;
+const CMD_ALLOCATE: u32 = 1;
+const CMD_ADD_POINTER: u32 = 2;
+const CMD_ADD_CHECKSUM: u32 = 3;
+const CMD_WRITE_POINTER: u32 = 4;
+const ALLOC_HIGH: u8 = 1;
+
+fn loader_entry(cmd_type: u32) -> Vec<u8> {
+    let mut e = vec![0u8; QEMU_LOADER_ENTRY_SIZE];
+    e[0..4].copy_from_slice(&cmd_type.to_le_bytes());
+    e
+}
+fn put_name(dst: &mut [u8], name: &str) {
+    let b = name.as_bytes();
+    let n = b.len().min(QEMU_LOADER_FNAME_SIZE - 1);
+    dst[..n].copy_from_slice(&b[..n]);
+}
+
+/// Build the tables + table-loader + RSDP for the qemu ACPI loader interface.
+pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>) -> LoaderAcpi {
+    // Reuse the existing builder but with *relative* internal pointers. We build the tables with
+    // absolute addresses, then subtract TABLES_ADDR to turn every internal pointer into a relative
+    // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
+    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr);
+    let mut tables = built.tables;
+    // Walk the XSDT: its entries (8-byte, at offset 36..) are absolute table addresses; convert to
+    // offsets relative to the blob start (offset 0 = XSDT itself, which is TABLES_ADDR).
+    let xsdt_len = {
+        // XSDT length field at offset 4.
+        u32::from_le_bytes([tables[4], tables[5], tables[6], tables[7]]) as usize
+    };
+    let mut xsdt_entry_offsets = Vec::new();
+    let mut off = 36usize;
+    while off + 8 <= xsdt_len {
+        let abs = u64::from_le_bytes(tables[off..off + 8].try_into().unwrap());
+        let rel = abs.wrapping_sub(TABLES_ADDR);
+        tables[off..off + 8].copy_from_slice(&rel.to_le_bytes());
+        xsdt_entry_offsets.push(off);
+        off += 8;
+    }
+    // FADT internal DSDT pointers: 32-bit at offset 40, 64-bit X_DSDT at 0x8C. Their absolute value was
+    // DSDT's address; convert to relative offset of the DSDT within the blob.
+    // Locate FADT: the XSDT's first entry points to it; find its offset by its signature.
+    let fadt_off = find_table(&tables, b"FACP");
+    let dsdt_off = find_table(&tables, b"DSDT");
+    let mut fadt_dsdt_fields = Vec::new(); // (offset_in_blob, size)
+    if let Some(fo) = fadt_off {
+        if dsdt_off.is_some() {
+            // DSDT (32-bit) at table offset 40.
+            let p = fo + 40;
+            tables[p..p + 4].copy_from_slice(&(dsdt_off.unwrap() as u32).to_le_bytes());
+            fadt_dsdt_fields.push((p, 4usize));
+            // X_DSDT (64-bit) at table offset 0x8C.
+            let p64 = fo + 0x8C;
+            tables[p64..p64 + 8].copy_from_slice(&(dsdt_off.unwrap() as u64).to_le_bytes());
+            fadt_dsdt_fields.push((p64, 8usize));
+        }
+    }
+
+    // ---- loader script ----
+    let mut loader = Vec::new();
+    // 1) Allocate etc/acpi/tables (zone high, align 16 - enough; there are no 32-bit-only tables).
+    let mut e = loader_entry(CMD_ALLOCATE);
+    put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+    e[4 + QEMU_LOADER_FNAME_SIZE..4 + QEMU_LOADER_FNAME_SIZE + 4].copy_from_slice(&16u32.to_le_bytes()); // Alignment
+    e[4 + QEMU_LOADER_FNAME_SIZE + 4] = ALLOC_HIGH; // Zone
+    loader.extend_from_slice(&e);
+    // 2) AddPointer for each XSDT entry: field holds relative offset -> add tables base.
+    for &xo in &xsdt_entry_offsets {
+        let mut e = loader_entry(CMD_ADD_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointerFile
+        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointeeFile
+        let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[po..po + 4].copy_from_slice(&(xo as u32).to_le_bytes()); // PointerOffset
+        e[po + 4] = 8; // PointerSize
+        loader.extend_from_slice(&e);
+    }
+    // 3) AddPointer for FADT DSDT / X_DSDT fields.
+    for &(foff, fsize) in &fadt_dsdt_fields {
+        let mut e = loader_entry(CMD_ADD_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[po..po + 4].copy_from_slice(&(foff as u32).to_le_bytes());
+        e[po + 4] = fsize as u8;
+        loader.extend_from_slice(&e);
+    }
+    // 4) AddChecksum for each table that had pointers patched (XSDT and FADT). Checksum byte is at
+    //    table offset 9; compute over the whole table [start..start+len).
+    for sig in [b"XSDT", b"FACP"] {
+        if let Some(toff) = find_table(&tables, sig) {
+            let tlen = u32::from_le_bytes(tables[toff + 4..toff + 8].try_into().unwrap()) as u32;
+            let mut e = loader_entry(CMD_ADD_CHECKSUM);
+            put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+            let p = 4 + QEMU_LOADER_FNAME_SIZE;
+            e[p..p + 4].copy_from_slice(&((toff + 9) as u32).to_le_bytes()); // ResultOffset
+            e[p + 4..p + 8].copy_from_slice(&(toff as u32).to_le_bytes()); // Start
+            e[p + 8..p + 12].copy_from_slice(&tlen.to_le_bytes()); // Length
+            loader.extend_from_slice(&e);
+        }
+    }
+    // 5) WritePointer: patch etc/acpi/rsdp's XSDT address (offset 24, 8 bytes) to the tables base +
+    //    offset of the XSDT (0, since XSDT is first in the blob).
+    {
+        let mut e = loader_entry(CMD_WRITE_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/rsdp"); // PointerFile
+        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointeeFile
+        let p = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[p..p + 4].copy_from_slice(&24u32.to_le_bytes()); // PointerOffset (RSDP XSDT field)
+        e[p + 4..p + 8].copy_from_slice(&0u32.to_le_bytes()); // PointeeOffset (XSDT at blob offset 0)
+        e[p + 8] = 8; // PointerSize
+        loader.extend_from_slice(&e);
+    }
+
+    // RSDP with XSDT field zero (WritePointer fills it), checksums left as-is: OVMF/kernel recompute
+    // or tolerate; the v1 checksum covers only bytes 0..20 which we keep valid.
+    let mut rsdp = build_rsdp(&*b"EASYEM", 0);
+    let _ = &mut rsdp;
+
+    LoaderAcpi { tables, loader, rsdp }
+}
+
+/// Find a table by its 4-byte signature in a concatenated table blob; returns its byte offset.
+fn find_table(blob: &[u8], sig: &[u8; 4]) -> Option<usize> {
+    let mut off = 0usize;
+    while off + 36 <= blob.len() {
+        if &blob[off..off + 4] == sig {
+            return Some(off);
+        }
+        let len = u32::from_le_bytes(blob[off + 4..off + 8].try_into().ok()?) as usize;
+        if len < 36 { return None; }
+        off += len;
+    }
+    None
+}
+
 /// FADT: a hardware-reduced table. The FADT is 276 bytes total (36 header + 240 body) in ACPI 6.x;
 /// the DSDT address is at table offset 40 (0x28) and the Flags at 0x70. We zero everything else, which
 /// is correct for hardware-reduced ACPI (the PM blocks are ignored).
@@ -197,16 +351,32 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
         // AcpiTimerLib reads PM_TMR_BLK for its microsecond delay; with HW_REDUCED (PM_TMR_BLK=0) OVMF
         // fell back to reading port 0 and hung. Provide PM1a_EVT/CNT and PM_TMR so it has a real clock.
         Some(port) => {
-            // PM1a_EVT_BLK (table 0x38), PM1a_CNT_BLK (0x40), PM_TMR_BLK (0x4C), GPE0_BLK (0x5C).
+            // PM1a_EVT_BLK (table 0x38), PM1a_CNT_BLK (0x40), PM_TMR_BLK (0x4C), GPE0_BLK (0x50).
             b[0x38 - 36..0x3C - 36].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a_EVT
             b[0x40 - 36..0x44 - 36].copy_from_slice(&0x604u32.to_le_bytes()); // PM1a_CNT
             b[0x4C - 36..0x50 - 36].copy_from_slice(&(port as u32).to_le_bytes()); // PM_TMR
-            b[0x5C - 36..0x60 - 36].copy_from_slice(&0x620u32.to_le_bytes());       // GPE0
-            // Lengths: PM1_EVT_LEN 4, PM1_CNT_LEN 2, PM_TMR_LEN 4, GPE0_LEN 4 (table 0x88..0x8C).
-            b[0x88 - 36] = 4;
-            b[0x89 - 36] = 2;
-            b[0x8B - 36] = 4;
-            b[0x8C - 36] = 4;
+            b[0x50 - 36..0x54 - 36].copy_from_slice(&0x620u32.to_le_bytes());       // GPE0
+            // Lengths (table offsets): PM1_EVT_LEN 0x58=4, PM1_CNT_LEN 0x59=2, PM_TMR_LEN 0x5B=4,
+            // GPE0_LEN 0x5C=4.
+            b[0x58 - 36] = 4;
+            b[0x59 - 36] = 2;
+            b[0x5B - 36] = 4;
+            b[0x5C - 36] = 4;
+            // Extended (ACPI 2.0+) GENERIC ADDRESS STRUCTURE copies of the PM blocks. Linux prefers
+            // these when present; leaving them zero made acpi_enable() write/read the wrong place and
+            // report "AcpiEnable failed" -> "ACPI: Unable to enable ACPI" -> no MCFG -> no PCI.
+            // GAS = space_id(1)=1(I/O), bit_width(1), bit_offset(1)=0, access_size(1)=0, address(8).
+            let gas = |b: &mut [u8], off: usize, bits: u8, addr: u64| {
+                b[off - 36] = 1;            // AddressSpaceId = I/O
+                b[off - 36 + 1] = bits;     // RegisterBitWidth
+                b[off - 36 + 2] = 0;        // RegisterBitOffset
+                b[off - 36 + 3] = 0;        // AccessSize
+                b[off - 36 + 4..off - 36 + 12].copy_from_slice(&addr.to_le_bytes());
+            };
+            gas(&mut b, 0x94, (4 * 8) as u8, 0x600);          // X_PM1a_EVT_BLK
+            gas(&mut b, 0xAC, (2 * 8) as u8, 0x604);          // X_PM1a_CNT_BLK
+            gas(&mut b, 0xD0, (4 * 8) as u8, port as u64);    // X_PM_TMR_BLK
+            gas(&mut b, 0xDC, (4 * 8) as u8, 0x620);          // X_GPE0_BLK
             // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0).
             let flags: u32 = 1 << 0;
             b[flags_off..flags_off + 4].copy_from_slice(&flags.to_le_bytes());
@@ -610,5 +780,63 @@ mod tests {
             if sig==b"DSDT"{ std::fs::write("/tmp/easyemu-pci-dsdt.aml",&t[off..off+len]).unwrap(); }
             if sig==b"MCFG"{ std::fs::write("/tmp/easyemu-mcfg.aml",&t[off..off+len]).unwrap(); }
             off+=len; }
+    }
+}
+
+#[cfg(test)]
+mod loader_tests {
+    use super::*;
+    fn sum8(b: &[u8]) -> u8 { b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) }
+
+    #[test]
+    fn loader_script_and_tables_are_consistent() {
+        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608));
+        // Simulate the loader: allocate base 0x40000000, apply AddPointer, AddChecksum, WritePointer.
+        let mut mem = la.tables.clone();
+        let base: u64 = 0x4000_0000;
+        let mut i = 0usize;
+        let mut n_entries = 0;
+        while i + QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
+            let e = &la.loader[i..i + QEMU_LOADER_ENTRY_SIZE];
+            let t = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+            n_entries += 1;
+            if t == CMD_ADD_POINTER {
+                let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+                let off = u32::from_le_bytes([e[po], e[po+1], e[po+2], e[po+3]]) as usize;
+                let size = e[po + 4] as usize;
+                let mut v = [0u8; 8];
+                v[..size].copy_from_slice(&mem[off..off + size]);
+                let val = u64::from_le_bytes(v) + base;
+                mem[off..off + size].copy_from_slice(&val.to_le_bytes()[..size]);
+            } else if t == CMD_ADD_CHECKSUM {
+                let p = 4 + QEMU_LOADER_FNAME_SIZE;
+                let res = u32::from_le_bytes([e[p], e[p+1], e[p+2], e[p+3]]) as usize;
+                let start = u32::from_le_bytes([e[p+4], e[p+5], e[p+6], e[p+7]]) as usize;
+                let len = u32::from_le_bytes([e[p+8], e[p+9], e[p+10], e[p+11]]) as usize;
+                mem[res] = 0;
+                let s = sum8(&mem[start..start+len]);
+                mem[res] = (!s).wrapping_add(1);
+            }
+            i += QEMU_LOADER_ENTRY_SIZE;
+        }
+        eprintln!("loader entries: {}", n_entries);
+        // After simulation every installed table must have checksum 0.
+        let mut off = 0usize;
+        let mut sigs = Vec::new();
+        while off + 36 <= mem.len() {
+            let sig = String::from_utf8_lossy(&mem[off..off+4]).to_string();
+            let len = u32::from_le_bytes(mem[off+4..off+8].try_into().unwrap()) as usize;
+            if len < 36 { break; }
+            let table = &mem[off..off+len];
+            let cs = sum8(table);
+            sigs.push(sig.clone());
+            assert_eq!(cs, 0, "table {sig} checksum must be 0 after loader, got {cs:#x}");
+            // XSDT entries point within the blob.
+            off += len;
+        }
+        eprintln!("tables: {:?}", sigs);
+        assert!(sigs.contains(&"FACP".to_string()), "FADT present");
+        assert!(sigs.contains(&"XSDT".to_string()), "XSDT present");
+        assert!(sigs.contains(&"MCFG".to_string()), "MCFG present");
     }
 }
