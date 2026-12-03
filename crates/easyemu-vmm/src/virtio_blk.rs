@@ -207,7 +207,12 @@ impl VirtioBlkMmio {
         // the transport-mandatory features. Word 1 is 0 (no VIRTIO_F_VERSION_1 advertisement here; the
         // modern transport implies 1.0). Returning 0 is safe for a basic read/write block device.
         match self.device_features_sel {
+            // word 0: nothing beyond the baseline.
             0 => 0,
+            // word 1 bit 0 = VIRTIO_F_VERSION_1 (feature bit 32). A modern (version 2) mmio transport
+            // MUST offer it; MEASURED: without it the kernel refuses the device with
+            // `must provide VIRTIO_F_VERSION_1 feature`.
+            1 => 1,
             _ => 0,
         }
     }
