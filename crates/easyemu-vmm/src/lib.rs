@@ -19,6 +19,7 @@ pub mod acpi;
 pub mod mptable;
 pub mod uart8250;
 pub mod virtio_blk;
+pub mod virtio_gpu;
 pub mod virtio_net;
 
 use std::io::Write;
@@ -30,6 +31,7 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 use easyemu_config::{MachineConfig, MachineKind};
 use virtio_blk::VirtioBlkMmio;
 use virtio_net::VirtioNetMmio;
+use virtio_gpu::VirtioGpuMmio;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
 const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
@@ -61,6 +63,9 @@ const VIRTIO_GSI: u32 = 12;
 // Second virtio-mmio transport for the NIC (next 0x200 slot), own GSI.
 const VIRTIO_NET_ADDR: u64 = 0xFEB0_1000;
 const VIRTIO_NET_GSI: u32 = 13;
+// Third virtio-mmio transport for the GPU (next 0x200 slot), own GSI.
+const VIRTIO_GPU_ADDR: u64 = 0xFEB0_1200;
+const VIRTIO_GPU_GSI: u32 = 14;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -105,11 +110,14 @@ pub struct MicroVm {
     blk: Option<VirtioBlkMmio>,
     /// virtio-net over a second virtio-mmio transport, if config.net is set.
     net: Option<VirtioNetMmio>,
+    /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
+    gpu: Option<VirtioGpuMmio>,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
     serial_path_for_tick: Option<String>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
     blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
+    gpu_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// Which boot protocol the loaded kernel uses; the run loop picks the entry point accordingly.
@@ -345,6 +353,13 @@ impl MicroVm {
             });
         }
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
+        let mut gpu_dev: Option<VirtioGpuMmio> = None;
+        if config.display.is_some() {
+            gpu_dev = Some(VirtioGpuMmio::new(VIRTIO_GPU_GSI));
+            mmio_devs.push(acpi::MmioDev {
+                uid: 2, addr: VIRTIO_GPU_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_GPU_GSI,
+            });
+        }
         let mut net: Option<VirtioNetMmio> = None;
         if config.net.is_some() {
             net = Some(VirtioNetMmio::new(VIRTIO_NET_GSI));
@@ -478,8 +493,8 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, net, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, serial, blk, net, gpu: gpu_dev, serial_rx,
+            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
 
@@ -773,6 +788,11 @@ impl MicroVm {
                     self.net_irqfd = Some(vfd);
                 }
             }
+            if self.gpu.is_some() {
+                if let Some(vfd) = mk(VIRTIO_GPU_GSI) {
+                    self.gpu_irqfd = Some(vfd);
+                }
+            }
         }
         // = LAPIC WATCHDOG (diagnostic) =====================================================
         // After 3s of wall clock, read the guest's real in-kernel LAPIC state from a dup'd vCPU fd
@@ -972,9 +992,12 @@ impl MicroVm {
                     if std::env::var("EASYEMU_MMIO_ALL").is_ok() {
                         tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
                     }
+                    let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                    if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                    if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+                        self.gpu.as_ref().unwrap().read(gpu_off, data);
+                    } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         self.net.as_ref().unwrap().read(net_off, data);
                         if std::env::var("EASYEMU_NETDBG").is_ok() {
                             tracing::info!(off = format!("{:#x}", net_off),
@@ -991,9 +1014,16 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::MmioWrite(addr, data) => {
+                    let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                    if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                    if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+                        if std::env::var("EASYEMU_GPUDBG").is_ok() {
+                            let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
+                            tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
+                        }
+                        self.gpu.as_mut().unwrap().write(gpu_off, data, &self.memory);
+                    } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         self.net.as_mut().unwrap().write(net_off, data, &self.memory);
                     } else if blk_off < VIRTIO_MMIO_LEN {
                         self.blk.as_mut().map(|b| b.write(blk_off, data, &self.memory));
@@ -1081,6 +1111,13 @@ impl MicroVm {
                     let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, false);
                 } else if net.irq_pending {
                     let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, true);
+                }
+            }
+            if let Some(gpu) = self.gpu.as_mut() {
+                if std::mem::take(&mut gpu.deassert) {
+                    let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, false);
+                } else if gpu.irq_pending {
+                    let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, true);
                 }
             }
         }
