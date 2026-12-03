@@ -1190,6 +1190,16 @@ fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline:
                 e.ecx = 100;
                 e.edx = 0;
             }
+            0x6 => {
+                // Thermal & power leaf: qemu Skylake-Client sets CPUID_6_EAX_ARAT (bit 2, "always
+                // running APIC timer"). This is what lets a guest print "TSC: P-state invariant" and
+                // trust the LAPIC timer as a stable clocksource. Clear EBX/ECX/EDX (no digital thermal
+                // sensor / power reporting modeled), matching the reference model.
+                e.eax = 0x04; // ARAT
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
+            }
             0x7 => {
                 if e.index != 0 {
                     // Subleaves 1+ (SGX, etc.) are not part of this model; zero them.
@@ -1331,6 +1341,7 @@ mod tests {
             ent(0x0, 0, 0x1f, 0x756e6547, 0x6c65746e, 0x49656e69),
             ent(0x1, 0, 0x000a0655, 0x80080000, 0x7ffafbff, 0xbfebfbff),
             ent(0x4, 0, 0xfc004121, 0x02c0003f, 0x0000003f, 0),
+            ent(0x6, 0, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff),
             ent(0x7, 0, 0x00000000, 0xffffffff, 0x00000010 /*LA57*/, 0xffffffff),
             ent(0x7, 1, 0x00000001, 0, 0, 0), // SGX subleaf
             ent(0xb, 0, 0x10, 0x7f, 0x00000101, 0x0),
@@ -1424,6 +1435,16 @@ mod tests {
         assert_eq!(ext.eax | ext.ebx | ext.ecx | ext.edx, 0, "ext leaf above 0x80000008 zeroed");
         // KVM hypervisor leaves are preserved (still present / non-crashing).
         let _ = find(&es, 0x4000_0000, 0);
+    }
+
+    #[test]
+    fn cpu_model_sets_arat_and_clears_thermal() {
+        let mut es = host_like();
+        apply_cpu_model(&mut es, true);
+        let l6 = find(&es, 6, 0);
+        assert_eq!(l6.eax & 0x04, 0x04, "ARAT (always-running APIC timer) set");
+        assert_eq!(l6.ebx | l6.ecx | l6.edx, 0, "no digital thermal / power fields");
+        assert_eq!(l6.eax, 0x04, "exactly ARAT, nothing else");
     }
 
     #[test]
