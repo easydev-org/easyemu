@@ -1181,7 +1181,7 @@ impl MicroVm {
         // for -cpu host, but be explicit so kvm-clock never silently disables.
         for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
         if !raw_cpuid {
-            apply_cpu_model(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed));
+            apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32);
         } // end !raw_cpuid
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
@@ -1461,7 +1461,23 @@ impl MicroVm {
                     Ok(v) => v,
                     Err(e) => { tracing::warn!(ap, err = %e, "create AP vcpu failed"); break; }
                 };
-                if let Err(e) = ap_vcpu.set_cpuid2(&cpuid_for_ap) {
+                // Patch the x2APIC topology leaf so THIS AP reports its own apic id (ap) and the total
+                // cpu count. Otherwise every AP claims apic id 0 (colliding with the BSP) and IPIs
+                // misroute, deadlocking smp_init.
+                let mut ap_cpuid = cpuid_for_ap.clone();
+                let aleaf = ap_cpuid.as_mut_slice();
+                let ncpu = self.vcpus as u32;
+                for e in aleaf.iter_mut() {
+                    if (e.function == 0xb || e.function == 0x1f) && e.index == 0 {
+                        e.ebx = ncpu.max(1);
+                        e.edx = ap as u32;
+                    } else if (e.function == 0xb || e.function == 0x1f) && e.index == 1 && ncpu > 1 {
+                        e.ebx = ncpu.max(1);
+                        e.ecx = (2 << 8) | 0;
+                        e.edx = ap as u32;
+                    }
+                }
+                if let Err(e) = ap_vcpu.set_cpuid2(&ap_cpuid) {
                     tracing::warn!(ap, err = %e, "AP set_cpuid2 failed");
                     continue;
                 }
@@ -2165,6 +2181,13 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// identity, topology, feature masks and TSC/XSAVE leaves are set explicitly; leaf 0xD is left alone
 /// because it must match KVM's real XSAVE area.
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
+    apply_cpu_model_n(entries, tsc_deadline, 0, 1)
+}
+
+/// `apply_cpu_model` with SMP topology: `apic_id` is this vCPU's x2APIC id, `ncpus` the total logical
+/// processors. Leaf 0x0B/0x1F must report every CPU's real x2APIC id or the guest computes all APs' ids
+/// as 0 (colliding with the BSP) and IPIs misroute — which deadlocks SMP bring-up.
+fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool, apic_id: u32, ncpus: u32) {
     const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
     const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
     // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
@@ -2225,6 +2248,10 @@ fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline:
                     & !(if tsc_deadline { 0 } else { 1 << 24 });
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
                 if tsc_deadline { e.ecx |= 1 << 24; }
+                // EXPERIMENT: force xAPIC (MMIO LAPIC) instead of x2APIC for SMP guests. In nested KVM,
+                // x2APIC IPI/timer delivery to secondary vCPUs can be unreliable; xAPIC (ICR MMIO) is the
+                // more universally-emulated path. Gate on env so default stays x2APIC.
+                if ncpus > 1 && std::env::var("EASYEMU_XAPIC").is_ok() { e.ecx &= !(1 << 21); }
                 // EDX: Skylake-Client set, AND'd with KVM's.
                 e.edx &= 0x078b_fbff;
             }
@@ -2288,13 +2315,20 @@ fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline:
                 }
             }
             0xb | 0x1f => {
-                // Single package/core/thread: one level. Subleaf 0 says "thread, type=1, shift=0,
-                // 1 logical proc"; subleaf 1 (and beyond) is the end marker.
+                // x2APIC topology. Subleaf 0 reports the SMT level; subleaf 1 the core/package level.
+                // Report the REAL number of logical processors and THIS vCPU's x2APIC id so SMP guests
+                // route IPIs correctly (hard-coding 1 CPU / id 0 for every vCPU collided AP ids with the
+                // BSP and deadlocked smp_init). For a single CPU this reduces to the prior values.
                 if e.index == 0 {
-                    e.eax = 0;          // shift 0
-                    e.ebx = 1;          // 1 logical processor at this level
-                    e.ecx = (1 << 8) | 0; // level type = 1 (SMT)
-                    e.edx = 0;          // x2APIC id 0
+                    e.eax = 0;                                   // shift 0
+                    e.ebx = ncpus.max(1);                        // logical processors at SMT level
+                    e.ecx = (1 << 8) | 0;                        // level type = 1 (SMT)
+                    e.edx = apic_id;                             // this vCPU's x2APIC id
+                } else if e.index == 1 && ncpus > 1 {
+                    e.eax = 0;
+                    e.ebx = ncpus.max(1);
+                    e.ecx = (2 << 8) | 0;                        // level type = 2 (Core)
+                    e.edx = apic_id;
                 } else {
                     e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
                 }
