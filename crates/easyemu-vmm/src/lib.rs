@@ -20,6 +20,7 @@ pub mod mptable;
 pub mod ahci;
 pub mod nvme;
 pub mod cmos;
+pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod pci;
@@ -129,6 +130,8 @@ pub struct MicroVm {
     fw_cfg: Option<fw_cfg::FwCfg>,
     /// CMOS/RTC at 0x70/0x71 (memory-size regs that UEFI/SeaBIOS read at boot).
     cmos: cmos::Cmos,
+    /// ISA DMA controller (8237 master+slave) at 0x00-0x0F / 0xC0-0xDF / page regs.
+    dma: dma::Dma8237,
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -558,7 +561,7 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -656,7 +659,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
-            pci: pci_bridge, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), serial_rx,
+            pci: pci_bridge, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1151,6 +1154,11 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::IoOut(addr, data) => {
+                    // = ISA DMA controller (8237) ==========================================
+                    if dma::Dma8237::owns(addr) {
+                        for &b in data { self.dma.write(addr, b); }
+                        continue;
+                    }
                     // = CMOS/RTC index (0x70) / data (0x71) =================================
                     if addr == 0x70 { if let Some(&b) = data.first() { self.cmos.write_index(b); } continue; }
                     if addr == 0x71 { if let Some(&b) = data.first() { self.cmos.write_data(b); } continue; }
@@ -1221,9 +1229,15 @@ impl MicroVm {
                     if std::env::var("EASYEMU_HOTIO").is_ok() {
                         static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if n % 200000 == 0 {
+                        if n % 400000 == 0 {
                             tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
                         }
+                    }
+                    // = ISA DMA controller (8237) read =====================================
+                    if dma::Dma8237::owns(addr) {
+                        let v = self.dma.read(addr);
+                        for b in data.iter_mut() { *b = v; }
+                        continue;
                     }
                     // = CMOS/RTC data read (0x71) ==========================================
                     if addr == 0x71 {
