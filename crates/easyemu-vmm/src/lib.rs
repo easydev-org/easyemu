@@ -1499,6 +1499,7 @@ impl MicroVm {
                     // settings ... corrected configuration" and then STALLED at ~0.2s — the corrected
                     // MTRR reprogram on SMP needs every CPU to agree. Setting the same MTRRdefType (and
                     // related boot MSRs) on the APs removes the inconsistency.
+                    if std::env::var("EASYEMU_AP_NO_MTRR").is_err() {
                     use kvm_bindings::{kvm_msr_entry, Msrs};
                     let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
                     let msr_entries = [
@@ -1508,13 +1509,10 @@ impl MicroVm {
                         e(0x1a0, 1),                  // MISC_ENABLE: fast-string
                         e(0x6e0, 0),                  // TSC_DEADLINE cleared (matches BSP)
                     ];
-                    // NOTE: do NOT set APICBASE here. MEASURED: enabling the AP LAPIC (APICBASE bit11)
-                    // from the host before the BSP's INIT/SIPI makes the AP execute at the firmware reset
-                    // vector -> triple fault ("AP shutdown"). The kernel enables the AP's LAPIC itself
-                    // during AP bring-up; only the MTRR/TSC-deadline boot MSRs need to match the BSP.
                     if let Ok(mut msrs) = Msrs::new(msr_entries.len()) {
                         for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(msr_entries.iter()) { *slot = *ent; }
                         let _ = ap_vcpu.set_msrs(&msrs);
+                    }
                     }
                     // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
                     // KVM_MP_STATE_UNINITIALIZED and KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI
