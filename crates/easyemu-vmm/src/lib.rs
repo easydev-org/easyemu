@@ -153,7 +153,10 @@ impl MicroVm {
                 cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
                 // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
                 cap.args[0] = 0b11;
-                let _ = vm.enable_cap(&cap); // ignore if the host lacks it (older kernel)
+                match vm.enable_cap(&cap) {
+                    Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
+                    Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+                }
                 let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
                 cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
                 cap2.args[0] = 1;
@@ -447,6 +450,23 @@ impl MicroVm {
         } // end !raw_cpuid
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
+        // = INITIALIZE FPU / XSAVE / XCRS LIKE QEMU DOES ====================================
+        // MEASURED (ioctl dump): qemu issues KVM_SET_XSAVE twice before RUN and we never do. A vCPU
+        // whose XSAVE/XCR0 is unset can fault the guest's early FPU/AVX init. We round-trip the reset
+        // state and set XCR0 to the architectural x87|SSE|AVX set the CPUID advertises, so FPU init
+        // never faults.
+        {
+            if let Ok(xsave) = vcpu.get_xsave() {
+                let _ = unsafe { vcpu.set_xsave(&xsave) };
+            }
+            if let Ok(mut xcrs) = vcpu.get_xcrs() {
+                // XCR0 bit0 x87 | bit1 SSE | bit2 AVX (the kernel enables more from CPUID later).
+                if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) {
+                    xcr0.value = 0x7; // x87 | SSE | AVX
+                }
+                let _ = vcpu.set_xcrs(&xcrs);
+            }
+        }
         self.setup_long_mode(&vcpu, KERNEL_LOAD_ADDR + 0x200)?;
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
