@@ -19,6 +19,7 @@ pub mod acpi;
 pub mod mptable;
 pub mod ahci;
 pub mod nvme;
+pub mod cmos;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod pci;
@@ -126,6 +127,8 @@ pub struct MicroVm {
     _fw_memory: Option<Arc<GuestMemoryMmap>>,
     /// QEMU fw_cfg (firmware config) for the pc/UEFI machine; None for microvm.
     fw_cfg: Option<fw_cfg::FwCfg>,
+    /// CMOS/RTC at 0x70/0x71 (memory-size regs that UEFI/SeaBIOS read at boot).
+    cmos: cmos::Cmos,
     serial: Option<std::fs::File>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -555,7 +558,7 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -653,7 +656,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
-            pci: pci_bridge, fw_cfg: Some(fwc), serial_rx,
+            pci: pci_bridge, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1148,6 +1151,9 @@ impl MicroVm {
                     }
                 }
                 VcpuExit::IoOut(addr, data) => {
+                    // = CMOS/RTC index (0x70) / data (0x71) =================================
+                    if addr == 0x70 { if let Some(&b) = data.first() { self.cmos.write_index(b); } continue; }
+                    if addr == 0x71 { if let Some(&b) = data.first() { self.cmos.write_data(b); } continue; }
                     // = fw_cfg selector port (0x510): big-endian 16-bit key ==================
                     if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
                         let mut v = 0u16;
@@ -1212,6 +1218,19 @@ impl MicroVm {
                     for b in data.iter_mut() { *b = v; }
                 }
                 VcpuExit::IoIn(addr, data) => {
+                    if std::env::var("EASYEMU_HOTIO").is_ok() {
+                        static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n % 200000 == 0 {
+                            tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
+                        }
+                    }
+                    // = CMOS/RTC data read (0x71) ==========================================
+                    if addr == 0x71 {
+                        let v = self.cmos.read_data();
+                        for b in data.iter_mut() { *b = v; }
+                        continue;
+                    }
                     // = fw_cfg data port (0x511): next byte of the selected item ============
                     if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
                         for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
@@ -1467,7 +1486,7 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
     //  - PCI config (0xCF8/0xCFC/0xCF9): qemu microvm with pcie=off has no PCI bus; reading them as
     //    0xFF is exactly what the reference does. FreeBSD probes them and correctly finds no device.
     //  - 0x80 (POST/delay), 0x92 (A20), 0x70/0x71 (CMOS index/data), 0x61 (speaker, handled by KVM PIT).
-    const KNOWN_ABSENT: &[u16] = &[0xCF8, 0xCFC, 0xCFD, 0xCFE, 0xCFF, 0xCF9, 0x80, 0x92, 0x70, 0x71, 0x61];
+    const KNOWN_ABSENT: &[u16] = &[0xCF8, 0xCFC, 0xCFD, 0xCFE, 0xCFF, 0xCF9, 0x80, 0x92, 0x61];
     if KNOWN_ABSENT.contains(&port) {
         return;
     }
