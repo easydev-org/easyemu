@@ -42,7 +42,6 @@ const IIR_NO_INT_NOFIFO: u8 = 0x01;
 const MCR_LOOP: u8 = 0x10;
 
 /// The UART's programming model state that a driver can read back.
-#[derive(Default)]
 pub struct Uart8250 {
     ier: u8,
     fcr: u8,
@@ -51,9 +50,26 @@ pub struct Uart8250 {
     scr: u8,
     dll: u8,
     dlm: u8,
-    /// Number of bytes the driver has handed us on THR; lets us answer TEMT/THRE honestly.
-    /// (The console sink consumes them synchronously, so the transmitter is always "empty".)
     fifo_enabled: bool,
+}
+
+impl Default for Uart8250 {
+    /// The power-on/reset state, copied value-for-value from qemu hw/char/serial.c serial_reset():
+    /// IIR = UART_IIR_NO_INT (0x01, no FIFO), LSR = TEMT|THRE, MSR = DCD|DSR|CTS, MCR = OUT2 (0x04),
+    /// divisor = 0x0C (9600 baud). Matching the reference chip's reset state means a guest's probe
+    /// sees exactly what it would on qemu.
+    fn default() -> Self {
+        Uart8250 {
+            ier: 0,
+            fcr: 0,
+            lcr: 0,
+            mcr: 0x04, // UART_MCR_OUT2
+            scr: 0,
+            dll: 0x0C, // default divisor low byte (9600 baud)
+            dlm: 0,
+            fifo_enabled: false,
+        }
+    }
 }
 
 impl Uart8250 {
@@ -100,14 +116,13 @@ impl Uart8250 {
                 // Modem status: in loopback, reflect MCR. Otherwise report DCD|DSR|CTS asserted
                 // (a "connected" modem) so drivers that gate on CTS do not stall.
                 let v = if self.mcr & MCR_LOOP != 0 {
-                    // Loopback: DTR/RTS/OUT1/OUT2 -> DSR/CTS/RI/DCD
+                    // Loopback, copied exactly from qemu serial_ioport_read() case 6:
+                    //   ret = (mcr & 0x0c) << 4 | (mcr & 0x02) << 3 | (mcr & 0x01) << 5
                     let m = self.mcr;
-                    ((m & 0x02) << 3) // RTS -> CTS (5)
-                        | ((m & 0x01) << 4) // DTR -> DSR (6)
-                        | ((m & 0x04) << 4) // OUT1 -> RI (7)
-                        | ((m & 0x08) << 4) // OUT2 -> DCD (8)
+                    ((m & 0x0c) << 4) | ((m & 0x02) << 3) | ((m & 0x01) << 5)
                 } else {
-                    0xB0 // DCD|DSR|CTS
+                    // DCD|DSR|CTS asserted, matching qemu's serial_reset default MSR.
+                    0xB0
                 };
                 UartRead { value: v, is_rbr: false }
             }
@@ -255,6 +270,32 @@ mod tests {
         assert_ne!(v & 0x80, 0, "DCD");
         assert_ne!(v & 0x20, 0, "DSR");
         assert_ne!(v & 0x10, 0, "CTS");
+    }
+
+    #[test]
+    fn reset_state_matches_qemu_serial_reset() {
+        // Ground truth: qemu hw/char/serial.c serial_reset(). A probing driver reads these first.
+        let u = Uart8250::new();
+        assert_eq!(u.read(R_IIR_FCR, false).value, 0x01, "IIR = UART_IIR_NO_INT, no FIFO");
+        assert_eq!(u.read(R_LSR, false).value, 0x60, "LSR = TEMT|THRE");
+        assert_eq!(u.read(R_MSR, false).value, 0xB0, "MSR = DCD|DSR|CTS");
+        assert_eq!(u.read(R_MCR, false).value, 0x04, "MCR = OUT2");
+        assert_eq!(u.read(R_LCR, false).value, 0x00, "LCR = 0");
+        // DLAB to read the divisor latch: default divider 0x0C, so DLL=0x0C, DLM=0x00.
+        let mut u2 = Uart8250::new();
+        u2.write(R_LCR, LCR_DLAB);
+        assert_eq!(u2.read(R_RBR_THR_DLL, false).value, 0x0C, "DLL default 0x0C (9600 baud)");
+        assert_eq!(u2.read(R_IER_DLM, false).value, 0x00, "DLM default 0x00");
+    }
+
+    #[test]
+    fn loopback_msr_matches_qemu_bit_math() {
+        // qemu case 6 loopback: ret = (mcr&0x0c)<<4 | (mcr&0x02)<<3 | (mcr&0x01)<<5
+        let mut u = Uart8250::new();
+        u.write(R_MCR, MCR_LOOP | 0x0F); // loopback + all outputs set
+        let v = u.read(R_MSR, false).value;
+        let expect = ((0x0F_u8 & 0x0c) << 4) | ((0x0F_u8 & 0x02) << 3) | ((0x0F_u8 & 0x01) << 5);
+        assert_eq!(v, expect);
     }
 
     #[test]
