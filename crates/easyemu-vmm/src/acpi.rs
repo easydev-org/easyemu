@@ -101,14 +101,15 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     madt.extend_from_slice(&0u16.to_le_bytes()); // flags: conforming
     let madt_tbl = table(b"APIC", &oem_id, b"EASYEMAD", 1, &madt);
 
-    // ---- DSDT: one Device per virtio-mmio (the whole point) ----
+    // ---- DSDT: the PCI host bridge + one Device per virtio-mmio ----
     let mut dsdt_body = Vec::new();
-    if !mmio.is_empty() {
-        // Devices live under \_SB so Linux's PnP enumerates them.
+    if ecam.is_some() || !mmio.is_empty() {
+        // Devices live under \_SB so the OS/firmware PnP enumerates them.
         let mut inner = Vec::new();
-        // A PCI host bridge (\_SB.PCI0, PNP0A03) so Linux creates a PCI root bus. The _CRS describes
-        // bus number range 0..0 plus 32-bit MMIO and I/O windows. This is what "PCI: System does not
-        // support PCI" was missing - MCFG alone is not enough; a root bridge device is required.
+        // A PCI host bridge (\_SB.PCI0, PNP0A03) so the guest creates a PCI root bus and its firmware
+        // driver can obtain the bus I/O+MMIO windows from _CRS. This must be emitted whenever the
+        // machine HAS a PCI bus (ecam present), even with no virtio-mmio devices - the pc machine
+        // passes an empty mmio list but still needs PCI0, or PCI enumeration deadloops.
         if ecam.is_some() {
             inner.extend_from_slice(&aml_pci_host_bridge(ecam.as_ref().unwrap()));
         }

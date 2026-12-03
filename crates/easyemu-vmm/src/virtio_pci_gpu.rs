@@ -1,0 +1,216 @@
+//! A modern virtio-pci transport for virtio-gpu, wrapping the shared [`GpuCore`].
+//!
+//! WHY: the pc/UEFI machine exposes virtio-gpu over PCIe so OVMF's `VirtioGpuDxe` can bind it and
+//! produce a GOP framebuffer (then the OS's virtio-gpu DRM driver takes over). Layout is byte-for-byte
+//! the same modern transport as `virtio_pci_blk`: BAR0 holds CAP_COMMON_CFG / CAP_NOTIFY_CFG /
+//! CAP_ISR_CFG / CAP_DEVICE_CFG windows, with four PCI vendor capabilities in config space starting at
+//! 0x40. virtio-gpu has TWO virtqueues (controlq 0 + cursorq 1), so num_queues = 2.
+
+use vm_memory::GuestAddress;
+
+use crate::pci::{Bar, PciDevice};
+use crate::virtio_gpu::{Queue, GpuCore, QUEUE_MAX};
+use crate::GuestMem;
+
+// BAR0 layout (same silicon as the blk transport).
+const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
+const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
+const ISR_OFF: u64 = 0x2000;    // interrupt status (u8)
+const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-gpu config space
+const BAR0_SIZE: u64 = 0x4000;
+
+const NUM_QUEUES: u16 = 2;
+
+pub struct VirtioPciGpu {
+    core: GpuCore,
+    queue_select: u16,
+    gsi: u32,
+}
+
+impl VirtioPciGpu {
+    pub fn new(gsi: u32) -> Self {
+        VirtioPciGpu { core: GpuCore::new(), queue_select: 0, gsi }
+    }
+
+    /// The current framebuffer (BGRA, fb_w*fb_h*4), for a display backend.
+    pub fn framebuffer(&self) -> (&[u8], u32, u32) {
+        self.core.framebuffer()
+    }
+
+    fn u16_at(data: &[u8]) -> u16 { u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)]) }
+    fn u32_at(data: &[u8]) -> u32 {
+        u32::from_le_bytes([data[0], *data.get(1).unwrap_or(&0), *data.get(2).unwrap_or(&0), *data.get(3).unwrap_or(&0)])
+    }
+
+    fn read_common(&self, off: u64, data: &mut [u8]) {
+        let q = self.core.queues[(self.queue_select as usize).min(1)];
+        let val: u32 = match off {
+            0x00 => self.core.device_features_sel,
+            0x04 => self.core.device_features(self.core.device_features_sel),
+            0x08 => self.core.driver_features_sel,
+            0x0c => if self.core.driver_features_sel == 0 {
+                (self.core.driver_features & 0xffff_ffff) as u32
+            } else {
+                (self.core.driver_features >> 32) as u32
+            },
+            0x0e => 0, // msix_config
+            0x10 | 0x11 => NUM_QUEUES as u32,
+            0x14 => self.core.status as u32,
+            0x15 => self.core.config_generation as u32,
+            0x16 | 0x17 => self.queue_select as u32,
+            0x18 | 0x19 => q.num,
+            0x1a | 0x1b => 0,
+            0x1c | 0x1d => q.ready as u32,
+            0x1e | 0x1f => 0, // notify_off
+            0x20 => (q.desc & 0xFFFF_FFFF) as u32,
+            0x24 => (q.desc >> 32) as u32,
+            0x28 => (q.avail & 0xFFFF_FFFF) as u32,
+            0x2c => (q.avail >> 32) as u32,
+            0x30 => (q.used & 0xFFFF_FFFF) as u32,
+            0x34 => (q.used >> 32) as u32,
+            _ => 0,
+        };
+        let bytes = val.to_le_bytes();
+        for (k, b) in data.iter_mut().enumerate() { *b = bytes.get(k).copied().unwrap_or(0); }
+    }
+
+    fn write_common(&mut self, off: u64, data: &[u8]) {
+        match off {
+            0x00 => self.core.device_features_sel = Self::u32_at(data),
+            0x08 => self.core.driver_features_sel = Self::u32_at(data),
+            0x0c => self.core.set_driver_features(self.core.driver_features_sel, Self::u32_at(data)),
+            0x14 => {
+                let v = data[0];
+                self.core.set_status(v as u32);
+            }
+            0x16 | 0x17 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
+            0x18 | 0x19 => {
+                // queue_size is read-only after the device is set up per spec, but drivers do write
+                // the (<= max) desired size; honor a sane value.
+                let n = Self::u16_at(data);
+                self.core.queues[(self.queue_select as usize).min(1)].num = (n as u32).min(QUEUE_MAX);
+            }
+            0x1c | 0x1d => {
+                let qi = (self.queue_select as usize).min(1);
+                let en = Self::u16_at(data) != 0;
+                if en { self.core.queues[qi].ready = true; } else { self.core.queues[qi] = Queue::default(); }
+            }
+            0x20 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
+            0x24 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            0x28 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.avail = (q.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
+            0x2c => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.avail = (q.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            0x30 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.used = (q.used & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
+            0x34 => { let q = &mut self.core.queues[(self.queue_select as usize).min(1)]; q.used = (q.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            _ => {}
+        }
+    }
+}
+
+impl PciDevice for VirtioPciGpu {
+    fn vendor_id(&self) -> u16 { 0x1AF4 }
+    fn device_id(&self) -> u16 { 0x1050 } // virtio-gpu modern (0x1040 + 0x10)
+    fn class(&self) -> (u8, u8, u8) { (0x03, 0x80, 0x00) } // display, other
+    fn bars(&self) -> Vec<Bar> { vec![Bar::mem(BAR0_SIZE)] }
+
+    fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
+        match offset {
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => { self.read_common(o - COMMON_OFF, data); return; }
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => { for b in data.iter_mut() { *b = 0; } return; }
+            o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
+                if !data.is_empty() {
+                    data[0] = self.core.interrupt_status as u8;
+                    self.core.interrupt_status = 0;
+                    for b in data.iter_mut().skip(1) { *b = 0; }
+                }
+                return;
+            }
+            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
+                let cfg = self.core.config_bytes();
+                let i = (o - DEVICE_CFG_OFF) as usize;
+                for (k, b) in data.iter_mut().enumerate() { *b = cfg.get(i + k).copied().unwrap_or(0); }
+                return;
+            }
+            _ => {}
+        }
+        for b in data.iter_mut() { *b = 0; }
+    }
+
+    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+        match offset {
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => self.write_common(o - COMMON_OFF, data),
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+                // Queue notify: the written u16 value is the virtqueue index.
+                let idx = Self::u16_at(data) as u32;
+                self.core.notify(idx, mem);
+            }
+            o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
+                let coff = o - DEVICE_CFG_OFF;
+                if coff == 4 { // events_clear
+                    if let Some(&b) = data.first() { self.core.clear_events(b as u32); }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
+            let mut c = vec![0u8; 16];
+            c[0] = 0x09; // PCI_CAP_ID_VNDR
+            c[1] = next;
+            c[2] = 16;
+            c[3] = cfg_type;
+            c[4] = 0; // BAR 0
+            c[8..12].copy_from_slice(&off.to_le_bytes());
+            c[12..16].copy_from_slice(&len.to_le_bytes());
+            c
+        };
+        let mut caps = Vec::new();
+        caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, 0x50));
+        {
+            let mut c = cap(2, NOTIFY_OFF as u32, 0x100, 0x60);
+            c[2] = 20;
+            c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier
+            caps.extend_from_slice(&c);
+        }
+        let isr_at = 0x50 + 20; // 0x64
+        let dev_at = isr_at + 16; // 0x74
+        let notify_next_pos = 0x50 - 0x40 + 1;
+        caps[notify_next_pos] = isr_at as u8;
+        caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, dev_at as u8));
+        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
+        Some(caps)
+    }
+
+    fn gsi(&self) -> Option<u32> { Some(self.gsi) }
+    fn irq_actions(&mut self) -> (bool, bool) {
+        let assert = self.core.irq_pending && !self.core.deassert;
+        let deassert = std::mem::take(&mut self.core.deassert);
+        if deassert { self.core.irq_pending = false; }
+        (assert, deassert)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pci::PciBridge;
+
+    #[test]
+    fn ids_and_caps() {
+        let mut br = PciBridge::new();
+        br.add(0, 5, 0, Box::new(VirtioPciGpu::new(16)));
+        let id = br.read_config(0, 5, 0, 0x00, 4);
+        assert_eq!(id & 0xffff, 0x1AF4);
+        assert_eq!((id >> 16) & 0xffff, 0x1050, "virtio-gpu modern");
+        // class = display(0x03), subclass other(0x80)
+        let cls = br.read_config(0, 5, 0, 0x0a, 2);
+        assert_eq!(cls & 0xff, 0x80, "subclass");
+        assert_eq!((cls >> 8) & 0xff, 0x03, "class display");
+        // cap pointer + first cap type COMMON
+        assert_eq!(br.read_config(0, 5, 0, 0x34, 1) & 0xff, 0x40);
+        let c0 = br.read_config(0, 5, 0, 0x40, 4);
+        assert_eq!(c0 & 0xff, 0x09);
+        assert_eq!((c0 >> 24) & 0xff, 1, "COMMON_CFG");
+    }
+}

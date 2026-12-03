@@ -38,6 +38,61 @@ impl Bar {
     pub fn io(size: u64) -> Bar { Bar { base: 0, size, is_io: true, is_64: false, probe: false } }
 }
 
+/// The ICH9 LPC (ISA bridge) at bus 0, device 0x1f, function 0. MEASURED with a reference qemu q35
+/// trace: OVMF's AcpiTimerLib finds its PM base through this function's config space - it polls
+/// ICH9_LPC_ACPI_CTRL (0x44) for ACPI_EN and reads ICH9_LPC_PMBASE (0x40) for the PM I/O base. With
+/// the slot absent (all-ones) OVMF cannot locate the PM timer and deadloops. We expose device 0x2918,
+/// PMBASE=0x600 (so the PM timer at PMBASE+8 = 0x608 matches our PM timer model) and ACPI_EN set.
+pub struct LpcBridge {
+    /// ICH9_LPC_PMBASE (0x40): bits 15:7 are the PM I/O base; bit 0 = RTE.
+    pmbase: u32,
+    /// ICH9_LPC_ACPI_CTRL (0x44): bit 7 = ACPI_EN, bits 2:0 = SCI IRQ select.
+    acpi_ctrl: u8,
+}
+impl LpcBridge {
+    pub fn new() -> Self { LpcBridge { pmbase: 0x0601, acpi_ctrl: 0x80 } }
+}
+impl PciDevice for LpcBridge {
+    fn vendor_id(&self) -> u16 { 0x8086 }
+    fn device_id(&self) -> u16 { 0x2918 } // ICH9 LPC
+    fn class(&self) -> (u8, u8, u8) { (0x06, 0x01, 0x00) } // bridge / ISA
+    fn bars(&self) -> Vec<Bar> { Vec::new() }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0; } }
+    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
+    fn config_read(&self, off: u8) -> Option<u8> {
+        match off {
+            0x40..=0x43 => Some((self.pmbase >> ((off - 0x40) * 8)) as u8),
+            0x44 => Some(self.acpi_ctrl),
+            _ => None,
+        }
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        match off {
+            0x40..=0x43 => {
+                let shift = (off - 0x40) * 8;
+                self.pmbase = (self.pmbase & !(0xffu32 << shift)) | ((val as u32) << shift);
+            }
+            0x44 => self.acpi_ctrl = val,
+            _ => {}
+        }
+    }
+}
+
+/// A PCI host bridge function at bus 0, device 0, function 0. MEASURED: OVMF's PCI enumeration
+/// stops at 0:00.0 if it reads all-ones there (it concludes there is no PCI bus); q35 exposes a
+/// host bridge at that slot, so we do too. It is a class-0x06 (bridge) / subclass-0x00 (host) device
+/// with no BARs (config space only).
+pub struct HostBridge;
+impl PciDevice for HostBridge {
+    fn vendor_id(&self) -> u16 { 0x8086 }
+    fn device_id(&self) -> u16 { 0x29C0 } // qemu q35 (Intel 82G33/Q35) host bridge id
+    fn class(&self) -> (u8, u8, u8) { (0x06, 0x00, 0x00) } // bridge / host
+    fn header_type(&self) -> u8 { 0x00 }
+    fn bars(&self) -> Vec<Bar> { Vec::new() }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0; } }
+    fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
+}
+
 /// A PCI function attached to the bridge.
 pub trait PciDevice {
     fn vendor_id(&self) -> u16;
@@ -50,6 +105,12 @@ pub trait PciDevice {
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]);
     /// Write `data` to the function's MMIO BAR region `bar` at `offset`.
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &crate::GuestMem);
+    /// Optional raw byte of configuration space at `off` (0x00..0xFF) beyond the standard type-0
+    /// header fields the bridge synthesizes. Used by chipset functions (e.g. the LPC bridge's PMBASE
+    /// register at 0x40) whose registers live in config space but are not vendor capabilities.
+    fn config_read(&self, _off: u8) -> Option<u8> { None }
+    /// Write a device-specific config byte (paired with `config_read`).
+    fn config_write(&mut self, _off: u8, _val: u8) {}
     /// The IRQ line (GSI) this function asserts, if any.
     fn gsi(&self) -> Option<u32> { None }
     /// Called by the loop to drive IRQs; returns (assert, deassert) work for the machine.
@@ -120,6 +181,14 @@ impl PciBridge {
 
     /// One byte of type-0 config space for a function.
     fn config_byte(&self, slot: &Slot, off: u8) -> u8 {
+        // Device-specific config bytes (e.g. the LPC bridge's PMBASE at 0x40) take precedence for
+        // offsets beyond the standard header. They never overlap vendor caps (those devices don't
+        // also set config_read).
+        if off >= 0x40 {
+            if let Some(b) = slot.dev_obj.config_read(off) {
+                return b;
+            }
+        }
         // Vendor capability chain, if any, lives at 0x40.. (served below).
         let caps = slot.dev_obj.config_caps();
         // Standard type-0 header fields.
@@ -229,6 +298,18 @@ impl PciBridge {
             return;
         }
         // Command register (0x04/0x05): ignore (no decode gating). Interrupt line (0x3c): ignore.
+        // Device-specific config bytes (e.g. LPC PMBASE) at 0x40..: deliver to the device.
+        if reg >= 0x40 {
+            let bytes = val.to_le_bytes();
+            let mut handled = false;
+            for (i, &b) in bytes.iter().enumerate().take(len.min(4)) {
+                if let Some(_) = slot.dev_obj.config_read(reg.wrapping_add(i as u8)) {
+                    slot.dev_obj.config_write(reg.wrapping_add(i as u8), b);
+                    handled = true;
+                }
+            }
+            if handled { return; }
+        }
         // Capability writes and other bytes: ignored (read-only model for this milestone).
         tracing::debug!(reg = format!("{:#x}", reg), val = format!("{:#x}", val), "pci cfg write (ignored)");
     }
@@ -336,5 +417,35 @@ mod cap_tests {
         br.add(0, 2, 0, Box::new(dev));
         // 1-byte read at 0x40 must be 0x09 (PCI_CAP_ID_VNDR).
         assert_eq!(br.read_config(0, 2, 0, 0x40, 1) & 0xff, 0x09, "cap id at 0x40");
+    }
+}
+
+#[cfg(test)]
+mod hostbridge_tests {
+    use super::*;
+    #[test]
+    fn host_bridge_present_at_0_0_0() {
+        let mut br = PciBridge::new();
+        br.add(0, 0, 0, Box::new(HostBridge));
+        let id = br.read_config(0, 0, 0, 0x00, 4);
+        assert_eq!(id, 0x29C0_8086, "vendor 8086 device 29c0");
+        let cls = br.read_config(0, 0, 0, 0x09, 3);
+        assert_eq!((cls >> 16) & 0xff, 0x06, "class bridge");
+    }
+}
+
+#[cfg(test)]
+mod read_width_tests {
+    use super::*;
+    #[test]
+    fn host_bridge_word_read_at_2_is_device_id() {
+        let mut br = PciBridge::new();
+        br.add(0, 0, 0, Box::new(HostBridge));
+        // 16-bit read at 0x2 should be 0x29c0 (device id).
+        assert_eq!(br.read_config(0, 0, 0, 0x02, 2) & 0xffff, 0x29c0);
+        // 16-bit read at 0x0 = vendor 0x8086.
+        assert_eq!(br.read_config(0, 0, 0, 0x00, 2) & 0xffff, 0x8086);
+        // 4-byte at 0 = 0x29c08086.
+        assert_eq!(br.read_config(0, 0, 0, 0x00, 4), 0x29c0_8086);
     }
 }

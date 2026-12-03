@@ -25,6 +25,7 @@ pub mod firmware;
 pub mod fw_cfg;
 pub mod pci;
 pub mod virtio_pci_blk;
+pub mod virtio_pci_gpu;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
 
@@ -82,6 +83,8 @@ const VIRTIO_GPU_GSI: u32 = 14;
 const PCI_ECAM_ADDR: u64 = 0xB000_0000;
 const PCI_ECAM_SIZE: u64 = 0x0100_0000; // 16 MiB (16 buses' worth; we use bus 0)
 const PCI_BLK_GSI: u32 = 15;
+/// IRQ line for the pc machine's virtio-gpu (PCI function) so the firmware/OS sees its completion.
+const PCI_GPU_GSI: u32 = 16;
 const IOAPIC_GSI_BASE: u32 = 0;
 
 // control-register / EFER bits for long mode.
@@ -141,6 +144,9 @@ pub struct MicroVm {
     gpu: Option<VirtioGpuMmio>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
     pci: Option<pci::PciBridge>,
+    /// The ECAM (MMCONFIG) base address the machine advertises in MCFG, so the MMIO handler decodes
+    /// the same window the guest was told about (microvm: 0xB0000000, pc: 0xE0000000).
+    ecam_base: u64,
     /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
     serial_path_for_tick: Option<String>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
@@ -561,7 +567,7 @@ impl MicroVm {
                 Err(e) => tracing::warn!("could not open serial_in {path}: {e}"),
             }
         }
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial, blk, net, gpu: gpu_dev, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new() })
     }
@@ -621,11 +627,21 @@ impl MicroVm {
         // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
         const PC_ECAM_ADDR: u64 = 0xE000_0000; // 0xE0000000..0xE0FFFFFF (16 MiB), below firmware
         let mut br = pci::PciBridge::new();
+        // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
+        // first slot reads all-ones).
+        br.add(0, 0, 0, Box::new(pci::HostBridge));
+        // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
+        br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             let file = std::fs::OpenOptions::new().read(true).write(true).open(&d.path)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
                 .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
+        }
+        // virtio-gpu over PCIe (bus0/dev3): OVMF's VirtioGpuDxe binds it to give a GOP framebuffer,
+        // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
+        if config.display.is_some() {
+            br.add(0, 3, 0, Box::new(virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI)));
         }
         let pci_bridge = Some(br);
 
@@ -645,6 +661,7 @@ impl MicroVm {
         // fw_cfg: OVMF's boot inputs. e820: low 640K RAM, 1MiB..top-of-RAM as RAM, ACPI area reserved,
         // and the top-of-4GiB firmware region reserved.
         let mut fwc = fw_cfg::FwCfg::new();
+        fwc.set_ram_size(mem_size);
         fwc.set_e820(&[
             (0, 0x9_FC00, 1),                                  // low RAM
             (0x9_FC00, 0x400, 2),                              // EBDA/BIOS reserved
@@ -676,7 +693,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None,
-            pci: pci_bridge, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -989,14 +1006,21 @@ impl MicroVm {
             };
             // Timer tick on GSI0. Wait until systemd is up (guest IDT ready) before writing, so we
             // never inject IRQ0 into an unready guest; then tick ~1kHz so the timer wheel advances.
+            // For the UEFI/pc machine there is no systemd console text to wait for (OVMF doesn't write
+            // our serial log), but the firmware DOES use the PIT/IRQ0 for delays and its event loop,
+            // so tick right away.
+            let uefi_tick = self.kernel_format == KernelFormat::Uefi;
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                 std::thread::spawn(move || {
-                    loop {
-                        if let Ok(t) = std::fs::read_to_string(&cpath) {
-                            if t.contains("Coldplug") || t.contains("Reached target") { break; }
+                    if !uefi_tick {
+                        loop {
+                            if let Ok(t) = std::fs::read_to_string(&cpath) {
+                                if t.contains("Coldplug") || t.contains("Reached target") { break; }
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(50));
                         }
-                        std::thread::sleep(std::time::Duration::from_millis(50));
                     }
+                    let _ = &cpath;
                     loop {
                         let _ = tickfd.write(1);
                         std::thread::sleep(std::time::Duration::from_micros(1000));
@@ -1078,6 +1102,7 @@ impl MicroVm {
             let raw = vcpu.as_raw_fd();
             let dupfd = unsafe { libc::dup(raw) };
             if dupfd >= 0 {
+                tracing::info!("RIP WATCHDOG armed (dup ok)");
                 std::thread::spawn(move || {
                     let fd = unsafe { OwnedFd::from_raw_fd(dupfd) };
                     for i in 0..8 {
@@ -1179,6 +1204,8 @@ impl MicroVm {
                         }
                         continue;
                     }
+                    // = Port 0x92 (A20 / fast reset): accept silently ======================
+                    if addr == 0x92 { continue; }
                     // = ISA DMA controller (8237) ==========================================
                     if dma::Dma8237::owns(addr) {
                         for &b in data { self.dma.write(addr, b); }
@@ -1193,12 +1220,37 @@ impl MicroVm {
                         let mut v = 0u16;
                         for (i, &b) in data.iter().take(2).enumerate() { v |= (b as u16) << (8 * i); }
                         self.fw_cfg.as_mut().unwrap().write_selector(v);
+                        if std::env::var("EASYEMU_FWCFG").is_ok() {
+                            tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
+                        }
                         continue;
                     }
-                    if addr == fw_cfg::DMA_PORT && self.fw_cfg.is_some() {
-                        let mut v = 0u64;
-                        for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
-                        self.fw_cfg.as_mut().unwrap().write_dma(v);
+                    // = fw_cfg DMA address register (0x514..0x51b) =========================
+                    // Firmware writes the HIGH dword to 0x514, then the LOW dword to 0x518, which
+                    // triggers the transfer. Support the split (two 4-byte) and single 8-byte forms.
+                    if self.fw_cfg.is_some()
+                        && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+                    {
+                        if std::env::var("EASYEMU_FWCFG").is_ok() {
+                            tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "fw_cfg DMA WR");
+                        }
+                        if data.len() >= 8 && addr == fw_cfg::DMA_PORT {
+                            let mut v = 0u64;
+                            for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
+                            let fa = self.fw_cfg.as_mut().unwrap();
+                            fa.write_dma(v);
+                            fa.dma_transfer(&self.memory);
+                        } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
+                            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            if std::env::var("EASYEMU_FWCFG").is_ok() { tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)"); }
+                            self.fw_cfg.as_mut().unwrap().set_dma_high(v);
+                        } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
+                            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            if std::env::var("EASYEMU_FWCFG").is_ok() { tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)"); }
+                            let fa = self.fw_cfg.as_mut().unwrap();
+                            fa.set_dma_low(v);
+                            fa.dma_transfer(&self.memory);
+                        }
                         continue;
                     }
                     // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
@@ -1295,6 +1347,21 @@ impl MicroVm {
                     // = fw_cfg data port (0x511): next byte of the selected item ============
                     if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
                         for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
+                        if std::env::var("EASYEMU_FWCFG").is_ok() {
+                            let (k, off) = { let f = self.fw_cfg.as_ref().unwrap(); (f.cur_key(), f.cur_offset()) };
+                            tracing::info!(key = format!("{:#x}", k), off, len = data.len(), "fw_cfg data RD");
+                        }
+                        continue;
+                    }
+                    // = fw_cfg DMA signature read (0x514..0x51b): "QEMU CFG" ================
+                    if self.fw_cfg.is_some()
+                        && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+                    {
+                        let rel = (addr - fw_cfg::DMA_PORT) as usize;
+                        let sig = fw_cfg::DMA_SIGNATURE.to_be_bytes(); // bytes as laid out in memory
+                        for (k, b) in data.iter_mut().enumerate() {
+                            *b = sig.get(rel + k).copied().unwrap_or(0);
+                        }
                         continue;
                     }
                     // = PCI legacy config data read (0xCFC..0xCFF) ==========================
@@ -1302,6 +1369,10 @@ impl MicroVm {
                         if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
                             let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
                             let v = if en { br.read_config(bus, dev, func, reg, data.len()) } else { 0xFFFF_FFFF };
+                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                                tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", reg),
+                                    val = format!("{:#x}", v), "CFC RD");
+                            }
                             for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
                             continue;
                         }
@@ -1330,9 +1401,9 @@ impl MicroVm {
                 }
                 VcpuExit::MmioRead(addr, data) => {
                     // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
-                    if addr >= PCI_ECAM_ADDR && addr < PCI_ECAM_ADDR + PCI_ECAM_SIZE {
+                    if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
                         if let Some(br) = self.pci.as_mut() {
-                            let o = addr - PCI_ECAM_ADDR;
+                            let o = addr - self.ecam_base;
                             let bus = ((o >> 20) & 0xff) as u8;
                             let dev = ((o >> 15) & 0x1f) as u8;
                             let func = ((o >> 12) & 0x7) as u8;
@@ -1383,9 +1454,9 @@ impl MicroVm {
                 }
                 VcpuExit::MmioWrite(addr, data) => {
                     // = PCI ECAM window write =============================================
-                    if addr >= PCI_ECAM_ADDR && addr < PCI_ECAM_ADDR + PCI_ECAM_SIZE {
+                    if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
                         if let Some(br) = self.pci.as_mut() {
-                            let o = addr - PCI_ECAM_ADDR;
+                            let o = addr - self.ecam_base;
                             let bus = ((o >> 20) & 0xff) as u8;
                             let dev = ((o >> 15) & 0x1f) as u8;
                             let func = ((o >> 12) & 0x7) as u8;
@@ -1517,19 +1588,20 @@ impl MicroVm {
                 }
             }
             if let Some(gpu) = self.gpu.as_mut() {
-                if std::mem::take(&mut gpu.deassert) {
+                if std::mem::take(&mut gpu.core.deassert) {
                     let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, false);
-                } else if gpu.irq_pending {
+                } else if gpu.core.irq_pending {
                     let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, true);
                 }
             }
             if let Some(br) = self.pci.as_mut() {
                 for slot in br.slots.iter_mut() {
                     let (assert, deassert) = slot.dev_obj.irq_actions();
+                    let gsi = slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI);
                     if deassert {
-                        let _ = self.vm.set_irq_line(PCI_BLK_GSI, false);
+                        let _ = self.vm.set_irq_line(gsi, false);
                     } else if assert {
-                        let _ = self.vm.set_irq_line(PCI_BLK_GSI, true);
+                        let _ = self.vm.set_irq_line(gsi, true);
                     }
                 }
             }
