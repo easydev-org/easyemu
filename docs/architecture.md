@@ -502,3 +502,31 @@ lines≈468-579  vmuser session_open ×4  unit=desktop res=success ×2  serial-g
 与 BSP 不完全等价,单写该 MSR 反而破坏。要真正修需让 AP 的 `MISC_ENABLE`/`early_init_intel` 路径与 BSP 完全
 一致(可能需在 AP 首个 KVM_RUN 后、而非事前,写 MISC_ENABLE),或让 guest 不对 AP 清 fast-string。这是明确的
 下一步(在 AP 运行后再补 MSR),而非不可解。
+
+### 符号级定位剩余卡点(2026-12,BSP RIP 采样)
+在 committed 状态(feature-0x70 WARN 已修)下,用 dup'd fd 反复采样 BSP RIP,2-vCPU split 停住时
+BSP 在一小组函数间循环:
+```
+__ioapic_write_entry / native_io_apic_read  (0x81257e0f/0x81257e2c/0x81259d5a)
+vm_notify (virtio_mmio 队列 notify)          (0x819d9941)
+io_serial_in                                 (0x81a0fb7f)
+```
+即 BSP 在**编程 IOAPIC0 + 踢 virtio 队列 + 写串口**之间循环,不是单一 spinlock 死锁。AP 则把内核启动
+log 打印出来后停在同一 io_serial_in。
+
+### 已确认的现象矩阵(同一 committed 构建)
+| cmdline | 结果 |
+|---|---|
+| 1 vCPU | 到 login |
+| 2 vCPU `maxcpus=1`(AP 创建但 guest 离线) | **到 login(login=9)** |
+| 2 vCPU `isolcpus=1`(AP 在线但调度器不用) | **到 login(login=11)** |
+| 2 vCPU 正常(AP 在线且被调度) | 停在 systemd `bpf-restrict-fs` 之后(295 行,无 watchdog 超时) |
+
+关键:AP **已能服务 IPI**(不再有 `Watchdog remote CPU 1 read timed out`),也不再刷 do_clear WARN;
+但 AP 一旦被调度做 systemd 首阶段工作,整机即在 `bpf-restrict-fs`→`Queued start job` 的 0.1s 窗口停住
+(qemu 同窗口正常)。这是 **AP 参与用户态调度时的并发缺陷**,非 AP 初始化/WARN/IOAPIC 模拟。
+
+### 尝试并排除(本轮)
+- 用户态 IOAPIC0 模拟(含/不含 GSI0 tick、masked-default RTE):**均使启动回退到 267 行**——KVM
+  split-irqchip 内部仍处理 IOAPIC0,外部 trap/模拟反而破坏 → 排除。
+- `console=tty0`(不走串口):仍停在同处 → 非串口锁竞争。
