@@ -2464,6 +2464,13 @@ impl MicroVm {
         // for GSI2: read its vector/dest and inject via KVM_SIGNAL_MSI ~1kHz, matching the in-kernel
         // PIT's rate. This is our userspace stand-in for qemu's userspace i8254 in split mode.
         if self.split_irqchip {
+            if std::env::var("EASYEMU_IOAPIC0_DBG").is_ok() {
+                static LAST: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
+                let g = self.ioapic0.programmed_gsis();
+                if let Ok(mut l) = LAST.lock() {
+                    if *l != g { tracing::info!(programmed = ?g, "IOAPIC0 RTEs"); *l = g; }
+                }
+            }
             if self.split_last_tick.elapsed().as_micros() >= 1000 {
                 self.split_last_tick = std::time::Instant::now();
                 // IRQ0 is routed to GSI 2 in our MADT (ISO override).

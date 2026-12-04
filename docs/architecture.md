@@ -701,3 +701,18 @@ MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PI
 - 缺:完整的 userspace **i8254 PIT + i8259 PIC + IOAPIC0 全 RTE 投递 + EOI(电平 deassert)**。
   qemu 的 microvm 在 split 下拥有这可工作的整套;我们目前只做了 IOAPIC0 MMIO 存储 + GSI2 注入。
 - 已验证无回归:102 测试通过;Arch i3 microvm(默认 full 模式)仍到登录。
+
+### split 模式进一步排除(2026-12)
+- 读 qemu 源码确认:split 下 `kvm_init_irq_routing` 仍调用,但**我们 split 下 set_gsi_routing 返回 EINVAL**
+  (无 in-kernel irqchip)→ 跳过是正确的。`create_pit2` 在 split 下返回 ENOENT(必须有 userspace i8254)→ 也确认。
+- `KVM_SET_TSS_ADDR`:qemu microvm 不调用(仅 q35);Firecracker 用 0xfffbd000——非 microvm 必需。
+- 诊断显示:split 模式下**客机从不编程任何 IOAPIC0 RTE**(programmed_gsis 为空)→ 客机定时器完全走
+  **LAPIC tsc-deadline**(与 qemu 相同),不经过 userspace IOAPIC0。
+- 因此"实现 userspace i8254/PIC/IOAPIC"对本 stall **无帮助**——客机不用它们。真正差异仍在**LAPIC 定时器投递**。
+
+### 最终结论(本轮)
+同一 kernel+disk:vCPU/LAPIC/IOAPIC 状态与 qemu **完全一致**(CR4/EFER/LVTT/timer count/TPR/ISR/IRR);
+qemu full-irqchip 也停、仅 split 到 login;easyemu split 也停且客机不用 IOAPIC0。所有可从 userspace 配置的项
+(MTRR/FPU/LINT/TSC/CPUID/kvmclock/split/PIT/UART/clocksource/nohz/路由)均已对齐或排除。**剩差异在 KVM 内核对
+halted vCPU 的 LAPIC 一次性/TSC-deadline 定时器唤醒**,疑似与**嵌套 KVM** 相关——需要裸机 KVM 复验或 KVM 内核侧
+插桩才能定位,超出 userspace 配置可控范围。Linux appliance / FreeBSD rc / NetBSD init 均卡在此(LAPIC 唤醒)之后。

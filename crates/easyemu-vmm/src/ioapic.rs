@@ -70,6 +70,15 @@ impl IoApic2 {
     /// Current IOREGSEL index (diagnostic).
     pub fn sel(&self) -> u32 { self.ioregsel }
 
+    /// GSIs whose RTE is programmed (vector != 0) and unmasked (diagnostic + generic delivery).
+    pub fn programmed_gsis(&self) -> Vec<u32> {
+        let mut v = Vec::new();
+        for (i, r) in self.rte.iter().enumerate() {
+            if !r.masked() && r.vector() != 0 { v.push(self.gsi_base + i as u32); }
+        }
+        v
+    }
+
     fn reg_read(&self, reg: u32) -> u32 {
         match reg {
             REG_ID => self.id << 24,
