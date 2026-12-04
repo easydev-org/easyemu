@@ -214,3 +214,41 @@ pub fn write_desc(mem: &GuestMemoryMmap, d: &Desc, buf: &[u8]) -> usize {
 }
 
 use vm_memory::Bytes as _;
+
+// = ZERO-PANIC FIXED-WIDTH READS ==========================================================
+//
+// A guest can hand a device a buffer shorter than a structure field expects. The old idiom
+// `u32::from_le_bytes(buf[off..off+4].try_into().unwrap())` PANICS if the buffer is short — and a
+// guest choosing a short descriptor is exactly the input that makes it. These helpers read a field at
+// a byte offset and return None if it does not fit, so a malformed request becomes a clean "ignore"
+// rather than a crash. They also read FIXED-SIZE ARRAYS without any slice-indexing panic even when the
+// bounds are obviously fine, removing the assertion entirely rather than trusting the author.
+pub fn le_u16(buf: &[u8], off: usize) -> Option<u16> {
+    buf.get(off..off + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+}
+pub fn le_u32(buf: &[u8], off: usize) -> Option<u32> {
+    buf.get(off..off + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+}
+pub fn le_u64(buf: &[u8], off: usize) -> Option<u64> {
+    buf.get(off..off + 8).map(|s| {
+        let mut a = [0u8; 8];
+        a.copy_from_slice(s);
+        u64::from_le_bytes(a)
+    })
+}
+
+#[cfg(test)]
+mod helper_tests {
+    use super::*;
+    #[test]
+    fn le_reads_are_bounds_checked() {
+        let b = [0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08];
+        assert_eq!(le_u16(&b, 0), Some(0x0201));
+        assert_eq!(le_u32(&b, 0), Some(0x04030201));
+        assert_eq!(le_u64(&b, 0), Some(0x0807060504030201));
+        // out of range -> None, never a panic
+        assert_eq!(le_u32(&b, 6), None);
+        assert_eq!(le_u64(&b, 1), None);
+        assert_eq!(le_u16(&[], 0), None);
+    }
+}

@@ -6,6 +6,7 @@
 //! CAP_ISR_CFG / CAP_DEVICE_CFG windows, with four PCI vendor capabilities in config space starting at
 //! 0x40. virtio-gpu has TWO virtqueues (controlq 0 + cursorq 1), so num_queues = 2.
 
+#![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use vm_memory::GuestAddress;
 
 use crate::pci::{Bar, PciDevice};

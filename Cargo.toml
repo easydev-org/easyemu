@@ -13,11 +13,34 @@ license = "Apache-2.0"
 repository = "https://github.com/easydev-org/easyemu"
 
 # Release: optimized, stripped, single-codegen-unit for a small self-contained binary.
+# Following Cloud Hypervisor: release does NOT set panic=abort (so the default unwind runs destructors
+# and flushes state), and panics are prevented at compile time by the `panic = "deny"` clippy lint
+# below — not caught at runtime.
 [profile.release]
 lto = true
 codegen-units = 1
 strip = true
-panic = "abort"
+
+# Code style: Cloud Hypervisor's lint policy. `panic = "deny"` forbids the panic! macro in this
+# workspace; combined with `undocumented_unsafe_blocks` and the correctness/style groups it keeps the
+# codebase panic-free by construction. `unwrap_used`/`expect_used` are `warn` for now (a large existing
+# backlog to pay down), so new code avoids them and `cargo clippy` shows the remainder.
+[workspace.lints.clippy]
+# The anti-panic core: no panic! in this workspace, and every unsafe block must state why it is sound.
+panic = "deny"
+undocumented_unsafe_blocks = "deny"
+# Style/backlog lints: visible under `cargo clippy` but not build-breaking yet (large existing
+# backlog to pay down incrementally). New code should avoid them.
+unwrap_used = "warn"
+expect_used = "warn"
+uninlined_format_args = "warn"
+manual_string_new = "warn"
+map_unwrap_or = "warn"
+if_not_else = "warn"
+redundant_else = "warn"
+
+[workspace.lints.rust]
+unreachable_pub = "warn"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }

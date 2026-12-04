@@ -344,6 +344,7 @@ impl VirtioBlkMmio {
         let fd = self.disk.as_raw_fd();
         // FALLOC_FL_KEEP_SIZE (0x01) | FALLOC_FL_PUNCH_HOLE (0x02)
         let mode = 0x01 | 0x02;
+        // SAFETY: `fd` is a valid open disk fd; fallocate takes no user pointer; result is checked.
         let rc = unsafe { libc::fallocate(fd, mode, off as libc::off_t, len as libc::off_t) };
         if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
     }
@@ -375,11 +376,14 @@ impl VirtioBlkMmio {
         // header: {type u32, reserved u32, sector u64}
         let mut hdr = [0u8; 16];
         mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
-        let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-        let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        // the last descriptor is the status byte
-        let status_desc = *chain.last().unwrap();
-        let data_descs = &chain[1..chain.len() - 1];
+        let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else { return 0 };
+        let Some(sector) = virtio_ring::le_u64(&hdr, 8) else { return 0 };
+        // the last descriptor is the status byte (chain.len() >= 2 checked above; use split_last so
+        // there is no unwrap to trust).
+        let Some((status_desc, data_descs)) = chain.split_last() else { return 0 };
+        let status_desc = *status_desc;
+        // between header (index 0) and status (last) are the data descriptors.
+        let data_descs = &data_descs[1..];
 
         let mut status: u8 = 0; // OK
         match req_type {
@@ -421,8 +425,8 @@ impl VirtioBlkMmio {
                         let base = d.addr + (i as u64) * 16;
                         let mut rec = [0u8; 16];
                         if mem.read_slice(&mut rec, GuestAddress(base)).is_err() { break; }
-                        let sec = u64::from_le_bytes(rec[0..8].try_into().unwrap());
-                        let num = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                        let Some(sec) = virtio_ring::le_u64(&rec, 0) else { break };
+                        let Some(num) = virtio_ring::le_u32(&rec, 8) else { break };
                         let _ = self.discard(sec * SECTOR, num as u64 * SECTOR);
                     }
                 }

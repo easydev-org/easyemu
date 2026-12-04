@@ -7,12 +7,14 @@
 //! caps, programs the common-cfg queue registers, and drives the queue - so this is a real PCI virtio
 //! device, not a stub.
 
+#![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use std::fs::File;
 use std::os::unix::fs::FileExt;
 
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::GuestMem;
+use crate::virtio_ring;
 use crate::pci::{Bar, PciDevice};
 
 const SECTOR: u64 = 512;
@@ -310,10 +312,10 @@ impl VirtioPciBlk {
         let mut b = [0u8; 16];
         mem.read_slice(&mut b, GuestAddress(base)).ok();
         Desc {
-            addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
-            next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
+            addr: virtio_ring::le_u64(&b, 0).unwrap_or(0),
+            len: virtio_ring::le_u32(&b, 8).unwrap_or(0),
+            flags: virtio_ring::le_u16(&b, 12).unwrap_or(0),
+            next: virtio_ring::le_u16(&b, 14).unwrap_or(0),
         }
     }
 
@@ -332,10 +334,10 @@ impl VirtioPciBlk {
                     let mut b = [0u8; 16];
                     if mem.read_slice(&mut b, GuestAddress(d.addr + (i as u64) * 16)).is_err() { break; }
                     chain.push(Desc {
-                        addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                        len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-                        flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
-                        next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
+                        addr: virtio_ring::le_u64(&b, 0).unwrap_or(0),
+                        len: virtio_ring::le_u32(&b, 8).unwrap_or(0),
+                        flags: virtio_ring::le_u16(&b, 12).unwrap_or(0),
+                        next: virtio_ring::le_u16(&b, 14).unwrap_or(0),
                     });
                 }
                 break;
@@ -378,9 +380,9 @@ impl VirtioPciBlk {
         if chain.len() < 2 { return 0; }
         let mut hdr = [0u8; 16];
         mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
-        let req_type = u32::from_le_bytes(hdr[0..4].try_into().unwrap());
-        let sector = u64::from_le_bytes(hdr[8..16].try_into().unwrap());
-        let status_desc = *chain.last().unwrap();
+        let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else { return 0 };
+        let Some(sector) = virtio_ring::le_u64(&hdr, 8) else { return 0 };
+        let Some(status_desc) = chain.last().copied() else { return 0 };
         let data_descs = &chain[1..chain.len() - 1];
         let mut status: u8 = 0;
         match req_type {
@@ -410,9 +412,10 @@ impl VirtioPciBlk {
                     for i in 0..n {
                         let mut rec = [0u8; 16];
                         if mem.read_slice(&mut rec, GuestAddress(d.addr + (i as u64) * 16)).is_err() { break; }
-                        let sec = u64::from_le_bytes(rec[0..8].try_into().unwrap());
-                        let num = u32::from_le_bytes(rec[8..12].try_into().unwrap());
+                        let Some(sec) = virtio_ring::le_u64(&rec, 0) else { break };
+                        let Some(num) = virtio_ring::le_u32(&rec, 8) else { break };
                         let fd = self.disk.as_raw_fd();
+                        // SAFETY: `fd` is a valid open disk fd; fallocate takes no user pointer; best-effort result ignored.
                         let _ = unsafe { libc::fallocate(fd, 0x03, (sec * SECTOR) as i64, (num as u64 * SECTOR) as i64) };
                     }
                 }

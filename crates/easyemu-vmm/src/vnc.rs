@@ -212,10 +212,16 @@ fn keysym_to_keycode(keysym: u32) -> Option<u16> {
         0x30 => 11,
         // punctuation (US layout)
         0x20 => 57, // space
-        0x0d => 28, // Return
-        0x09 => 15, // Tab
-        0x1b => 1,  // Esc
-        0x08 => 14, // BackSpace
+        0x0d => 28, // Return (ASCII CR keysym)
+        0xff0d => 28, // XK_Return — what RFB clients actually send for the Enter key
+        0xff8d => 96, // XK_KP_Enter (keypad Enter) -> KEY_KPENTER
+        0xff0a => 28, // XK_Linefeed
+        0x09 => 15, // Tab (ASCII)
+        0xff09 => 15, // XK_Tab
+        0x1b => 1,  // Esc (ASCII)
+        0xff1b => 1, // XK_Escape
+        0x08 => 14, // BackSpace (ASCII)
+        0xff08 => 14, // XK_BackSpace
         0x2d => 12, // minus
         0x3d => 13, // equal
         0x5b => 26, // bracketleft
@@ -281,6 +287,17 @@ mod tests {
         assert_eq!(keysym_to_keycode(0xffec), Some(126)); // Super_R -> KEY_RIGHTMETA
         assert_eq!(keysym_to_keycode(0xffbe), Some(59));  // F1
         assert_eq!(keysym_to_keycode(0xffc9), Some(88));  // F12
+    }
+
+    #[test]
+    fn maps_x11_return_and_editing_keys() {
+        // RFB clients send XK_Return (0xff0d), not the ASCII CR keysym; both must map to KEY_ENTER(28).
+        assert_eq!(keysym_to_keycode(0xff0d), Some(28));
+        assert_eq!(keysym_to_keycode(0x0d), Some(28));
+        assert_eq!(keysym_to_keycode(0xff8d), Some(96)); // KP_Enter
+        assert_eq!(keysym_to_keycode(0xff09), Some(15)); // Tab
+        assert_eq!(keysym_to_keycode(0xff08), Some(14)); // BackSpace
+        assert_eq!(keysym_to_keycode(0xff1b), Some(1));  // Escape
     }
 
     #[test]

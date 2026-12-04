@@ -15,7 +15,7 @@
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-use crate::virtio_ring::{QUEUE_MAX, Ring};
+use crate::virtio_ring::{self, QUEUE_MAX, Ring};
 
 pub const MAGIC_VIRT: u32 = 0x7472_6976;
 pub const DEVICE_ID_INPUT: u32 = 18;
@@ -424,10 +424,10 @@ impl VirtioInput {
         for _ in 0..QUEUE_MAX {
             let mut b = [0u8; 16];
             if mem.read_slice(&mut b, GuestAddress(self.ring.desc + (idx as u64) * 16)).is_err() { break; }
-            let addr = u64::from_le_bytes(b[0..8].try_into().unwrap());
-            let len = u32::from_le_bytes(b[8..12].try_into().unwrap());
-            let flags = u16::from_le_bytes(b[12..14].try_into().unwrap());
-            let next = u16::from_le_bytes(b[14..16].try_into().unwrap());
+            let Some(addr) = virtio_ring::le_u64(&b, 0) else { break };
+            let Some(len) = virtio_ring::le_u32(&b, 8) else { break };
+            let Some(flags) = virtio_ring::le_u16(&b, 12) else { break };
+            let Some(next) = virtio_ring::le_u16(&b, 14) else { break };
             out.push(Desc { addr, len });
             if flags & 0x1 == 0 { break; } // no VIRTQ_DESC_F_NEXT
             idx = next;

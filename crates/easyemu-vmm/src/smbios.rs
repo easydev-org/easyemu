@@ -8,6 +8,7 @@
 //!   u8 type, u8 length, u16 handle, <length-4 bytes of fields>, then the string-set:
 //!   one or more NUL-terminated strings, terminated by an extra NUL (i.e. "\0\0" if no strings).
 //! Field offsets follow the SMBIOS 2.8/3.x spec; strings are referenced by 1-based index.
+#![allow(clippy::eq_op)] // SMBIOS fields indexed as `offset - 4` (4-byte header); intentional
 
 struct StrBuf {
     strings: Vec<String>,

@@ -42,6 +42,7 @@ pub mod virtio_gpu;
 pub mod vnc;
 pub mod virtio_net;
 pub mod tap;
+pub mod bus;
 pub mod share;
 pub mod guest_agent;
 
@@ -89,7 +90,7 @@ const VIRTIO_MMIO_BASE: u64 = 0xFEB0_0000;
 const VIRTIO_MMIO_LEN: u64 = 0x200;
 const VIRTIO_IRQ_BASE: u32 = 24;
 // Slot 0: virtio-blk.
-const VIRTIO_MMIO_ADDR: u64 = VIRTIO_MMIO_BASE + 0 * VIRTIO_MMIO_LEN;
+const VIRTIO_MMIO_ADDR: u64 = VIRTIO_MMIO_BASE;
 const VIRTIO_GSI: u32 = VIRTIO_IRQ_BASE + 0;
 // Slot 1: virtio-net.
 const VIRTIO_NET_ADDR: u64 = VIRTIO_MMIO_BASE + 1 * VIRTIO_MMIO_LEN;
@@ -178,6 +179,7 @@ fn format_mac(m: &[u8; 6]) -> String {
 fn wake_bsp() {
     let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
     if t != 0 {
+        // SAFETY: `t` is a pthread_t previously stored from pthread_self(); pthread_kill only signals it.
         unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
     }
 }
@@ -457,6 +459,7 @@ fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::
     // Try reflink (FICLONE = 0x40049409 on Linux); ignore failure and fall back to a full copy.
     use std::os::unix::io::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
+    // SAFETY: both fds are valid open files owned by the caller; FICLONE takes no user pointer; result is checked.
     let r = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
     if r != 0 {
         // Full sparse copy.
@@ -506,6 +509,7 @@ impl MicroVm {
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
         };
+        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
         unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
 
         // = IRQ TOPOLOGY / ACPI MODE (matches qemu hw/i386/microvm.c) ======================
@@ -563,19 +567,19 @@ impl MicroVm {
                 let _ = image.seek(SeekFrom::Start(0));
                 let mut hdr = [0u8; 64];
                 if image.read_exact(&mut hdr).is_ok() && hdr[4] == 2 /* ELFCLASS64 */ {
-                    let e_phoff = u64::from_le_bytes(hdr[32..40].try_into().unwrap());
-                    let e_phentsize = u16::from_le_bytes(hdr[54..56].try_into().unwrap()) as u64;
-                    let e_phnum = u16::from_le_bytes(hdr[56..58].try_into().unwrap()) as u64;
+                    let e_phoff = virtio_ring::le_u64(&hdr, 32).unwrap_or(0);
+                    let e_phentsize = virtio_ring::le_u16(&hdr, 54).unwrap_or(0) as u64;
+                    let e_phnum = virtio_ring::le_u16(&hdr, 56).unwrap_or(0) as u64;
                     for i in 0..e_phnum {
                         let mut ph = [0u8; 56];
                         if image.seek(SeekFrom::Start(e_phoff + i * e_phentsize)).is_err() { break; }
                         if image.read_exact(&mut ph).is_err() { break; }
-                        let p_type = u32::from_le_bytes(ph[0..4].try_into().unwrap());
+                        let p_type = virtio_ring::le_u32(&ph, 0).unwrap_or(0);
                         if p_type != 1 { continue; } // PT_LOAD
-                        let p_offset = u64::from_le_bytes(ph[8..16].try_into().unwrap());
-                        let p_paddr  = u64::from_le_bytes(ph[24..32].try_into().unwrap());
-                        let p_filesz = u64::from_le_bytes(ph[32..40].try_into().unwrap());
-                        let p_memsz  = u64::from_le_bytes(ph[40..48].try_into().unwrap());
+                        let p_offset = virtio_ring::le_u64(&ph, 8).unwrap_or(0);
+                        let p_paddr  = virtio_ring::le_u64(&ph, 24).unwrap_or(0);
+                        let p_filesz = virtio_ring::le_u64(&ph, 32).unwrap_or(0);
+                        let p_memsz  = virtio_ring::le_u64(&ph, 40).unwrap_or(0);
                         if p_memsz > p_filesz {
                             let start = p_paddr + p_filesz;
                             let len = p_memsz - p_filesz;
@@ -697,6 +701,7 @@ impl MicroVm {
                 uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: net_gsi,
             });
         }
+        tracing::info!(mmio = mmio_devs.len(), input = config.input, display = config.display.is_some(), "create: mmio devices");
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi {
             let ecam = if pci_bridge.is_some() {
@@ -746,7 +751,7 @@ impl MicroVm {
             KernelFormat::BzImage => {
                 // Zero page (boot_params) at 0x7000: setup header + loader tag + e820.
                 let mut params = linux_loader::loader::bootparam::boot_params {
-                    hdr: setup_header.expect("bzImage always yields a setup header"),
+                    hdr: setup_header.ok_or_else(|| VmmError::Load("bzImage has no setup header".into()))?,
                     ..Default::default()
                 };
                 params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
@@ -823,7 +828,7 @@ impl MicroVm {
                 tracing::info!(start_info = format!("{:#x}", PVH_START_INFO_ADDR),
                     memmap = format!("{:#x}", PVH_MEMMAP_ADDR), entries = entries.len(),
                     "PVH boot params written");
-                pvh_entry.expect("PVH kernels always have an entry point")
+                pvh_entry.ok_or_else(|| VmmError::Load("PVH kernel has no entry point".into()))?
             }
         };
 
@@ -847,7 +852,7 @@ impl MicroVm {
                             match f.read(&mut buf) {
                                 Ok(0) => std::thread::sleep(std::time::Duration::from_millis(50)),
                                 Ok(n) => {
-                                    let mut g = q.lock().unwrap();
+                                    let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
                                     for &b in &buf[..n] { g.push_back(b); }
                                 }
                                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
@@ -899,6 +904,7 @@ impl MicroVm {
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
             flags: 0,
         };
+        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
         unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
 
         // slot 1: OVMF firmware in the top 4 MiB. A SECOND GuestMemoryMmap backs it (it is at a high
@@ -918,6 +924,7 @@ impl MicroVm {
             userspace_addr: fw_mem.get_host_address(GuestAddress(firmware::FIRMWARE_BASE)).unwrap() as u64,
             flags: 0,
         };
+        // SAFETY: `fw_region` describes the owned firmware mapping; KVM reads it during the call only.
         unsafe { vm.set_user_memory_region(fw_region).map_err(|e| VmmError::Kvm(e.to_string()))? };
 
         // PCI host bridge: NVMe (primary), AHCI (optional), all over ECAM (MCFG) placed in the PCIe
@@ -1044,6 +1051,7 @@ impl MicroVm {
             slot: 0, guest_phys_addr: 0, memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64, flags: 0,
         };
+        // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
         unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
 
         const PC_ECAM_ADDR: u64 = 0xE000_0000;
@@ -1430,6 +1438,7 @@ impl MicroVm {
         // never faults.
         {
             if let Ok(xsave) = vcpu.get_xsave() {
+                // SAFETY: `xsave` was just produced by get_xsave() for this same vcpu; set_xsave only reads it.
                 let _ = unsafe { vcpu.set_xsave(&xsave) };
             }
             if let Ok(mut xcrs) = vcpu.get_xcrs() {
@@ -1543,6 +1552,7 @@ impl MicroVm {
             // goes fully idle at systemd startup and never wakes (MEASURED: 295 -> 420 lines).
             if self.split_irqchip {
                 use std::os::fd::{AsRawFd, FromRawFd};
+                // SAFETY: `self.vm` holds a valid fd; dup() returns a new fd or -1 and the result is checked.
                 let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
                 if vmfd >= 0 {
                     std::thread::spawn(move || loop {
@@ -1553,6 +1563,7 @@ impl MicroVm {
                                 address_lo: 0xFEE0_0000 | (dest << 12), address_hi: 0, data: 0xec,
                                 flags: 0, devid: 0, pad: [0; 12],
                             };
+                            // SAFETY: `msi` is a valid, initialized kvm_msi on the stack for the duration of the ioctl; vmfd is valid.
                             let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64 as _, &msi as *const _) };
                         }
                     });
@@ -1633,7 +1644,9 @@ impl MicroVm {
                     return std::fs::OpenOptions::new().create(true).append(true).open("/tmp/ap-serial.log").ok();
                 }
                 let f = arc.lock().ok()?;
+                // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
                 let fd = unsafe { libc::dup(f.as_raw_fd()) };
+                // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
                 if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
             });
             for ap in 1..self.vcpus {
@@ -1671,6 +1684,7 @@ impl MicroVm {
                     continue;
                 }
                 {
+                    // SAFETY: `xsave` was just produced by get_xsave() for this same AP vcpu; set_xsave only reads it.
                     if let Ok(xsave) = ap_vcpu.get_xsave() { let _ = unsafe { ap_vcpu.set_xsave(&xsave) }; }
                     if let Ok(mut xcrs) = ap_vcpu.get_xcrs() {
                         if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) { xcr0.value = 0x7; }
@@ -1725,7 +1739,9 @@ impl MicroVm {
                 }
                 let mut ap_ser = ap_serial.as_ref().and_then(|f| {
                     use std::os::unix::io::AsRawFd;
+                    // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
                     let fd = unsafe { libc::dup(f.as_raw_fd()) };
+                    // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
                     if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
                 });
                 let smem_ap = self.memory.clone();
@@ -1797,6 +1813,7 @@ impl MicroVm {
         // watcher that sends SIGUSR1 to us whenever the input queue is non-empty. KVM_RUN then returns
         // EINTR, the loop drains + fills the event buffers + raises the input IRQ, and re-enters.
         {
+            // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGUSR1; sigaction reads it for the call only.
             unsafe {
                 let mut sa: libc::sigaction = std::mem::zeroed();
                 sa.sa_sigaction = sigusr1_noop as usize;
@@ -1804,15 +1821,17 @@ impl MicroVm {
                 libc::sigemptyset(&mut sa.sa_mask);
                 libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
             }
+            // SAFETY: pthread_self() takes no arguments and cannot fail.
             let bsp_tid = unsafe { libc::pthread_self() } as u64;
             BSP_TID.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
             let q = self.input_events.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_millis(5));
-                let has = !q.lock().unwrap().is_empty();
+                let has = !q.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
                 if has {
                     let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
                     if t != 0 {
+                        // SAFETY: `t` is a pthread_t from BSP_TID populated from pthread_self(); pthread_kill only signals it.
                         unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
                     }
                 }
@@ -2016,8 +2035,8 @@ impl MicroVm {
                         tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
                     }
                     let v = match addr {
-                        0x3f8 => self.serial_rx.lock().unwrap().pop_front().unwrap_or(0),
-                        0x3fd => { let dr = if self.serial_rx.lock().unwrap().is_empty() {0u8} else {1}; 0x60|dr },
+                        0x3f8 => self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or(0),
+                        0x3fd => { let dr = if self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {0u8} else {1}; 0x60|dr },
                         0x3f8..=0x3ff => 0x60,
                         _ => 0xff,
                     };
@@ -2135,7 +2154,7 @@ impl MicroVm {
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
                             // IIR(2)=no-int; else 0.
-                            let rxbyte = self.serial_rx.lock().unwrap().pop_front();
+                            let rxbyte = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
                             let v = match off {
                                 0 => rxbyte.unwrap_or(0),
                                 1 => 0,
@@ -2149,7 +2168,7 @@ impl MicroVm {
                         // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
                         // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
                         let incoming: Vec<u8> = {
-                            let mut q = self.serial_rx.lock().unwrap();
+                            let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
                             if q.is_empty() { Vec::new() } else { q.drain(..).collect() }
                         };
                         if !incoming.is_empty() {
@@ -2232,13 +2251,13 @@ impl MicroVm {
                     let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
                     let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                        self.gpu.as_ref().unwrap().read(gpu_off, data);
+                        if let Some(g) = self.gpu.as_ref() { g.read(gpu_off, data); }
                     } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                        self.input_kbd.as_ref().unwrap().read(kbd_off, data);
+                        if let Some(k) = self.input_kbd.as_ref() { k.read(kbd_off, data); }
                     } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                        self.input_tab.as_ref().unwrap().read(tab_off, data);
+                        if let Some(t) = self.input_tab.as_ref() { t.read(tab_off, data); }
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                        self.net.as_ref().unwrap().read(net_off, data);
+                        if let Some(n) = self.net.as_ref() { n.read(net_off, data); }
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(off = format!("{:#x}", net_off),
                                 val = format!("{:#x}", data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32)), "NET RD");
@@ -2325,13 +2344,13 @@ impl MicroVm {
                             let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
                             tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
                         }
-                        self.gpu.as_mut().unwrap().write(gpu_off, data, &self.memory);
+                        if let Some(g) = self.gpu.as_mut() { g.write(gpu_off, data, &self.memory); }
                     } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                        self.input_kbd.as_mut().unwrap().write(kbd_off, data, &self.memory);
+                        if let Some(k) = self.input_kbd.as_mut() { k.write(kbd_off, data, &self.memory); }
                     } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                        self.input_tab.as_mut().unwrap().write(tab_off, data, &self.memory);
+                        if let Some(t) = self.input_tab.as_mut() { t.write(tab_off, data, &self.memory); }
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                        self.net.as_mut().unwrap().write(net_off, data, &self.memory);
+                        if let Some(n) = self.net.as_mut() { n.write(net_off, data, &self.memory); }
                     } else if blk_off < VIRTIO_MMIO_LEN {
                         self.blk.as_mut().map(|b| b.write(blk_off, data, &self.memory));
                     }
@@ -2423,7 +2442,7 @@ impl MicroVm {
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.
         if self.input_kbd.is_some() || self.input_tab.is_some() {
             let evs: Vec<virtio_input::InputEvent> = {
-                let mut q = self.input_events.lock().unwrap();
+                let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
                 q.drain(..).collect()
             };
             for ev in evs {
@@ -2624,7 +2643,7 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
     }
     static SEEN: OnceLock<Mutex<HashSet<(String, u16)>>> = OnceLock::new();
     let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
-    let mut g = set.lock().unwrap();
+    let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() < 64 && g.insert((dir.to_string(), port)) {
         tracing::warn!(dir, port = format!("{:#x}", port), "unmodeled I/O port access");
     }

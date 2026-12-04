@@ -15,6 +15,7 @@ use std::os::unix::fs::FileExt;
 use vm_memory::{Bytes, GuestAddress};
 
 use crate::GuestMem;
+use crate::virtio_ring;
 use crate::pci::{Bar, PciDevice};
 
 const SECTOR: u64 = 512;
@@ -169,7 +170,7 @@ impl PciDevice for Nvme {
         c[(off - 0x40) as usize] = val;
         let nctrl = u16::from_le_bytes([c[2], c[3]]);
         self.msi_enabled = nctrl & 0x0001 != 0;
-        self.msi_addr = u64::from_le_bytes(c[4..12].try_into().unwrap());
+        self.msi_addr = virtio_ring::le_u64(&c, 4).unwrap_or(0);
         self.msi_data = u16::from_le_bytes([c[12], c[13]]) as u32;
     }
 
@@ -265,12 +266,12 @@ impl Nvme {
             if mem.read_slice(&mut c, GuestAddress(sq.base + idx * 64)).is_err() { return; }
             let opcode = c[0];
             let cid = u16::from_le_bytes([c[2], c[3]]);
-            let prp1 = u64::from_le_bytes(c[24..32].try_into().unwrap());
-            let _prp2 = u64::from_le_bytes(c[32..40].try_into().unwrap());
-            let cdw10 = u32::from_le_bytes(c[40..44].try_into().unwrap());
-            let cdw11 = u32::from_le_bytes(c[44..48].try_into().unwrap());
-            let cdw12 = u32::from_le_bytes(c[48..52].try_into().unwrap());
-            let prp2 = u64::from_le_bytes(c[32..40].try_into().unwrap());
+            let prp1 = virtio_ring::le_u64(&c, 24).unwrap_or(0);
+            let _prp2 = virtio_ring::le_u64(&c, 32).unwrap_or(0);
+            let cdw10 = virtio_ring::le_u32(&c, 40).unwrap_or(0);
+            let cdw11 = virtio_ring::le_u32(&c, 44).unwrap_or(0);
+            let cdw12 = virtio_ring::le_u32(&c, 48).unwrap_or(0);
+            let prp2 = virtio_ring::le_u64(&c, 32).unwrap_or(0);
             self.sqs[qi].head = (self.sqs[qi].head + 1) % sq.size;
 
             let (status, result, cqid) = if qid == 0 {

@@ -10,3 +10,6 @@ repository.workspace = true
 serde = { workspace = true }
 toml = "0.8"
 anyhow = { workspace = true }
+
+[lints]
+workspace = true

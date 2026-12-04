@@ -46,6 +46,7 @@ impl Tap {
                 format!("tap name {name:?} must be < {IFNAMSIZ} bytes")));
         }
         let path = std::ffi::CString::new("/dev/net/tun").unwrap();
+        // SAFETY: `path` is a valid NUL-terminated CString kept alive for the call; open() only reads it.
         let fd = unsafe { libc::open(path.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
         if fd < 0 {
             let e = io::Error::last_os_error();
@@ -57,14 +58,17 @@ impl Tap {
         ifr[..name.len()].copy_from_slice(name.as_bytes());
         let flags = (IFF_TAP | IFF_NO_PI).to_le_bytes();
         ifr[IFNAMSIZ..IFNAMSIZ + 2].copy_from_slice(&flags);
+        // SAFETY: `fd` is an open tap fd and `ifr` is a valid, owned 40-byte ifreq; the return code is checked below.
         let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, ifr.as_mut_ptr()) };
         if rc < 0 {
             let e = io::Error::last_os_error();
+            // SAFETY: `fd` was just returned by open() and is not used after this close.
             unsafe { libc::close(fd) };
             return Err(io::Error::new(e.kind(), format!(
                 "TUNSETIFF {name}: {e} — the container needs CAP_NET_ADMIN")));
         }
         // Nonblocking: the TX path must never stall the vCPU on a full tap queue.
+        // SAFETY: `fd` is valid; fcntl F_GETFL/F_SETFL take no pointers and the results are handled.
         unsafe {
             let fl = libc::fcntl(fd, libc::F_GETFL);
             if fl >= 0 { libc::fcntl(fd, libc::F_SETFL, fl | libc::O_NONBLOCK); }
@@ -85,6 +89,7 @@ impl Tap {
     /// Write one raw Ethernet frame to the tap. `EAGAIN` means the tap ring is full; we drop the frame
     /// (a real NIC does the same under backpressure) and return Ok(false) so the caller can log it.
     pub fn write_frame(&self, frame: &[u8]) -> io::Result<bool> {
+        // SAFETY: `frame.as_ptr()`/`frame.len()` describe a live slice for the duration of the call; result is checked.
         let n = unsafe { libc::write(self.fd, frame.as_ptr() as *const _, frame.len()) };
         if n < 0 {
             let e = io::Error::last_os_error();
@@ -99,6 +104,7 @@ impl Tap {
     pub fn read_frame_blocking(&self) -> io::Result<Vec<u8>> {
         let mut pfd = libc::pollfd { fd: self.fd, events: libc::POLLIN, revents: 0 };
         loop {
+            // SAFETY: `pfd` is a single owned, initialized pollfd; poll() reads/writes only within it; result is checked.
             let rc = unsafe { libc::poll(&mut pfd, 1, -1) };
             if rc < 0 {
                 let e = io::Error::last_os_error();
@@ -108,6 +114,7 @@ impl Tap {
             if pfd.revents & libc::POLLIN == 0 { continue; }
             // 64 KiB covers a max Ethernet frame with room; a TAP read is one frame.
             let mut buf = vec![0u8; 65536];
+            // SAFETY: `buf` is an owned 64 KiB Vec and (ptr,len) are consistent; read() writes at most len bytes.
             let n = unsafe { libc::read(self.fd, buf.as_mut_ptr() as *mut _, buf.len()) };
             if n < 0 {
                 let e = io::Error::last_os_error();
@@ -129,6 +136,7 @@ impl Tap {
     /// character device in two directions.
     pub fn spawn_reader<F>(&self, inbox: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<Vec<u8>>>>, wake: F)
     where F: Fn() + Send + 'static {
+        // SAFETY: `self.fd` is a valid open fd; dup() returns a new fd or -1, both handled.
         let fd = unsafe { libc::dup(self.fd) };
         if fd < 0 { tracing::warn!("tap reader: dup failed"); return; }
         let name = self.name.clone();
@@ -159,6 +167,7 @@ impl Drop for Tap {
     fn drop(&mut self) {
         // Closing the fd detaches from the (persistent) interface but leaves the interface itself;
         // the host removes it (`ip link del`), exactly like qemu/easyvm.
+        // SAFETY: `self.fd` is a valid open fd owned by this Tap; close() only consumes it, and the fd is checked >= 0.
         if self.fd >= 0 { unsafe { libc::close(self.fd) }; }
     }
 }

@@ -8,6 +8,7 @@
 //! / CAP_ISR_CFG / CAP_DEVICE_CFG windows with four PCI vendor capabilities in config space at 0x40.
 //! virtio-net has TWO virtqueues (0 = receiveq, 1 = transmitq), so num_queues = 2.
 
+#![allow(clippy::absurd_extreme_comparisons)] // virtio-pci caps range starts at COMMON_OFF=0
 use crate::pci::{Bar, PciDevice};
 use crate::virtio_net::{Queue, VirtioNetMmio, QUEUE_MAX};
 use crate::GuestMem;

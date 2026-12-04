@@ -198,13 +198,13 @@ impl GpuCore {
 
     /// Copy the current framebuffer to a fresh Vec (BGRA). Used by tests and the PPM/VNC exporters.
     pub fn snapshot(&self) -> (Vec<u8>, u32, u32) {
-        let fb = self.fb.lock().unwrap();
+        let fb = self.fb.lock().unwrap_or_else(|e| e.into_inner());
         (fb.pixels.clone(), fb.width, fb.height)
     }
 
     /// Publish composed scanout pixels to the shared framebuffer (called on SET_SCANOUT/FLUSH).
     fn publish_fb(&mut self, pixels: &[u8], w: u32, h: u32) {
-        let mut fb = self.fb.lock().unwrap();
+        let mut fb = self.fb.lock().unwrap_or_else(|e| e.into_inner());
         fb.pixels.clear();
         fb.pixels.extend_from_slice(pixels);
         fb.width = w;
@@ -328,7 +328,7 @@ impl GpuCore {
         if cmd.len() < 4 {
             return None;
         }
-        let typ = u32::from_le_bytes(cmd[0..4].try_into().unwrap());
+        let typ = virtio_ring::le_u32(&cmd, 0).unwrap_or(0);
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(typ = format!("{:#x}", typ), len = cmd.len(), "gpu cmd");
         }
@@ -339,10 +339,10 @@ impl GpuCore {
             CMD_GET_CAPSET_INFO => RESP_OK_CAPSET_INFO,
             CMD_RESOURCE_CREATE_2D => {
                 if cmd.len() >= 40 {
-                    let rid = u32::from_le_bytes(cmd[24..28].try_into().unwrap());
-                    let fmt = u32::from_le_bytes(cmd[28..32].try_into().unwrap());
-                    let w = u32::from_le_bytes(cmd[32..36].try_into().unwrap());
-                    let h = u32::from_le_bytes(cmd[36..40].try_into().unwrap());
+                    let rid = virtio_ring::le_u32(&cmd, 24).unwrap_or(0);
+                    let fmt = virtio_ring::le_u32(&cmd, 28).unwrap_or(0);
+                    let w = virtio_ring::le_u32(&cmd, 32).unwrap_or(0);
+                    let h = virtio_ring::le_u32(&cmd, 36).unwrap_or(0);
                     let stride = w.saturating_mul(4);
                     let size = (stride as usize).saturating_mul(h as usize);
                     self.resources.insert(rid, Resource2D {
@@ -356,14 +356,14 @@ impl GpuCore {
             }
             CMD_RESOURCE_ATTACH_BACKING => {
                 if cmd.len() >= 24 + 8 {
-                    let rid = u32::from_le_bytes(cmd[24..28].try_into().unwrap());
-                    let nr = u32::from_le_bytes(cmd[28..32].try_into().unwrap()) as usize;
+                    let rid = virtio_ring::le_u32(&cmd, 24).unwrap_or(0);
+                    let nr = virtio_ring::le_u32(&cmd, 28).unwrap_or(0) as usize;
                     let mut backing = Vec::new();
                     for i in 0..nr {
                         let o = 24 + 8 + i * 16;
                         if o + 12 > cmd.len() { break; }
-                        let addr = u64::from_le_bytes(cmd[o..o + 8].try_into().unwrap());
-                        let len = u32::from_le_bytes(cmd[o + 8..o + 12].try_into().unwrap());
+                        let addr = virtio_ring::le_u64(&cmd, o).unwrap_or(0);
+                        let len = virtio_ring::le_u32(&cmd, o + 8).unwrap_or(0);
                         backing.push((addr, len));
                     }
                     if let Some(r) = self.resources.get_mut(&rid) {
@@ -378,7 +378,7 @@ impl GpuCore {
             }
             CMD_RESOURCE_DETACH_BACKING | CMD_RESOURCE_UNREF => {
                 if cmd.len() >= 28 {
-                    let rid = u32::from_le_bytes(cmd[24..28].try_into().unwrap());
+                    let rid = virtio_ring::le_u32(&cmd, 24).unwrap_or(0);
                     self.resources.remove(&rid);
                     RESP_OK_NODATA
                 } else {
@@ -387,8 +387,8 @@ impl GpuCore {
             }
             CMD_SET_SCANOUT => {
                 if cmd.len() >= 48 {
-                    let scanout = u32::from_le_bytes(cmd[40..44].try_into().unwrap()) as usize;
-                    let rid = u32::from_le_bytes(cmd[44..48].try_into().unwrap());
+                    let scanout = virtio_ring::le_u32(&cmd, 40).unwrap_or(0) as usize;
+                    let rid = virtio_ring::le_u32(&cmd, 44).unwrap_or(0);
                     if scanout < MAX_SCANOUTS {
                         self.scanouts[scanout] = rid;
                         if let Some((px, w, h)) = self.resources.get(&rid).map(|r| (r.pixels.clone(), r.width, r.height)) {
@@ -406,7 +406,7 @@ impl GpuCore {
             }
             CMD_TRANSFER_TO_HOST_2D => {
                 if cmd.len() >= 56 {
-                    let rid = u32::from_le_bytes(cmd[48..52].try_into().unwrap());
+                    let rid = virtio_ring::le_u32(&cmd, 48).unwrap_or(0);
                     if let Some(r) = self.resources.get_mut(&rid) {
                         copy_backing_to_pixels(mem, r);
                         RESP_OK_NODATA
@@ -419,7 +419,7 @@ impl GpuCore {
             }
             CMD_RESOURCE_FLUSH => {
                 if cmd.len() >= 44 {
-                    let rid = u32::from_le_bytes(cmd[40..44].try_into().unwrap());
+                    let rid = virtio_ring::le_u32(&cmd, 40).unwrap_or(0);
                     if self.scanouts[0] == rid {
                         if let Some((px, w, h)) = self.resources.get(&rid).map(|r| (r.pixels.clone(), r.width, r.height)) {
                             self.fb_w = w;
