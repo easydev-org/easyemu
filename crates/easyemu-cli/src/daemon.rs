@@ -197,6 +197,29 @@ fn dispatch(ctl: &Arc<VmControl>, req: &serde_json::Value) -> String {
             let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             if path.is_empty() { return err("hotplug needs path"); }
             easyemu_vmm::request_hotplug(path);
+            // Guest-side rescan: Linux's virtio-mmio is not a hotplug bus, so the pre-declared slot-6
+            // ACPI node (LNRO0005) starts with no driver and must be (re)bound after the device appears.
+            // virtio-mmio binds devices in ACPI order, so the unbound node is the one without a driver —
+            // we bind whichever LNRO node has no driver. This needs the guest agent reachable; if a
+            // `guest` IP is given (or the daemon has one), do it and report the resulting device.
+            let guest = req.get("guest").and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| ctl.agent_addr.clone());
+            if let Some(g) = guest {
+                std::thread::sleep(std::time::Duration::from_millis(150)); // let the mmio device settle
+                let host = g.rsplit_once(':').map(|(h, _)| h).unwrap_or(&g).to_string();
+                if let Ok(c) = AgentClient::new(&host, 47590) {
+                    let sh = "for d in /sys/bus/platform/devices/LNRO*; do \
+                              if [ ! -e $d/driver ]; then echo $(basename $d) > /sys/bus/platform/drivers/virtio-mmio/bind; fi; \
+                              done; sleep 1; grep vdb /proc/partitions || true";
+                    match c.exec_sh(sh, 30) {
+                        Ok(r) => return ok(&format!(",\"hotplug\":{},\"guest_rescan\":{}",
+                            json_str(path), json_str(r.stdout.trim()))),
+                        Err(e) => return ok(&format!(",\"hotplug\":{},\"rescan_error\":{}",
+                            json_str(path), json_str(&e.to_string()))),
+                    }
+                }
+            }
             ok(&format!(",\"hotplug\":{}", json_str(path)))
         }
         "hotunplug" | "remove_disk" => {
