@@ -162,6 +162,9 @@ static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 static AP_TIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 /// Millisecond timestamp of the last vCPU exit, for the stall watchdog (diagnostic).
 static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set by the BSP just before it first enters the guest (KVM_RUN). AP threads wait for it so they do
+/// not hammer KVM_RUN during the BSP's guest setup, which was one source of an early-boot race.
+static BSP_ENTERED_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn now_millis() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
@@ -1816,6 +1819,7 @@ impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
         SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         VM_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
+        BSP_ENTERED_GUEST.store(false, std::sync::atomic::Ordering::SeqCst);
         {
             use std::os::unix::io::AsRawFd;
         }
@@ -2228,6 +2232,11 @@ impl MicroVm {
                     // SAFETY: pthread_self() takes no args.
                     let ap_tid = unsafe { libc::pthread_self() } as u64;
                     AP_TIDS.lock().unwrap().push(ap_tid);
+                    // Wait until the BSP has entered the guest, so APs do not race the BSP's guest setup
+                    // with repeated KVM_RUN attempts during early bring-up.
+                    while !BSP_ENTERED_GUEST.load(std::sync::atomic::Ordering::SeqCst) {
+                        std::thread::sleep(std::time::Duration::from_micros(100));
+                    }
                     let mut cnt = [0u64; 8];
                     let stall_dbg = std::env::var("EASYEMU_STALL").is_ok();
                     let mut last_dump = std::time::Instant::now();
@@ -2389,6 +2398,7 @@ impl MicroVm {
                 }
             });
         }
+        BSP_ENTERED_GUEST.store(true, std::sync::atomic::Ordering::SeqCst);
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         let profile = tracing::enabled!(tracing::Level::DEBUG);
         let mut cnt = [0u64; 8];
