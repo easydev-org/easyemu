@@ -1443,9 +1443,24 @@ impl MicroVm {
                     });
                 }
             }
+            // EXPERIMENT: unconditional periodic wake (any irqchip mode) to test whether the halted
+            // vCPU simply needs *any* interrupt to make forward progress (i.e. its own timer never
+            // fires). Injects vector EASYEMU_WAKEVEC (default 0xfb reschedule IPI) ~1kHz.
+            if std::env::var("EASYEMU_WAKE").is_ok() {
+                use std::os::fd::AsRawFd;
+                let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
+                if vmfd >= 0 {
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_micros(std::env::var("EASYEMU_TICKUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64)));
+                        let v = std::env::var("EASYEMU_WAKEVEC").ok().and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"),16).ok()).unwrap_or(0xfb) as u32;
+                        let msi = kvm_bindings::kvm_msi { address_lo: 0xFEE0_0000, address_hi: 0, data: v, flags: 0, devid: 0, pad: [0; 12] };
+                        let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
+                    });
+                }
+            }
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                 std::thread::spawn(move || {
-                    if !uefi_tick {
+                    if !uefi_tick && std::env::var("EASYEMU_TICK_NOWAIT").is_err() {
                         loop {
                             if let Ok(t) = std::fs::read_to_string(&cpath) {
                                 if t.contains("Coldplug") || t.contains("Reached target") { break; }
@@ -1456,7 +1471,7 @@ impl MicroVm {
                     let _ = &cpath;
                     loop {
                         let _ = tickfd.write(1);
-                        std::thread::sleep(std::time::Duration::from_micros(1000));
+                        std::thread::sleep(std::time::Duration::from_micros(std::env::var("EASYEMU_TICKUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64)));
                     }
                 });
             }
@@ -1858,6 +1873,17 @@ impl MicroVm {
                 let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
                 LAST_EXIT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
             }
+            if std::env::var("EASYEMU_STATEDBG").is_ok() {
+                static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = SD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n % 4000 == 0 {
+                    if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
+                        tracing::info!(n, rip=format!("{:#x}",r.rip), cr0=format!("{:#x}",sr.cr0),
+                            cr4=format!("{:#x}",sr.cr4), efer=format!("{:#x}",sr.efer),
+                            rflags=format!("{:#x}",r.rflags), "STATE");
+                    }
+                }
+            }
             let run_result = vcpu.run();
             if std::env::var("EASYEMU_STALL").is_ok() {
                 if let Err(e) = &run_result {
@@ -1865,6 +1891,9 @@ impl MicroVm {
                         if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                             let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
                             tracing::info!(rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
+                                cr4=format!("{:#x}",sr.cr4), efer=format!("{:#x}",sr.efer),
+                                cr0=format!("{:#x}",sr.cr0), cr3=format!("{:#x}",sr.cr3),
+                                rflags=format!("{:#x}",r.rflags),
                                 blk_pending=self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
                                 stack=%stack, "BSP STALL STACK");
                         }

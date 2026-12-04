@@ -658,3 +658,20 @@ NetBSD init 仍在 userspace 并行启动点冻结**（同 qemu 能到 `easyfsmo
 `tdcr=0`(deadline 未 armed)、`lvt_timer=0x400ec` 但 `ticr=0`、无 pending —— 即客机已 idle,等待的定时器/事件
 没有把它唤醒。这仍是我们 VMM 与 qemu 在某处的运行期差异,尚未定位到;已排除:MTRR/FPU/LINT/TSC=0/CPUID 模型/
 split/PIT=0/NO_TSD/nohz/highres/clocksource。
+
+### 逐字段对比 qemu(工作时)与 easyemu(stall 时)的 vCPU 状态 —— 结论
+用 QMP `info lapic` / `info registers` dump qemu(--M microvm acpi=on, 到 `easyfsmod login:`)、
+对比 easyemu 的 `EASYEMU_STATEDBG` / LAPIC watchdog:
+- **LAPIC 完全相同**:`LVTT=0x400ec`(tsc-deadline, vec 0xec)、`Timer initial=0 current=0`、
+  `SPIV=0x1ff`、`TPR=0x10`、`ISR/IRR=none`。qemu 登录后也是 **HLT=1 空闲**。
+- **vCPU 状态**:用 `EASYEMU_RAW_CPUID=1`(host 模型,对齐 qemu `-cpu host`)后 **CR0/CR4/EFER 与 qemu 完全一致**
+  (CR4=0x771eb0, EFER=0xd01)。默认 Skylake 模型缺 LA57/PKE/UMIP(CR4 少 0x400000 等)但不影响登录。
+- **CPU 占用**:stall 时 vCPU 线程 utime 冻结(0% CPU,阻塞在 KVM_RUN)——确认是**halted 等中断/定时器**。
+- **强制唤醒无效**:`EASYEMU_WAKE`(1kHz 注入 0xfb 重调度 IPI)仍停同处;从开机就敲 GSI0 定时器直接 0 行(破坏早期 boot)。
+- **屏蔽 random-seed/sysctl/rdinit=sh** 仍停同处(非某服务专有)。
+- 唯一没复刻的 qemu 项:**split irqchip 下的 userspace i8254 PIT**(qemu `default_kernel_irqchip_split=true` + 非内核 PIT);
+  但 EASYEMU_SPLIT 路径(无 in-kernel PIT)也停同处,故非单纯 PIT。
+
+**当前判断**:vCPU 进入 HLT 等一个本应到来的定时器/事件,qemu 会来、easyemu 不来;已排除 CPUID 模型/CR4/EFER/FPU/LINT/
+MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PIT/强制 IPI/服务屏蔽。这是**运行期 KVM 中断/定时器
+投递**上仍未定位的差异。三 OS(Linux appliance/FreeBSD rc/NetBSD init)与 Windows/macOS 都卡在它之后。
