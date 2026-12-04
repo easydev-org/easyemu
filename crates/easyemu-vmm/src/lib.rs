@@ -164,6 +164,23 @@ static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::ne
 /// `Some("")` = remove. The daemon sets it; the loop applies it in `drive_irq_lines` and clears it.
 static HOTPLUG_REQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+/// Event-driven wake: an eventfd that any producer thread (VNC input, tap RX, serial RX) writes to.
+/// A single epoll thread waits on it (blocking, no polling sleep) and kicks the BSP out of KVM_RUN so
+/// the run loop drains the queues. This replaces the old `sleep(5ms)` watcher loops.
+static WAKE_FD: std::sync::OnceLock<std::os::unix::io::RawFd> = std::sync::OnceLock::new();
+
+/// Notify the VMM that an input/net/serial event is pending. Cheap: one 8-byte write to the eventfd.
+pub fn notify_wake() {
+    if let Some(&fd) = WAKE_FD.get() {
+        let one = 1u64.to_ne_bytes();
+        // SAFETY: fd is a valid eventfd owned by the process; write of 8 bytes is the eventfd protocol.
+        unsafe { libc::write(fd, one.as_ptr() as *const _, 8); }
+    }
+}
+
+/// Dispatch to notify_wake (used by the input queue from VNC etc.).
+pub fn wake() { notify_wake(); }
+
 /// Ask the run loop to hot-add a disk at the spare slot (empty path = hot-remove).
 pub fn request_hotplug(path: &str) {
     *HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
@@ -203,11 +220,8 @@ fn format_mac(m: &[u8; 6]) -> String {
 /// Wake the BSP vCPU out of KVM_RUN (so the run loop re-enters and drains device queues). Used by the
 /// tap reader thread and the input watcher. A no-op before the run loop has published its thread id.
 fn wake_bsp() {
-    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
-    if t != 0 {
-        // SAFETY: `t` is a pthread_t previously stored from pthread_self(); pthread_kill only signals it.
-        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
-    }
+    // Route through the event-driven wake (tap reader uses this): the epoll thread kicks the BSP.
+    notify_wake();
 }
 #[cfg(unix)]
 extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
@@ -2070,18 +2084,44 @@ impl MicroVm {
             // SAFETY: pthread_self() takes no arguments and cannot fail.
             let bsp_tid = unsafe { libc::pthread_self() } as u64;
             BSP_TID.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
-            let q = self.input_events.clone();
-            std::thread::spawn(move || loop {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-                let has = !q.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
-                if has {
-                    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
-                    if t != 0 {
-                        // SAFETY: `t` is a pthread_t from BSP_TID populated from pthread_self(); pthread_kill only signals it.
-                        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
-                    }
+            // EVENT-DRIVEN WAKE: create the eventfd, publish it, and run ONE epoll thread that blocks on
+            // it. Any producer (VNC input, tap RX, serial RX) calls notify_wake(); this thread wakes,
+            // immediately kicks the BSP out of KVM_RUN, and the run loop drains the queues. No 5ms poll.
+            // SAFETY: eventfd(2) with valid flags returns a new fd or -1.
+            let efd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+            if efd >= 0 {
+                let _ = WAKE_FD.set(efd);
+                // SAFETY: epoll_create1 takes only a flags word and returns a new fd (or -1).
+                let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+                if ep >= 0 {
+                    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: efd as u64 };
+                    // SAFETY: registering `efd` on the epoll fd; `ev` is a valid event on the stack.
+                    unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, efd, &mut ev); }
+                    std::thread::spawn(move || {
+                        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+                        loop {
+                            // Block indefinitely until a producer notifies; no CPU while idle.
+                            // SAFETY: `events` is a 4-element array on the stack; epoll_wait writes at
+                            // most that many events and blocks for -1 ms (forever).
+                            let n = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), 4, -1) };
+                            if n <= 0 { continue; }
+                            // Drain the eventfd counter.
+                            let mut buf = [0u8; 8];
+                            // SAFETY: `buf` is 8 bytes and `efd` is a valid eventfd; reading the counter
+                            // is the eventfd protocol. The result is intentionally ignored (we only wake).
+                            unsafe { libc::read(efd, buf.as_mut_ptr() as *mut _, 8); }
+                            let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                            if t != 0 {
+                                // SAFETY: `t` is a pthread_t from BSP_TID (pthread_self); pthread_kill only signals it.
+                                unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                            }
+                        }
+                    });
                 }
-            });
+            }
+            // Keep the input queue handle alive for the VNC path (VNC calls `notify_wake` after pushing;
+            // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
+            let _ = &self.input_events;
         }
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         let profile = tracing::enabled!(tracing::Level::DEBUG);

@@ -120,6 +120,8 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
                     let mut q = input.lock().unwrap();
                     q.push_back(InputEvent::key(code, down));
                     q.push_back(InputEvent::syn());
+                    drop(q);
+                    crate::wake();
                 }
             }
             5 => {
@@ -148,6 +150,8 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
                 }
                 prev_buttons = button_mask;
                 q.push_back(InputEvent::syn());
+                drop(q);
+                crate::wake();
             }
             6 => {
                 // ClientCutText: 3 pad + u32 len + text. Ignore.
