@@ -44,8 +44,10 @@ pub struct MutexFile(pub SharedSink);
 impl Write for MutexFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         let mut f = self.0.lock().map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+        // NO per-byte flush: a guest console write happens with IRQs off holding console_lock, so a
+        // synchronous flush() on EVERY byte starves the guest (it spends all time in io_serial_out and
+        // never reaches login — MEASURED). Write to the file buffer only; the OS flushes on its own.
         f.write_all(buf)?;
-        f.flush()?;
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {

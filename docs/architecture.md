@@ -675,3 +675,19 @@ split/PIT=0/NO_TSD/nohz/highres/clocksource。
 **当前判断**:vCPU 进入 HLT 等一个本应到来的定时器/事件,qemu 会来、easyemu 不来;已排除 CPUID 模型/CR4/EFER/FPU/LINT/
 MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PIT/强制 IPI/服务屏蔽。这是**运行期 KVM 中断/定时器
 投递**上仍未定位的差异。三 OS(Linux appliance/FreeBSD rc/NetBSD init)与 Windows/macOS 都卡在它之后。
+
+### 根因收敛(符号化 + emergency.target):PID1 在首批 fork 的 oneshot 服务后阻塞
+- 符号化 stall 时采样 RIP(microvm-bzImage 的 vmlinux-to-elf):`io_serial_out/io_serial_in`(console)、
+  `vm_interrupt`(8250)、`eoi_ioapic_pin` —— 只是稀疏唤醒时的采样点,非死锁点。
+- `systemd.unit=emergency.target` 也停在**同一点**:`Started systemd-journald` +
+  `Starting systemd-random-seed` + `Starting systemd-sysctl` 后静默。
+- 这俩是**首批真正 fork/exec 的 oneshot 服务**(此前 modprobe 也 fork 但成功 Deactivated)。它们卡住 →
+  **PID1 阻塞在 waitid**,子进程不见"Finished"。
+- journald 仍每 ~1Hz 写盘(timerfd 生效)→ **调度器/timerfd 定时器可用**,但普通任务推进停止。
+- 磁盘扇区顺序新增(非重复)→ 客机在活动,非崩溃循环;无 segfault/oops。
+- 已彻底排除(vs qemu 同 kernel+disk 到 login):LAPIC/LVTT/IOAPIC/TSC-deadline/periodic、CPUID 模型(含 host)、
+  CR0/CR4/EFER、FPU、LINT、MTRR、TSC=0、kvmclock、split/非split、PIT 有无、UART(vm-superio/polled/去 flush)、
+  nohz/highres、强制 IPI、屏蔽个别服务。
+**剩余判断**:PID1 之后首批子进程无法被正常调度/完成(fork-child 卡),疑与**调度器周期性 tick 在 ~1.2s 后停发**
+或在 child 早期执行的某 syscall(如 getrandom/futex)得不到唤醒有关;这是 Linux appliance 与 BSD(rc/init 同样在
+首批 fork 后卡)共有的最后障碍。Windows/macOS/BlissOS 在此之后。

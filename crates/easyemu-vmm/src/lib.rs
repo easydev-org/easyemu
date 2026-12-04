@@ -2043,8 +2043,18 @@ impl MicroVm {
                     // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
                     // sees a consistent chip.
                     if let Some(off) = uart8250::port_offset(addr) {
-                        for &b in data {
-                            self.uart.write(off, b);
+                        if std::env::var("EASYEMU_UART_POLL").is_ok() {
+                            // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
+                            // driver that would use IRQs onto pure polling (IER always reads 0).
+                            if off == 0 {
+                                if let Some(arc) = self.serial.as_ref() {
+                                    if let Ok(mut f) = arc.lock() { use std::io::Write; let _ = f.write_all(&data); let _ = f.flush(); }
+                                }
+                            }
+                        } else {
+                            for &b in data {
+                                self.uart.write(off, b);
+                            }
                         }
                     } else {
                         // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
@@ -2174,6 +2184,20 @@ impl MicroVm {
                     // returns 0xFF ("nothing there") - the honest value of an absent device - and we
                     // warn (throttled) so a model gap is observable instead of a silent stall.
                     if let Some(off) = uart8250::port_offset(addr) {
+                        if std::env::var("EASYEMU_UART_POLL").is_ok() {
+                            // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
+                            // IIR(2)=no-int; else 0.
+                            let rxbyte = self.serial_rx.lock().unwrap().pop_front();
+                            let v = match off {
+                                0 => rxbyte.unwrap_or(0),
+                                1 => 0,
+                                2 => 0x01,
+                                5 => if rxbyte.is_some() { 0x61 } else { 0x60 },
+                                _ => 0,
+                            };
+                            for b in data.iter_mut() { *b = v; }
+                            continue;
+                        }
                         // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
                         // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
                         let incoming: Vec<u8> = {
