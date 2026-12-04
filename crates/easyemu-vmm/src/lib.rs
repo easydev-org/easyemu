@@ -140,6 +140,7 @@ static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Diagnostic: last time a vCPU exit completed (for EASYEMU_STALL watchdog).
 static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static VMFD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 #[cfg(unix)]
 extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
@@ -211,7 +212,7 @@ pub struct MicroVm {
     split_last_tick: std::time::Instant,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
-    virtio_msi_latch: [bool; 3],
+    virtio_msi_latch: [bool; 5],
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
     virtio_irq_base: u32,
@@ -798,7 +799,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
     }
@@ -948,7 +949,7 @@ impl MicroVm {
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1059,7 +1060,7 @@ impl MicroVm {
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1931,6 +1932,35 @@ impl MicroVm {
                 }
             });
         }
+        // = INPUT WAKE PATH =========================================================================
+        // The vCPU parks in KVM_RUN on HLT when the guest is idle (a desktop sitting at the login
+        // prompt is exactly this). VNC pushes key/mouse events from its own thread; without a wake the
+        // run loop never reaches drive_irq_lines() to drain them into the virtio-input queue, so the
+        // guest sees nothing. Install a benign SIGUSR1 handler, remember our thread id, and spawn a
+        // watcher that sends SIGUSR1 to us whenever the input queue is non-empty. KVM_RUN then returns
+        // EINTR, the loop drains + fills the event buffers + raises the input IRQ, and re-enters.
+        {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = sigusr1_noop as usize;
+                sa.sa_flags = 0; // no SA_RESTART: we WANT KVM_RUN to return EINTR
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+            }
+            let bsp_tid = unsafe { libc::pthread_self() } as u64;
+            BSP_TID.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
+            let q = self.input_events.clone();
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let has = !q.lock().unwrap().is_empty();
+                if has {
+                    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                    if t != 0 {
+                        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                    }
+                }
+            });
+        }
         let mut cnt = [0u64; 8];
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
@@ -1959,9 +1989,15 @@ impl MicroVm {
                 }
             }
             let run_result = vcpu.run();
-            if std::env::var("EASYEMU_STALL").is_ok() {
-                if let Err(e) = &run_result {
-                    if e.errno() == libc::EINTR {
+            // EINTR IS ALWAYS A "GO BACK AND DRIVE IRQS", NOT AN ERROR. We break KVM_RUN on purpose to
+            // wake a HLT-parked vCPU: (a) the diagnostic stall watchdog, and (b) INPUT — when VNC pushes
+            // key/mouse events the run loop must leave KVM_RUN to drain the queue into the virtio-input
+            // event queue and raise the input IRQ (the guest is otherwise parked in select()/HLT and the
+            // queue would never be drained). `continue` returns to the top of the loop, which calls
+            // drive_irq_lines() and then re-enters KVM_RUN.
+            if let Err(e) = &run_result {
+                if e.errno() == libc::EINTR {
+                    if std::env::var("EASYEMU_STALL").is_ok() {
                         if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                             let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
                             tracing::info!(rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
@@ -1971,8 +2007,8 @@ impl MicroVm {
                                 blk_pending=self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
                                 stack=%stack, "BSP STALL STACK");
                         }
-                        continue;
                     }
+                    continue;
                 }
             }
             let ex = run_result?;
@@ -2564,15 +2600,39 @@ impl MicroVm {
             let mut tab_irq = false;
             if let Some(k) = self.input_kbd.as_mut() { kbd_irq = k.flush_events(&mem); }
             if let Some(t) = self.input_tab.as_mut() { tab_irq = t.flush_events(&mem); }
-            // Deliver a level interrupt on the input GSIs (both are within IOAPIC0 range).
-            if kbd_irq { let _ = self.vm.set_irq_line(self.virtio_irq_base + 3, true); }
-            if tab_irq { let _ = self.vm.set_irq_line(self.virtio_irq_base + 4, true); }
+            // Deliver a level interrupt on the input GSIs. GSI<24 (acpi=off, in-kernel IOAPIC0) uses
+            // KVM_IRQ_LINE; GSI>=24 (ACPI-on, our ioapic2) must be injected as an MSI through the
+            // guest-programmed IOAPIC2 redirection entry, exactly like blk/net/gpu — KVM's in-kernel
+            // irqchip has no route for those. The latch avoids re-injecting while the level is high.
+            let kbd_gsi = self.virtio_irq_base + 3;
+            let tab_gsi = self.virtio_irq_base + 4;
+            if kbd_irq {
+                if kbd_gsi >= 24 {
+                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(kbd_gsi, true) {
+                        let msi = kvm_bindings::kvm_msi { address_lo: (addr & 0xffff_ffff) as u32,
+                            address_hi: (addr >> 32) as u32, data, flags: 0, devid: 0, pad: [0; 12] };
+                        if self.vm.signal_msi(msi).is_ok() { self.virtio_msi_latch[3] = true; }
+                    }
+                } else { let _ = self.vm.set_irq_line(kbd_gsi, true); }
+            }
+            if tab_irq {
+                if tab_gsi >= 24 {
+                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(tab_gsi, true) {
+                        let msi = kvm_bindings::kvm_msi { address_lo: (addr & 0xffff_ffff) as u32,
+                            address_hi: (addr >> 32) as u32, data, flags: 0, devid: 0, pad: [0; 12] };
+                        if self.vm.signal_msi(msi).is_ok() { self.virtio_msi_latch[4] = true; }
+                    }
+                } else { let _ = self.vm.set_irq_line(tab_gsi, true); }
+            }
             if self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false) {
-                let _ = self.vm.set_irq_line(self.virtio_irq_base + 3, false);
+                if kbd_gsi >= 24 { self.virtio_msi_latch[3] = false; }
+                else { let _ = self.vm.set_irq_line(kbd_gsi, false); }
                 if let Some(k) = self.input_kbd.as_mut() { k.deassert = false; }
             }
             if self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false) {
-                let _ = self.vm.set_irq_line(self.virtio_irq_base + 4, false);
+                if tab_gsi >= 24 { self.virtio_msi_latch[4] = false; }
+                else { let _ = self.vm.set_irq_line(tab_gsi, false); }
+                if let Some(t) = self.input_tab.as_mut() { t.deassert = false; }
                 if let Some(t) = self.input_tab.as_mut() { t.deassert = false; }
             }
         }

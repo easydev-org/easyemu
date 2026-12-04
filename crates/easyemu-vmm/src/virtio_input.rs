@@ -47,26 +47,36 @@ const QUEUE_DEVICE_HIGH: u64 = 0x0a4;
 const CONFIG_GENERATION: u64 = 0x0fc;
 const CONFIG_SPACE: u64 = 0x100;
 
-// virtio_input_config selectors (linux/virtio_input.h).
+// virtio_input_config selectors (include/uapi/linux/virtio_input.h). NOTE: the ONLY selectors are
+// UN/ID_NAME/ID_SERIAL/ID_DEVIDS/PROP_BITS/EV_BITS/ABS_INFO. There is no KEY_BITS/REL_BITS/ABS_BITS:
+// per-type bitmaps are requested through EV_BITS with `subsel` = the EV_* type, and per-axis range
+// through ABS_INFO with `subsel` = the ABS_* code. Getting this wrong (e.g. answering EV_BITS with a
+// fixed type bitmap) makes the driver register no keys and the tablet report `min==max` on ABS_X.
 const CFG_ID_NAME: u8 = 0x01;
 const CFG_ID_SERIAL: u8 = 0x02;
-const CFG_ID_IDS: u8 = 0x03;
+const CFG_ID_DEVIDS: u8 = 0x03;
 const CFG_PROP_BITS: u8 = 0x10;
 const CFG_EV_BITS: u8 = 0x11;
-const CFG_ABS_BITS: u8 = 0x12;
-const CFG_KEY_BITS: u8 = 0x13;
-const CFG_REL_BITS: u8 = 0x14;
+const CFG_ABS_INFO: u8 = 0x12;
 
 // Linux input event types/codes (uapi/linux/input-event-codes.h).
 const EV_SYN: u16 = 0x00;
 const EV_KEY: u16 = 0x01;
 const EV_REL: u16 = 0x02;
 const EV_ABS: u16 = 0x03;
+const EV_MSC: u16 = 0x04;
+const EV_SW: u16 = 0x05;
+const EV_LED: u16 = 0x11;
+const EV_SND: u16 = 0x12;
+const EV_REP: u16 = 0x14;
 const SYN_REPORT: u16 = 0;
 const ABS_X: u16 = 0x00;
 const ABS_Y: u16 = 0x01;
 const REL_X: u16 = 0x00;
 const REL_Y: u16 = 0x01;
+/// Axis range the tablet reports for ABS_X/ABS_Y (and the range VNC maps pixel coords into). 0..0x7fff
+/// is the conventional absolute-pointer range; fuzz/flat/res are 0 (a tablet does not need them).
+const ABS_MAX: i32 = 0x7fff;
 
 /// One virtio_input_event (8 bytes on the wire).
 #[derive(Clone, Copy, Debug)]
@@ -170,41 +180,86 @@ impl VirtioInput {
                 u[..s.len()].copy_from_slice(s);
                 c[2] = (s.len() + 1) as u8;
             }
-            CFG_ID_IDS => {
-                // bus=0x03 (VIRTIO_ID_INPUT_BUS_VIRTIO), vendor/product/version = 0.
-                u[0] = 0x03;
+            CFG_ID_DEVIDS => {
+                // struct virtio_input_devids { le16 bustype, vendor, product, version } = 8 bytes.
+                // bustype 0x06 = BUS_VIRTIO (the driver also falls back to BUS_VIRTUAL if size < 8).
+                let ids: [u8; 8] = [0x06, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00];
+                u[..8].copy_from_slice(&ids);
                 c[2] = 8;
             }
-            CFG_PROP_BITS => { c[2] = 1; }
+            CFG_PROP_BITS => {
+                // NO INPUT_PROP bits. MEASURED against qemu's virtio-tablet (hw/input/virtio-input-hid.c):
+                // it does not advertise PROP_BITS at all. Setting INPUT_PROP_DIRECT makes libinput treat
+                // the device as an internal DIRECT tablet that MUST supply a resolution, and it then
+                // rejects ours ("missing tablet capabilities: resolution"). An ordinary absolute
+                // pointer (no prop bits) is what qemu presents and what libinput/Xorg accept.
+                c[2] = 0;
+            }
             CFG_EV_BITS => {
-                // EV_SYN + EV_KEY (+ EV_ABS for tablet, EV_REL for mouse).
+                // `subsel` is the EV_* type whose code bitmap the driver wants. The bitmap is a byte
+                // stream: byte b, bit k => code b*8+k. Return 0 (size 0) for a type we do not emit.
                 let mut bm = [0u8; 128];
-                let mut set = |t: u16| { bm[(t / 8) as usize] |= 1u8 << (t % 8); };
-                set(EV_SYN); set(EV_KEY);
-                match self.kind { InputKind::Tablet => set(EV_ABS), InputKind::Mouse => set(EV_REL), _ => {} }
-                u[..128].copy_from_slice(&bm);
-                c[2] = 128; // whole bitmap
+                let nbytes: u8 = match self.cfg_subsel as u16 {
+                    // Keyboard: report EV_KEY (all keys) and EV_REP. Tablet: EV_KEY for the buttons
+                    // plus EV_ABS. Mouse: EV_KEY + EV_REL. Some SYNs are always implied by EV_SYN
+                    // support, which the driver sets itself; it never asks for EV_SYN here.
+                    EV_KEY => match self.kind {
+                        InputKind::Keyboard => {
+                            // All key codes present. The kernel's evdev only cares that the codes we
+                            // send are declared; declaring the full range is simplest and harmless
+                            // for a KEYBOARD (it has no BTN_TOOL_* ambiguity).
+                            for b in bm.iter_mut() { *b = 0xff; }
+                            128
+                        }
+                        _ => {
+                            // A POINTER (tablet/mouse) must declare ONLY its button codes. Declaring
+                            // the full key range includes BTN_TOOL_PEN/BTN_STYLUS, so libinput
+                            // classifies it as a DRAWING TABLET and then rejects it for "missing
+                            // tablet capabilities: resolution". MEASURED against qemu's virtio-tablet,
+                            // which declares exactly these buttons (hw/input/virtio-input-hid.c
+                            // keymap_button): LEFT/RIGHT/MIDDLE, GEAR_UP/DOWN (wheel), SIDE, EXTRA,
+                            // TOUCH. We send LEFT/MIDDLE/RIGHT; declaring the wheel/extra here too is
+                            // what makes libinput a pointer, not a stylus.
+                            let mut set = |code: u16| { bm[(code / 8) as usize] |= 1u8 << (code % 8); };
+                            for &c in &[0x110u16 /*BTN_LEFT*/, 0x111/*BTN_RIGHT*/, 0x112/*BTN_MIDDLE*/,
+                                        0x115/*BTN_GEAR_UP*/, 0x116/*BTN_GEAR_DOWN*/,
+                                        0x113/*BTN_SIDE*/, 0x114/*BTN_EXTRA*/, 0x14a/*BTN_TOUCH*/] {
+                                set(c);
+                            }
+                            // Highest code is BTN_TOUCH (0x14a = 330) -> byte 41, so 42 bytes.
+                            42
+                        }
+                    },
+                    EV_REP => 1, // size 1 with no bits set: just "EV_REP supported"
+                    EV_ABS if self.kind == InputKind::Tablet => {
+                        bm[(ABS_X / 8) as usize] |= 1 << (ABS_X % 8);
+                        bm[(ABS_Y / 8) as usize] |= 1 << (ABS_Y % 8);
+                        8 // ABS codes fit in one byte (0..7); no need to ship 128
+                    }
+                    EV_REL if self.kind == InputKind::Mouse => {
+                        bm[(REL_X / 8) as usize] |= 1 << (REL_X % 8);
+                        bm[(REL_Y / 8) as usize] |= 1 << (REL_Y % 8);
+                        8
+                    }
+                    _ => 0,
+                };
+                if nbytes > 0 {
+                    u[..128].copy_from_slice(&bm);
+                }
+                c[2] = nbytes;
             }
-            CFG_ABS_BITS if self.kind == InputKind::Tablet => {
-                // Only report ABS_X if subsel==ABS_X (the driver queries per-axis to build the bitmap).
-                let mut bm = [0u8; 128];
-                if self.cfg_subsel == ABS_X as u8 { bm[0] |= 1; }
-                if self.cfg_subsel == ABS_Y as u8 { bm[0] |= 2; }
-                u[..128].copy_from_slice(&bm);
-                c[2] = 128;
-            }
-            CFG_REL_BITS if self.kind == InputKind::Mouse => {
-                let mut bm = [0u8; 128];
-                bm[0] |= 0x1 | 0x2; // REL_X, REL_Y
-                u[..128].copy_from_slice(&bm);
-                c[2] = 128;
-            }
-            CFG_KEY_BITS => {
-                // Provide an "all keys supported" bitmap for the key range the driver asks about
-                // (subsel selects the 128-key page). The kernel's evdev handles unmapped keys fine.
-                if self.kind == InputKind::Keyboard {
-                    for b in u[..128].iter_mut() { *b = 0xff; }
-                    c[2] = 128;
+            CFG_ABS_INFO if self.kind == InputKind::Tablet => {
+                // struct virtio_input_absinfo { le32 min, max, fuzz, flat, res } for axis `subsel`.
+                if self.cfg_subsel == ABS_X as u8 || self.cfg_subsel == ABS_Y as u8 {
+                    let min = 0i32;
+                    let max = ABS_MAX;
+                    let (fuzz, flat, res) = (0i32, 0i32, 0i32);
+                    u[0..4].copy_from_slice(&min.to_le_bytes());
+                    u[4..8].copy_from_slice(&max.to_le_bytes());
+                    u[8..12].copy_from_slice(&fuzz.to_le_bytes());
+                    u[12..16].copy_from_slice(&flat.to_le_bytes());
+                    u[16..20].copy_from_slice(&res.to_le_bytes());
+                    c[2] = 20;
                 } else {
                     c[2] = 0;
                 }
@@ -256,15 +311,22 @@ impl VirtioInput {
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
             QUEUE_SEL => self.queue_sel = val,
-            QUEUE_NUM => self.ring.set_num(val),
-            QUEUE_READY => self.ring.set_ready(val != 0),
-            QUEUE_DESC_LOW => { let d = &mut self.ring.desc; *d = (*d & !0xffff_ffff) | val as u64; }
-            QUEUE_DESC_HIGH => { let d = &mut self.ring.desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DRIVER_LOW => { let a = &mut self.ring.avail; *a = (*a & !0xffff_ffff) | val as u64; }
-            QUEUE_DRIVER_HIGH => { let a = &mut self.ring.avail; *a = (*a & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DEVICE_LOW => { let u = &mut self.ring.used; *u = (*u & !0xffff_ffff) | val as u64; }
-            QUEUE_DEVICE_HIGH => { let u = &mut self.ring.used; *u = (*u & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_NOTIFY => { self.flush_events(mem); return true; }
+            // virtio-input has TWO virtqueues: 0 = events (device->guest), 1 = status (guest->device).
+            // We model ONLY the event queue; the status queue (LED/force-feedback reports) is accepted
+            // but its transport register writes must NOT touch the event ring, or programming queue 1
+            // wipes the event queue's descriptors and QueueReady. So every queue register below is
+            // applied only when queue_sel == 0.
+            QUEUE_NUM => if self.queue_sel == 0 { self.ring.set_num(val) },
+            QUEUE_READY => if self.queue_sel == 0 { self.ring.set_ready(val != 0) },
+            QUEUE_DESC_LOW => if self.queue_sel == 0 { let d = &mut self.ring.desc; *d = (*d & !0xffff_ffff) | val as u64; },
+            QUEUE_DESC_HIGH => if self.queue_sel == 0 { let d = &mut self.ring.desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); },
+            QUEUE_DRIVER_LOW => if self.queue_sel == 0 { let a = &mut self.ring.avail; *a = (*a & !0xffff_ffff) | val as u64; },
+            QUEUE_DRIVER_HIGH => if self.queue_sel == 0 { let a = &mut self.ring.avail; *a = (*a & 0xffff_ffff) | ((val as u64) << 32); },
+            QUEUE_DEVICE_LOW => if self.queue_sel == 0 { let u = &mut self.ring.used; *u = (*u & !0xffff_ffff) | val as u64; },
+            QUEUE_DEVICE_HIGH => if self.queue_sel == 0 { let u = &mut self.ring.used; *u = (*u & 0xffff_ffff) | ((val as u64) << 32); },
+            // QueueNotify's written VALUE is the index of the queue being notified (virtio 1.2
+            // §4.2.3.2), NOT queue_sel. Only queue 0 (events) carries buffers we fill.
+            QUEUE_NOTIFY => { if val == 0 { self.flush_events(mem); return true; } return false; }
             INTERRUPT_ACK => {
                 self.interrupt_status &= !val;
                 if self.interrupt_status == 0 { self.irq_pending = false; self.deassert = true; }
@@ -501,6 +563,90 @@ mod tests {
         assert_eq!(read_event(&mem, 16).code, 30);
         assert_eq!(read_event(&mem, 16).value, 0);
         assert_eq!(read_event(&mem, 24).type_, EV_SYN);
+    }
+
+    /// Read a virtio_input_config field through the MMIO transport, the way the driver does: write
+    /// `select`/`subsel` into config space, then read the 136-byte config and index into it.
+    fn cfg(dev: &mut VirtioInput, select: u8, subsel: u8) -> Vec<u8> {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        dev.write(CONFIG_SPACE, &[select], &mem);
+        dev.write(CONFIG_SPACE + 1, &[subsel], &mem);
+        let mut buf = vec![0u8; 136];
+        dev.read(CONFIG_SPACE, &mut buf);
+        buf
+    }
+
+    #[test]
+    fn ev_bits_are_per_type_via_subsel() {
+        let mut dev = VirtioInput::new(InputKind::Tablet, 27);
+        // EV_KEY for a POINTER: declares pointer buttons (BTN_LEFT etc.) but NOT BTN_TOOL_PEN —
+        // otherwise libinput classifies the tablet as a stylus and rejects it for missing resolution.
+        let k = cfg(&mut dev, CFG_EV_BITS, EV_KEY as u8);
+        assert_eq!(k[2], 42, "EV_KEY bitmap covers up to BTN_TOUCH (byte 41)");
+        let get = |bm: &[u8], code: u16| bm[8 + (code / 8) as usize] & (1 << (code % 8)) != 0;
+        assert!(get(&k, 0x110), "BTN_LEFT declared");
+        assert!(get(&k, 0x14a), "BTN_TOUCH declared");
+        assert!(!get(&k, 0x140), "BTN_TOOL_PEN must NOT be declared (would be a stylus)");
+        // EV_ABS: only ABS_X and ABS_Y bits set, size 8.
+        let a = cfg(&mut dev, CFG_EV_BITS, EV_ABS as u8);
+        assert_eq!(a[2], 8, "EV_ABS bitmap size");
+        assert_eq!(a[8] & 0b11, 0b11, "ABS_X|ABS_Y bits set");
+        // EV_REL: not emitted by a tablet -> size 0.
+        let r = cfg(&mut dev, CFG_EV_BITS, EV_REL as u8);
+        assert_eq!(r[2], 0, "tablet has no EV_REL");
+    }
+
+    #[test]
+    fn abs_info_reports_min_max_so_xorg_accepts_the_axis() {
+        let mut dev = VirtioInput::new(InputKind::Tablet, 27);
+        let x = cfg(&mut dev, CFG_ABS_INFO, ABS_X as u8);
+        assert_eq!(x[2], 20, "absinfo size");
+        let min = i32::from_le_bytes([x[8], x[9], x[10], x[11]]);
+        let max = i32::from_le_bytes([x[12], x[13], x[14], x[15]]);
+        assert_eq!(min, 0);
+        assert_eq!(max, ABS_MAX);
+        assert!(max > min, "min must be < max or Xorg rejects the axis");
+        // An axis we do not have -> size 0.
+        let z = cfg(&mut dev, CFG_ABS_INFO, 0x2); // ABS_Z
+        assert_eq!(z[2], 0);
+    }
+
+    #[test]
+    fn keyboard_reports_key_and_rep_but_no_abs() {
+        let mut dev = VirtioInput::new(InputKind::Keyboard, 27);
+        assert_eq!(cfg(&mut dev, CFG_EV_BITS, EV_KEY as u8)[2], 128);
+        assert_eq!(cfg(&mut dev, CFG_EV_BITS, EV_REP as u8)[2], 1);
+        assert_eq!(cfg(&mut dev, CFG_EV_BITS, EV_ABS as u8)[2], 0);
+        // ID_DEVIDS is an 8-byte struct so the driver sets bUSTYPE (not the BUS_VIRTUAL fallback).
+        let ids = cfg(&mut dev, CFG_ID_DEVIDS, 0);
+        assert_eq!(ids[2], 8);
+    }
+
+    #[test]
+    fn status_queue_writes_do_not_clobber_the_event_ring() {
+        // Program the EVENT queue (queue 0), then program the STATUS queue (queue 1). The status
+        // queue's register writes must not touch the event ring, or the event queue loses its
+        // descriptors/QueueReady and the driver never receives an event.
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let mut dev = VirtioInput::new(InputKind::Keyboard, 27);
+        let w = |dev: &mut VirtioInput, off: u64, v: u32| dev.write(off, &v.to_le_bytes(), &mem);
+        // queue 0 (events): num=8, ready, desc/avail/used addresses.
+        w(&mut dev, QUEUE_SEL, 0);
+        w(&mut dev, QUEUE_NUM, 8);
+        w(&mut dev, QUEUE_DESC_LOW, 0x2000);
+        w(&mut dev, QUEUE_DRIVER_LOW, 0x3000);
+        w(&mut dev, QUEUE_DEVICE_LOW, 0x4000);
+        w(&mut dev, QUEUE_READY, 1);
+        assert!(dev.ring.ready && dev.ring.num == 8 && dev.ring.desc == 0x2000,
+                "event queue programmed");
+        // queue 1 (status): different addrs + ready. Must be ignored by the event ring.
+        w(&mut dev, QUEUE_SEL, 1);
+        w(&mut dev, QUEUE_NUM, 16);
+        w(&mut dev, QUEUE_DESC_LOW, 0x9000);
+        w(&mut dev, QUEUE_READY, 1);
+        assert_eq!(dev.ring.num, 8, "status queue num must not change event num");
+        assert_eq!(dev.ring.desc, 0x2000, "status queue desc must not change event desc");
+        assert!(dev.ring.ready, "event queue still ready");
     }
 
     #[test]
