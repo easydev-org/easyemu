@@ -20,13 +20,19 @@ use std::sync::{Arc, Mutex};
 use vm_superio::serial::NoEvents;
 use vm_superio::{Serial, Trigger};
 
-/// No-op interrupt trigger: this microVM's COM1 is polled (the guest reads LSR/RBR); we never raise a
-/// real IRQ line from the UART, matching the previous polled model.
-pub struct NoTrigger;
+/// The UART interrupt trigger: raises a shared "IRQ asserted" flag that the run loop uses to drive the
+/// COM1 GSI4 line. qemu delivers IRQ4 for the serial port (MEASURED: ~21k IRQ4 assertions during a
+/// boot) — the guest's serial driver uses TX-empty/RX interrupts, so without GSI4 the guest's console
+/// write path stalls waiting for an IRQ that never comes.
+#[derive(Clone)]
+pub struct SerialTrigger {
+    pub irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
-impl Trigger for NoTrigger {
+impl Trigger for SerialTrigger {
     type E = ();
     fn trigger(&self) -> Result<(), Self::E> {
+        self.irq.store(true, std::sync::atomic::Ordering::SeqCst);
         Ok(())
     }
 }
@@ -58,13 +64,17 @@ impl Write for MutexFile {
 
 /// The COM1-ish UART: a `vm-superio` `Serial` writing into a shared `File` sink.
 pub struct Uart8250 {
-    inner: Serial<NoTrigger, NoEvents, MutexFile>,
+    inner: Serial<SerialTrigger, NoEvents, MutexFile>,
+    /// Shared COM1 IRQ-asserted flag, driven by the crate's Trigger and read by the run loop.
+    pub irq: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Uart8250 {
     /// Build the UART around the shared serial-log sink.
     pub fn new(sink: SharedSink) -> Self {
-        Uart8250 { inner: Serial::new(NoTrigger, MutexFile(sink)) }
+        let irq = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let trig = SerialTrigger { irq: irq.clone() };
+        Uart8250 { inner: Serial::new(trig, MutexFile(sink)), irq }
     }
 
     /// Read a byte from bank `offset`. Returns the register value; reading RBR (offset 0, not DLAB)

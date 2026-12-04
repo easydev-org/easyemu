@@ -1329,6 +1329,21 @@ impl MicroVm {
                 let _ = vcpu.set_lapic(&lapic);
             }
         }
+        // qemu issues KVM_SET_VCPU_EVENTS + KVM_SET_MP_STATE after SET_LAPIC (strace-confirmed). The
+        // vCPU_EVENTS reset clears the pending interrupt/NMI/SMI shadow state; MP_STATE=RUNNABLE lets
+        // the vCPU run. Skipping these leaves KVM's vCPU in whatever reset state and can keep an idle
+        // (HLT) vCPU from being woken by the LAPIC timer. Match qemu.
+        {
+            let events = kvm_bindings::kvm_vcpu_events::default();
+            let _ = vcpu.set_vcpu_events(&events);
+            let mp = kvm_bindings::kvm_mp_state { mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE };
+            let _ = vcpu.set_mp_state(mp);
+            // Reset debug registers (qemu KVM_SET_DEBUGREGS): a stale DR6/DR7 can raise #DB and wedge
+            // the vCPU. Default = all zero is the architectural reset.
+            let dr = kvm_bindings::kvm_debugregs::default();
+            let _ = vcpu.set_debug_regs(&dr);
+        }
+
         // MEASURED (ioctl dump): qemu issues KVM_SET_XSAVE twice before RUN and we never do. A vCPU
         // whose XSAVE/XCR0 is unset can fault the guest's early FPU/AVX init. We round-trip the reset
         // state and set XCR0 to the architectural x87|SSE|AVX set the CPUID advertises, so FPU init
@@ -1376,6 +1391,26 @@ impl MicroVm {
                 match vcpu.set_msrs(&msrs) {
                     Ok(n) => tracing::info!(written = n, "boot MSRs (qemu acpi=off parity)"),
                     Err(er) => tracing::warn!("boot msrs: {er}"),
+                }
+            }
+        }
+        // qemu reads KVM_GET_MSR_INDEX_LIST and round-trips EVERY supported MSR through GET_MSRS/SET_MSRS
+        // (strace: a 135-entry KVM_SET_MSRS after the boot set). This forces KVM to materialize/initialize
+        // all per-vCPU MSRs — including the LAPIC-timer / TSC-deadline MSRs — instead of leaving some at
+        // an uninitialized state that can prevent the idle-vCPU timer from being armed. Replicate it.
+        {
+            use kvm_bindings::{kvm_msr_entry, Msrs};
+            if let Ok(list) = self._kvm.get_msr_index_list() {
+                let n = list.as_slice().len();
+                if n > 0 {
+                    if let Ok(mut msrs) = Msrs::new(n) {
+                        for (slot, idx) in msrs.as_mut_slice().iter_mut().zip(list.as_slice().iter()) {
+                            *slot = kvm_msr_entry { index: *idx, reserved: 0, data: 0 };
+                        }
+                        let got = vcpu.get_msrs(&mut msrs).unwrap_or(0);
+                        if got > 0 { let _ = vcpu.set_msrs(&msrs); }
+                        tracing::info!(n, got, "MSR round-trip (qemu parity)");
+                    }
                 }
             }
         }
@@ -2208,6 +2243,11 @@ impl MicroVm {
                             self.uart.enqueue_input(&incoming);
                         }
                         let v = self.uart.read(off);
+                        // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
+                        // so the level-triggered GSI4 can be re-raised on the next event.
+                        if off == 2 {
+                            self.uart.irq.store(false, std::sync::atomic::Ordering::SeqCst);
+                        }
                         for b in data.iter_mut() {
                             *b = v;
                         }
@@ -2458,6 +2498,18 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
+        // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
+        // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
+        // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
+        {
+            static SER_IRQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            let want = self.uart.irq.load(std::sync::atomic::Ordering::SeqCst);
+            let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
+            if want != had {
+                let _ = self.vm.set_irq_line(4, want);
+            }
+        }
+
         // split-irqchip: KVM has no in-kernel PIT/IOAPIC0, so the guest's 8254 timer (GSI2, per the
         // IRQ0->GSI2 MADT override) never fires and the boot clockevent dies ("clk: Disabling unused
         // clocks" then idle forever). Drive a periodic tick through the guest-programmed IOAPIC0 RTE

@@ -716,3 +716,17 @@ qemu full-irqchip 也停、仅 split 到 login;easyemu split 也停且客机不�
 (MTRR/FPU/LINT/TSC/CPUID/kvmclock/split/PIT/UART/clocksource/nohz/路由)均已对齐或排除。**剩差异在 KVM 内核对
 halted vCPU 的 LAPIC 一次性/TSC-deadline 定时器唤醒**,疑似与**嵌套 KVM** 相关——需要裸机 KVM 复验或 KVM 内核侧
 插桩才能定位,超出 userspace 配置可控范围。Linux appliance / FreeBSD rc / NetBSD init 均卡在此(LAPIC 唤醒)之后。
+
+### strace 级对照 qemu(重要证据)
+用 `strace -f -e trace=ioctl` 抓 qemu 的完整 KVM ioctl 序列,发现我们缺的项(均已补齐):
+- `KVM_SET_VCPU_EVENTS` + `KVM_SET_MP_STATE`(SET_LAPIC 之后)→ 已加(清中断/NMI shadow,置 RUNNABLE)。
+- `KVM_SET_DEBUGREGS`(复位)→ 已加。
+- **全 MSR round-trip**:qemu `KVM_GET_MSR_INDEX_LIST` → GET_MSRS 全部 → SET_MSRS(实测 135 条写入)。
+  已加(105 索引,读 91)。这会强制 KVM 物化所有 per-vCPU MSR(含 LAPIC 定时器/TSC-deadline)。
+- `KVM_IRQ_LINE_STATUS` 实测分布:**irq=4 共 21608 次、irq=23 共 1320 次**。
+  → qemu **大量驱动 COM1 串口 IRQ(4)**(TX-empty/RX)和 virtio(23)。
+  我们的 vm-superio UART 之前用 `NoTrigger`(**从不发 IRQ4**)。已改成 `SerialTrigger`(crate 每次请求中断时
+  置位共享 flag);run loop 在 `drive_irq_lines` 里按 flag 驱动 GSI4 电平,guest 读 IIR(offset2)时清除。
+
+结论:以上都是与 qemu 的真实对齐(正确性修复)。但**都未能解开那个 userspace 停滞**——full 336 行、split 343 行,
+仍停在 systemd 首批 fork 服务后。serial IRQ4 单独注入也未解锁(guest 控制台本就在输出,非卡在串口 IRQ)。
