@@ -338,6 +338,12 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
             tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available (or disabled via EASYEMU_NO_TSD)");
         }
     }
+    // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
+    // initializes KVM's in-kernel clock subsystem early; skipping it can leave the LAPIC/timer clock
+    // base uninitialized so an idle (HLT) vCPU's one-shot timer never fires. Do the same.
+    {
+        let _ = vm.get_clock();
+    }
     // PIT is optional; gate it so we can test with and without. With SPLIT_IRQCHIP the in-kernel PIT
     // can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
     if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") && std::env::var("EASYEMU_SPLIT").is_err() {
