@@ -621,3 +621,15 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 - **NetBSD(netbsd-MICROVM)**: 必须 `console=com`(非 com0)。`virtio_mmio.device=512@0xfeb00000:5` → `virtio0 ld0`, `root on ld0a`、`root file system type: ffs`、`kernel boot time: 120ms`(进入 init/userspace),但 `interrupting on -1`(IRQ5 intr_establish 失败)导致 rc 事件循环停。改用 `:24` 则 `interrupting on 24` 有效、ld0 绑定成功,但 probe 后停在 "waiting for devices"。**剩余:让 NetBSD 同时拿到有效中断并完成设备/根挂载。**
 
 关键实现(已提交):microvm `EASYEMU_ACPI=0` 走 qemu 的 acpi=off 布局——MP 表 + virtio IRQ base=5 + 自动追加 `virtio_mmio.device=512@0x<base>:<irq>`;用户显式给了 hint 则不重复追加。
+
+### 用 ghcr easyfsmod 内核实测：Linux/FreeBSD/NetBSD 到"挂根+进入 userspace"后 stall 的共同点
+- **Linux(debian appliance 内核)+ACPI on**: systemd 257 起来、挂 ext4 根、跑完 journald/modprobe/多个 mount,
+  在 `systemd-random-seed`/`systemd-sysctl` 并行启动点 stall(guest 时间 ~1.1s 冻住,非慢)。
+- LAPIC 诊断(stall 时):`lvt_timer=0x400ec`(周期、未屏蔽)但 **`ticr=0`(计数为 0,不触发)**、`tdcr=0`(TSC-deadline 未装载)、
+  `irr=isr=0`(无 pending)。即客机进 idle 等待一个**被期待会来却不来的定时器** → vCPU 停在 KVM_RUN(HLT)。
+- 对照:**Arch i3 自定义内核能到登录**(login=10),说明本 stall 与内核的 clockevent 选择相关;appliance 用
+  TSC-deadline/percpu tick,Arch 不同。`EASYEMU_NO_TSD`、`nohz=off`、`highres=off` 均不能解。
+- **qemu 对照**:qemu 跑同一 NetBSD 内核能到 `/etc/rc` + fsck(随后因磁盘 dirty 崩),比 easyemu(停在 init)走得远。
+- **结论**:Linux appliance / FreeBSD rc / NetBSD init 三者都卡在"userspace 并行启动后的 idle 唤醒"。根因是
+  **TSC-deadline(以及 idle 定时器)在 kernel 使用它时不投递**,与之前多 vCPU 调查发现的同一类缺陷一致。
+  这是当前三 OS 一起到登录/rc 的最后一道系统性障碍。
