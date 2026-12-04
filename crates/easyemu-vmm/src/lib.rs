@@ -3037,6 +3037,17 @@ pub fn kvm_available() -> bool {
 /// Install the SIGTERM/SIGINT handler early (before VM creation), so a supervisor's stop request during
 /// setup is not the default terminate action but sets `SHUTDOWN`: the run loop then sees it and returns
 /// Ok, letting destructors flush the overlay and close fds. Safe to call more than once.
+/// Ask a running `MicroVm::run()` to stop cleanly (same flag SIGTERM sets). Used by the daemon's
+/// `stop` command. The run loop returns Ok and destructors flush the overlay.
+pub fn request_stop() {
+    SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+    }
+}
+
 pub fn install_signal_handlers() {
     SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGTERM/SIGINT; sigaction reads it for

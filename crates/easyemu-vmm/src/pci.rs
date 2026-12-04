@@ -94,7 +94,7 @@ impl PciDevice for HostBridge {
 }
 
 /// A PCI function attached to the bridge.
-pub trait PciDevice {
+pub trait PciDevice: Send {
     fn vendor_id(&self) -> u16;
     fn device_id(&self) -> u16;
     fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)

@@ -9,6 +9,8 @@ use std::process::ExitCode;
 
 use easyemu_config::MachineConfig;
 
+mod daemon;
+
 fn main() -> ExitCode {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -22,6 +24,13 @@ fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("easyemu run: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
+        Some("serve") => match serve(args.collect()) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("easyemu serve: {e:#}");
                 ExitCode::FAILURE
             }
         },
@@ -42,6 +51,92 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+/// `easyemu serve --config machine.toml --listen 127.0.0.1:8080` — run the VM and expose an HTTP
+/// control plane (a drop-in-shaped subset of easyvm's daemon API: POST /api/command, GET /api/state,
+/// /api/screen.png). The VM runs on a worker thread; the HTTP thread drives it via shared handles.
+fn serve(args: Vec<String>) -> anyhow::Result<()> {
+    let mut config_path: Option<String> = None;
+    let mut listen = "127.0.0.1:8080".to_string();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--config" => config_path = it.next(),
+            "--listen" => listen = it.next().ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?,
+            other => anyhow::bail!("unknown flag {other:?}"),
+        }
+    }
+    let path = config_path.ok_or_else(|| anyhow::anyhow!("serve: --config is required"))?;
+    let text = std::fs::read_to_string(&path)?;
+    let config = MachineConfig::from_toml(&text)?;
+    tracing::info!(machine = ?config.machine, "serve: loaded config");
+    easyemu_vmm::install_signal_handlers();
+    if !easyemu_vmm::kvm_available() {
+        anyhow::bail!("KVM is not available (/dev/kvm missing)");
+    }
+    let mut vm = match config.machine {
+        easyemu_config::MachineKind::Pc => {
+            if config.kernel.is_some() { easyemu_vmm::MicroVm::create_pc_kernel(&config)? }
+            else { easyemu_vmm::MicroVm::create_pc(&config)? }
+        }
+        easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
+    };
+    // Capture the control handles BEFORE the VM moves to the run thread.
+    let input = vm.input_queue();
+    let fb = vm.display_fb();
+    let vnc = config.display.as_ref().map(|d| d.vnc.clone());
+    // Guest agent address: the guest's bridge IP is unknown to us generically; the share/net config
+    // points at the host bridge. We expose the agent only if the caller set net + the guest IP is
+    // derivable. For now leave agent_addr None unless a metrics/share host hints it; the `/api/command
+    // agent` path reports "no guest agent configured" cleanly.
+    let agent_addr: Option<String> = None;
+    let running = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let control = std::sync::Arc::new(daemon::VmControl {
+        input,
+        fb,
+        agent_addr,
+        running: running.clone(),
+        started: std::time::SystemTime::now(),
+        vnc: vnc.clone(),
+    });
+
+    // Start the display/share/metrics listeners (so the daemon's screenshot has a framebuffer and the
+    // guest has its network/share, same as `run`).
+    if let Some(disp) = &config.display {
+        if let Some(fb) = &control.fb {
+            let _ = easyemu_vmm::vnc::spawn_with_input(&disp.vnc, fb.clone(), control.input.clone());
+        }
+    }
+    if let Some(sh) = &config.share {
+        let _ = easyemu_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir));
+    }
+    if let Some(m) = &config.metrics {
+        let _ = easyemu_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir));
+    }
+
+    // Run the VM on a worker thread (run() blocks). When it stops, mark not-running.
+    let run_running = running.clone();
+    std::thread::spawn(move || {
+        if let Err(e) = vm.run() {
+            tracing::warn!(err = %e, "VM run ended with error");
+        }
+        run_running.store(false, std::sync::atomic::Ordering::SeqCst);
+        tracing::info!("serve: VM run thread finished");
+    });
+
+    let d = daemon::Daemon::serve(&listen, control)?;
+    tracing::info!(addr = %d.addr, "easyemu serve: control API listening (POST /api/command, GET /api/state, /api/screen.png)");
+    if let Some(v) = &vnc { tracing::info!(vnc = %v, "VNC"); }
+    tracing::info!("ready");
+    // Block until the VM stops — via SIGTERM/SIGINT (sets SHUTDOWN, kicks the vCPU) or the daemon's
+    // `stop` command (request_stop). Either way `running` flips false when the run thread exits, so the
+    // process then returns and destructors flush the overlay.
+    while running.load(std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+    }
+    tracing::info!("stopped");
+    Ok(())
 }
 
 /// `easyemu agent` — drive the in-guest easyvm-agent over HTTP (the guest must be reachable on the
