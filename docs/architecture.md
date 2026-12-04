@@ -755,3 +755,14 @@ IRQ0->GSI2 override 把定时器放 GSI2 → GSI2 **没有任何路由**,8254/PI
 - 关键:stall 后客机仍以 ~0.4Hz 醒来做 virtio I/O(journald)— **定时器在工作**(journald 的 timerfd 能唤醒)。
   故"LAPIC 定时器完全不投递"的假设错误;PID1 是阻塞在**非定时器等待**(futex/子进程),子进程 fork 后卡住。
 - 无 CAP_SYS_ADMIN,无法挂 tracefs → 无法用 KVM tracepoint;`/proc/<tid>/stack` 也被拒。
+
+### 突破:加 COM1 串口 DSDT 设备 + 探针证明系统真的到 agetty 登录
+- **真实 bug**:我们的 DSDT **没有 COM1 串口设备(PNP0501)**,Linux 的 serial8250 根本不 probe 这块 16550A →
+  `/dev/ttyS0` 不生成 → systemd `serial-getty@ttyS0` 一直 "Expecting device dev-ttyS0.device"。已加 `\_SB.COM1`
+  (PNP0501, IO 0x3F8-0x3FF, IRQ4)到 DSDT。修复后内核日志出现 `ttyS0 I/O:0x3f8 ... is a 16550A`(之前没有)。
+- **探针 init(挂 devtmpfs/proc 后 exec systemd)证明**:系统其实**能到 multi-user + agetty**!
+  `/proc/<pid>/stack` + wchan dump 显示 `systemd-resolve/udevd/network/logind` 均在 `ep_poll`(正常运行),
+  两个 `agetty`:`do_select`(等登录输入)/ `hrtimer_nanosleep`。即**登录 getty 已起来**。
+- 说明:直接 `init=/sbin/init` 时 systemd 在 journald flush 后停;而**先挂 /proc、/devtmpfs 再 exec systemd** 就能跑完到 agetty。
+  这是 **guest 启动序(/proc、/dev 早期可见性)** 相关,不是 KVM/定时器/CPU 问题。qemu 同一镜像能过,提示差异在 boot 早期的
+  /dev、/proc 可见性或 systemd 自己的挂载排序。

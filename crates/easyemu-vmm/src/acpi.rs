@@ -166,6 +166,13 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
         }
+        // COM1 16550A UART (PNP0501) at 0x3F8, IRQ4. Without a DSDT entry for the serial device, Linux's
+        // serial8250 never probes the legacy UART on this (ACPI) machine, so /dev/ttyS0 is never created
+        // and systemd's serial-getty@ttyS0 waits forever ("Expecting device dev-ttyS0.device"). qemu's
+        // microvm describes the serial port in ACPI and the guest gets a working ttyS0. Add it here.
+        if ecam.is_none() {
+            inner.extend_from_slice(&aml_serial());
+        }
         // Fixed-feature power button (PNP0C0C), matching qemu microvm's acpi_dsdt_add_power_button.
         // Only meaningful for the microvm machine (pc gets a real LPC/PM); harmless elsewhere and keeps
         // the DSDT shape close to the reference.
@@ -772,6 +779,47 @@ fn aml_ged(ged_gsi: u32) -> Vec<u8> {
         body.extend_from_slice(&meth);
     }
     let name = b"GED_"; // AML NameSeg is exactly 4 bytes; qemu's GED_DEVICE is "GED", padded to "GED_".
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B); dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
+}
+
+/// Build the COM1 serial device `\_SB.COM1` (PNP0501) at I/O 0x3F8-0x3FF, IRQ4, mirroring qemu
+/// microvm's serial ACPI description. The kernel's serial8250 driver binds it and creates /dev/ttyS0,
+/// which systemd's serial-getty@ttyS0 needs.
+fn aml_serial() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0501")
+    body.push(0x08); body.extend_from_slice(b"_HID");
+    body.push(0x0D); body.extend_from_slice(b"PNP0501"); body.push(0x00);
+    // Name(_UID, 1)
+    body.push(0x08); body.extend_from_slice(b"_UID");
+    body.push(0x0A); body.push(0x01);
+    // _CRS: IO(0x3F8-0x3FF) + IRQ(4)
+    let mut res = Vec::new();
+    // IO Port descriptor (0x47): IO decode, min 0x3F8, max 0x3FF, align 0, len 8
+    res.push(0x47);
+    res.push(0x01); // IO decode
+    res.extend_from_slice(&0x3F8u16.to_le_bytes());
+    res.extend_from_slice(&0x3FFu16.to_le_bytes());
+    res.push(0x00); // alignment
+    res.push(0x08); // length = 8
+    // IRQ descriptor (0x22): IRQ 4, edge, active-high
+    res.push(0x22);
+    res.extend_from_slice(&4u16.to_le_bytes());
+    res.push(0x79); res.push(0x00); // EndTag
+    let mut crs = Vec::new();
+    crs.push(0x11);
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+    let name = b"COM1";
     let content_len = name.len() + body.len();
     let mut dev = Vec::new();
     dev.push(0x5B); dev.push(0x82);
