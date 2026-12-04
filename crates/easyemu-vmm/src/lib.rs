@@ -166,6 +166,59 @@ static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 fn now_millis() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
+
+/// = AP -> BSP IO FORWARDING ==================================================================
+///
+/// The BSP thread owns ALL device state (`self`), so only it can correctly service an MMIO/PIO
+/// access. An AP that hits an IO exit must NOT answer from a fake stub (returning 0/0xff rejected the
+/// guest's virtio-blk with "Wrong magic 0x0" and broke root mount). Instead the AP enqueues the access,
+/// kicks the BSP out of KVM_RUN, and blocks until the BSP has performed it against the real device.
+/// This keeps every device single-threaded (no data races, no hot-path locks) while giving the AP the
+/// SAME device view as the BSP — the essential property Cloud Hypervisor gets from a shared Bus.
+struct IoReq {
+    mmio: bool,
+    write: bool,
+    addr: u64,
+    data: Vec<u8>,
+    /// Result: (bytes out, stop-flag), filled by the servicer.
+    result: std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, bool)>>>,
+}
+static IO_QUEUE: std::sync::Mutex<Vec<IoReq>> = std::sync::Mutex::new(Vec::new());
+
+/// BSP loop: drain AP IO requests and service them via `service` (real device on `&mut self`).
+fn drain_ap_io<F: FnMut(bool, bool, u64, &mut [u8]) -> bool>(mut service: F) -> bool {
+    let mut stop_any = false;
+    loop {
+        let req = match IO_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
+            Some(r) => r,
+            None => break,
+        };
+        let mut data = req.data;
+        let stop = service(req.mmio, req.write, req.addr, &mut data);
+        if stop { stop_any = true; }
+        *req.result.lock().unwrap_or_else(|e| e.into_inner()) = Some((data, stop));
+    }
+    stop_any
+}
+
+/// AP thread: forward one IO access to the BSP and block for the result. Returns (data, stop).
+fn forward_io_to_bsp(mmio: bool, write: bool, addr: u64, data: &[u8]) -> (Vec<u8>, bool) {
+    let result = std::sync::Arc::new(std::sync::Mutex::new(None));
+    IO_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(IoReq {
+        mmio, write, addr, data: data.to_vec(), result: result.clone(),
+    });
+    notify_wake();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    loop {
+        if let Some(v) = result.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            return v;
+        }
+        if std::time::Instant::now() > deadline {
+            return (data.to_vec(), false);
+        }
+        std::thread::yield_now();
+    }
+}
 /// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
@@ -1669,6 +1722,87 @@ impl MicroVm {
     }
 
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
+    /// Service one IO/MMIO access from an AP thread against the REAL devices. The BSP owns all
+    /// device state, so in the current design the AP forwards here through `forward_io_to_bsp` and the
+    /// BSP loop calls this — giving the AP the same device view as the BSP (CH's shared-Bus property).
+    /// Covers the ranges an AP realistically touches during boot: UART (PIO), virtio-mmio, IOAPIC0
+    /// (split), and PCI ECAM. Anything else is a benign read of 0 / ignored write.
+    fn service_io_from_ap(&mut self, mmio: bool, write: bool, addr: u64, data: &mut [u8]) -> bool {
+        if !mmio {
+            // = COM1 UART (PIO 0x3F8..0x3FF) =========================================
+            if let Some(off) = uart8250::port_offset(addr as u16) {
+                if write {
+                    for &b in data.iter() { self.uart.write(off, b); }
+                } else {
+                    let v = self.uart.read(off);
+                    for b in data.iter_mut() { *b = v; }
+                }
+            } else if write {
+                // other PIO writes ignored on the AP (in-kernel PIT/PIC absorb legacy ones)
+            } else {
+                for b in data.iter_mut() { *b = 0xff; }
+            }
+            return false;
+        }
+        // = PCI ECAM =================================================================
+        if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
+            let o = addr - self.ecam_base;
+            let bus = ((o >> 20) & 0xff) as u8;
+            let dev = ((o >> 15) & 0x1f) as u8;
+            let func = ((o >> 12) & 0x7) as u8;
+            let reg = (o & 0xfff) as u8;
+            if write {
+                let mut v=[0u8;4]; for (i,b) in data.iter().take(4).enumerate(){v[i]=*b;}
+                if let Some(br)=self.pci.as_mut(){ br.write_config(bus,dev,func,reg,data.len(),u32::from_le_bytes(v)); }
+            } else {
+                match self.pci.as_mut() {
+                    Some(br)=>{ let v=br.read_config(bus,dev,func,reg,data.len()); for (i,b) in data.iter_mut().enumerate(){*b=(v>>(8*i)) as u8;} }
+                    None=>{ for b in data.iter_mut(){*b=0xff;} }
+                }
+            }
+            return false;
+        }
+        // = IOAPIC0 (split-irqchip userspace model) ==================================
+        if self.split_irqchip && self.ioapic0.owns_addr(addr) {
+            if write { self.ioapic0.write(addr, data); } else { self.ioapic0.read(addr, data); }
+            return false;
+        }
+        // = virtio-mmio devices ======================================================
+        let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
+        let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+        let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+        let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+        let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+        let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+        let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
+        if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+            if write { if let Some(g)=self.gpu.as_mut(){g.write(gpu_off,data,&self.memory);} }
+            else if let Some(g)=self.gpu.as_ref(){g.read(gpu_off,data);}
+        } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+            if write { if let Some(k)=self.input_kbd.as_mut(){k.write(kbd_off,data,&self.memory);} }
+            else if let Some(k)=self.input_kbd.as_ref(){k.read(kbd_off,data);}
+        } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+            if write { if let Some(t)=self.input_tab.as_mut(){t.write(tab_off,data,&self.memory);} }
+            else if let Some(t)=self.input_tab.as_ref(){t.read(tab_off,data);}
+        } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+            if write { if let Some(b)=self.balloon.as_mut(){b.write(balloon_off,data,&self.memory);} }
+            else if let Some(b)=self.balloon.as_ref(){b.read(balloon_off,data);}
+        } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+            if write { if let Some(b)=self.hot_blk.as_mut(){b.write(hot_off,data,&self.memory);} }
+            else if let Some(b)=self.hot_blk.as_ref(){b.read(hot_off,data);}
+        } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+            if write { if let Some(n)=self.net.as_mut(){n.write(net_off,data,&self.memory);} }
+            else if let Some(n)=self.net.as_ref(){n.read(net_off,data);}
+        } else if blk_off < VIRTIO_MMIO_LEN {
+            if write { self.blk.as_mut().map(|b| b.write(blk_off,data,&self.memory)); }
+            else if let Some(blk)=self.blk.as_ref() { blk.read(blk_off,data); }
+            else { for b in data.iter_mut(){*b=0;} }
+        } else {
+            if !write { for b in data.iter_mut(){*b=0xff;} }
+        }
+        false
+    }
+
     pub fn run(&mut self) -> Result<(), VmmError> {
         SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         VM_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2072,7 +2206,7 @@ impl MicroVm {
                     // moves it to RUNNABLE at the SIPI vector. Forcing APICBASE/LAPIC on from reset made
                     // the AP execute at the firmware reset vector (0xF0000:0xFFF0) -> triple fault.
                 }
-                let mut ap_ser = ap_serial.as_ref().and_then(|f| {
+                let _ap_ser = ap_serial.as_ref().and_then(|f| {
                     use std::os::unix::io::AsRawFd;
                     // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
                     let fd = unsafe { libc::dup(f.as_raw_fd()) };
@@ -2110,16 +2244,17 @@ impl MicroVm {
                         LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
                         match ap_vcpu.run() {
                             Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => { tracing::warn!(ap, "AP shutdown/ierr"); break; }
-                            Ok(VcpuExit::MmioRead(_, data)) => { cnt[2]+=1; for b in data.iter_mut() { *b = 0; } }
-                            Ok(VcpuExit::MmioWrite(..)) => { cnt[3]+=1; }
-                            Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1; if tracing::enabled!(tracing::Level::DEBUG) && cnt[1] < 20 { tracing::info!(ap, port=format!("{:#x}",port), "AP IoIn"); } 
-                                // Serial LSR (0x3fd): report THR-empty (0x20) + data-ready so the guest's
-                                // serial output path makes progress; other ports read 0xff.
-                                if port == 0x3fd { for b in data.iter_mut() { *b = 0x60; } } else { for b in data.iter_mut() { *b = 0xff; } }
+                            Ok(VcpuExit::MmioRead(a, data)) => { cnt[2]+=1;
+                                let (out, _stop) = forward_io_to_bsp(true, false, a, data);
+                                for (i, b) in data.iter_mut().enumerate() { *b = out.get(i).copied().unwrap_or(0); }
                             }
-                            Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1; if tracing::enabled!(tracing::Level::DEBUG) && cnt[0] < 20 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut"); }
-                                if tracing::enabled!(tracing::Level::DEBUG) && cnt[0] > 7800 && cnt[0] < 7804 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut late"); }
-                                if port == 0x3f8 { if let Some(f) = ap_ser.as_mut() { use std::io::Write; let _ = f.write_all(d); let _ = f.flush(); } }
+                            Ok(VcpuExit::MmioWrite(a, d)) => { cnt[3]+=1; let _ = forward_io_to_bsp(true, true, a, d); }
+                            Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1;
+                                let (out, _stop) = forward_io_to_bsp(false, false, port as u64, data);
+                                for (i, b) in data.iter_mut().enumerate() { *b = out.get(i).copied().unwrap_or(0xff); }
+                            }
+                            Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1;
+                                let _ = forward_io_to_bsp(false, true, port as u64, d);
                             }
                             Ok(VcpuExit::Hlt) => { cnt[4]+=1; }
                             Ok(_) => { cnt[7]+=1; }
@@ -2276,6 +2411,12 @@ impl MicroVm {
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+            // Service any IO an AP forwarded (it owns no device state; we do). Done every iteration so
+            // a forwarded access is handled as soon as the wake lands.
+            {
+                let stop = drain_ap_io(|mmio, write, addr, data| self.service_io_from_ap(mmio, write, addr, data));
+                if stop { return Ok(()); }
+            }
             self.drive_irq_lines();
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
