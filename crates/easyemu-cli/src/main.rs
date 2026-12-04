@@ -73,6 +73,12 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
     };
     tracing::info!("guest created; running until it halts (serial -> {:?})", config.serial_log);
+    if std::env::var("EASYEMU_NO_BOOT").is_ok() {
+        // Diagnostic: hold the fully-built VMM idle without running the vCPU, so its own memory
+        // footprint can be measured with the guest RAM still untouched (lazy mmap). Sleeps forever.
+        tracing::info!("EASYEMU_NO_BOOT: VM built, vCPU not started; idling for footprint measurement");
+        loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
+    }
     if let Some(disp) = &config.display {
         match vm.display_fb() {
             Some(fb) => match easyemu_vmm::vnc::spawn(&disp.vnc, fb) {

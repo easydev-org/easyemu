@@ -12,6 +12,10 @@
 
 pub const IOAPIC2_BASE: u64 = 0xFED0_0000;
 pub const IOAPIC2_SIZE: u64 = 0x1000;
+/// Primary IOAPIC (IOAPIC0) base. Under split-irqchip KVM drops the in-kernel IOAPIC0, so it reads
+/// back all-ones and Linux "skips" it — leaving GSI 0-23 (PIT timer on GSI2, GED on GSI9, ...) with no
+/// route. qemu emulates IOAPIC0 in userspace for split mode; we do the same. GSI base 0, 24 entries.
+pub const IOAPIC0_BASE: u64 = 0xFEC0_0000;
 /// GSI base of IOAPIC2 (qemu IO_APIC_SECONDARY_IRQBASE): GSIs 24..47.
 pub const IOAPIC2_GSI_BASE: u32 = 24;
 const NUM_RTE: usize = 24;
@@ -42,6 +46,8 @@ pub struct IoApic2 {
     id: u32,
     ioregsel: u32,
     rte: [Rte; NUM_RTE],
+    base: u64,
+    gsi_base: u32,
 }
 
 impl Default for IoApic2 {
@@ -50,15 +56,28 @@ impl Default for IoApic2 {
 
 impl IoApic2 {
     pub fn new() -> Self {
-        IoApic2 { id: 1, ioregsel: 0, rte: [Rte::default(); NUM_RTE] }
+        IoApic2 { id: 1, ioregsel: 0, rte: [Rte::default(); NUM_RTE], base: IOAPIC2_BASE, gsi_base: IOAPIC2_GSI_BASE }
+    }
+
+    /// Build a userspace IOAPIC at an arbitrary base / GSI base / id. IOAPIC0 =
+    /// `with(IOAPIC0_BASE, 0, 0)`; IOAPIC2 = `new()`.
+    pub fn with(base: u64, gsi_base: u32, id: u32) -> Self {
+        IoApic2 { id, ioregsel: 0, rte: [Rte::default(); NUM_RTE], base, gsi_base }
     }
 
     pub fn owns(addr: u64) -> bool { addr >= IOAPIC2_BASE && addr < IOAPIC2_BASE + IOAPIC2_SIZE }
+    pub fn owns_addr(&self, addr: u64) -> bool { addr >= self.base && addr < self.base + IOAPIC2_SIZE }
+    /// Current IOREGSEL index (diagnostic).
+    pub fn sel(&self) -> u32 { self.ioregsel }
 
     fn reg_read(&self, reg: u32) -> u32 {
         match reg {
             REG_ID => self.id << 24,
-            REG_VER => (0x11 << 16) | ((NUM_RTE as u32 - 1) << 0), // version 0x11, max redirection-1
+            // IOAPIC version register layout (Intel 82093AA): bits 0-7 = version, bits 16-23 =
+            // maximum redirection entry (NUM_RTE-1). qemu reports version 0x20 for both IOAPICs;
+            // we had the fields swapped (version in 16-23), so Linux logged "version 23" and derived
+            // the wrong pin count (GSI 24-41 instead of 24-47). Match qemu exactly.
+            REG_VER => (0x20 << 0) | (((NUM_RTE as u32) - 1) << 16),
             REG_ARB => 0,
             r if r >= RTE_BASE => {
                 let idx = ((r - RTE_BASE) / 2) as usize;
@@ -84,7 +103,7 @@ impl IoApic2 {
     }
 
     pub fn read(&mut self, addr: u64, data: &mut [u8]) {
-        let off = addr - IOAPIC2_BASE;
+        let off = addr - self.base;
         let v = if off == IOREGSEL { self.ioregsel } else if off == IOWIN { self.reg_read(self.ioregsel) } else { 0 };
         for (i, b) in data.iter_mut().enumerate() {
             *b = (v >> (8 * (i & 3))) as u8; // little-endian lane within a dword access
@@ -92,24 +111,25 @@ impl IoApic2 {
     }
 
     pub fn write(&mut self, addr: u64, data: &[u8]) {
-        let off = addr - IOAPIC2_BASE;
+        let off = addr - self.base;
         let v = data.iter().take(4).enumerate().fold(0u32, |a, (i, b)| a | ((*b as u32) << (8 * i)));
         if off == IOREGSEL { self.ioregsel = v; }
         else if off == IOWIN { self.reg_write(self.ioregsel, v); }
     }
 
-    /// Translate a raised GSI (>= IOAPIC2_GSI_BASE) into an MSI (LAPIC address, data) to inject, if the
+    /// Translate a raised GSI (>= our GSI base) into an MSI (LAPIC address, data) to inject, if the
     /// corresponding RTE is programmed and unmasked. Returns None if masked or out of range.
     pub fn msi_for_gsi(&self, gsi: u32, level: bool) -> Option<(u64, u32)> {
-        if gsi < IOAPIC2_GSI_BASE { return None; }
-        let idx = (gsi - IOAPIC2_GSI_BASE) as usize;
+        if gsi < self.gsi_base { return None; }
+        let idx = (gsi - self.gsi_base) as usize;
         if idx >= NUM_RTE { return None; }
         let rte = self.rte[idx];
         if rte.masked() { return None; }
         let vec = rte.vector();
         if vec == 0 { return None; }
         // Fixed-delivery to the destination LAPIC: MSI address = 0xFEE00000 | (dest << 12).
-        let addr = 0xFEE0_0000u64 | ((rte.dest() as u64) << 12);
+        let dest = if std::env::var("EASYEMU_IRQ_PIN_BSP").is_ok() { 0 } else { rte.dest() };
+        let addr = 0xFEE0_0000u64 | ((dest as u64) << 12);
         // Level-triggered RTEs set bit 15 (trigger mode) in lo; we don't model level re-assert here
         // beyond the poll loop's deassert handling, so the data is just the vector.
         let _ = level;
@@ -131,7 +151,8 @@ mod tests {
         io.write(IOAPIC2_BASE + IOREGSEL, &REG_VER.to_le_bytes());
         io.read(IOAPIC2_BASE + IOWIN, &mut b);
         let ver = u32::from_le_bytes(b);
-        assert_eq!(ver & 0xff, NUM_RTE as u32 - 1, "max redirection = 23");
+        assert_eq!(ver & 0xff, 0x20, "version 0x20 (matches qemu)");
+        assert_eq!((ver >> 16) & 0xff, NUM_RTE as u32 - 1, "max redirection = 23");
     }
 
     #[test]

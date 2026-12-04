@@ -35,6 +35,7 @@ pub mod virtio_pci_net;
 pub type GuestMem = GuestMemoryMmap;
 
 pub mod uart8250;
+pub mod virtio_ring;
 pub mod virtio_blk;
 pub mod virtio_gpu;
 pub mod vnc;
@@ -135,6 +136,7 @@ static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 /// Diagnostic: last time a vCPU exit completed (for EASYEMU_STALL watchdog).
 static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static VMFD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 #[cfg(unix)]
 extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
 
@@ -196,6 +198,13 @@ pub struct MicroVm {
     ged: ged::Ged,
     /// Second IOAPIC (microvm): userspace-emulated at 0xfed00000; its RTEs deliver GSI 24+ as MSI.
     ioapic2: ioapic::IoApic2,
+    /// Userspace IOAPIC0 at 0xfec00000 for split-irqchip (KVM drops the in-kernel one). Serviced via
+    /// MMIO below; drives GSI 0-23 (PIT timer GSI2, GED GSI9, ...). Always present but only read/written
+    /// when split is enabled (otherwise KVM's in-kernel IOAPIC handles it).
+    ioapic0: ioapic::IoApic2,
+    split_irqchip: bool,
+    /// Last time we injected a split-mode GSI2 (8254) tick via IOAPIC0's RTE.
+    split_last_tick: std::time::Instant,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
     virtio_msi_latch: [bool; 3],
@@ -714,7 +723,7 @@ impl MicroVm {
             }
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
     }
@@ -863,7 +872,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -972,7 +981,7 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), virtio_msi_latch: [false; 3], serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1199,6 +1208,10 @@ impl MicroVm {
 
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
+        {
+            use std::os::unix::io::AsRawFd;
+            let _ = VMFD.set(self.vm.as_raw_fd());
+        }
         let mut vcpu = self.vm.create_vcpu(0)?;
         // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms
         // against a correct rate. MEASURED: qemu does KVM_GET_TSC_KHZ/KVM_SET_TSC_KHZ; without a
@@ -1562,8 +1575,17 @@ impl MicroVm {
                 let aleaf = ap_cpuid.as_mut_slice();
                 let ncpu = self.vcpus as u32;
                 for e in aleaf.iter_mut() {
-                    if (e.function == 0xb || e.function == 0x1f) && e.index == 0 {
-                        e.ebx = ncpu.max(1);
+                    if e.function == 0x1 {
+                        // Leaf 1 EBX[31:24] = initial APIC ID. Without patching this, every AP reports
+                        // APIC ID 0 (same as the BSP); the kernel then programs IPIs for "cpu 1" to the
+                        // BSP's LAPIC and logs "clocksource: Watchdog remote CPU 1 read timed out",
+                        // never waking the real AP. Patch it to this AP's id.
+                        e.ebx = (e.ebx & 0x00ff_ffff) | ((ap as u32) << 24);
+                    } else if (e.function == 0xb || e.function == 0x1f) && e.index == 0 {
+                        // SMT level: 1 thread/core (matches the BSP path above), id = this AP.
+                        e.eax = 0;
+                        e.ebx = 1;
+                        e.ecx = (1 << 8) | 0;
                         e.edx = ap as u32;
                     } else if (e.function == 0xb || e.function == 0x1f) && e.index == 1 && ncpu > 1 {
                         e.ebx = ncpu.max(1);
@@ -1648,6 +1670,7 @@ impl MicroVm {
                                 if port == 0x3fd { for b in data.iter_mut() { *b = 0x60; } } else { for b in data.iter_mut() { *b = 0xff; } }
                             }
                             Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1; if std::env::var("EASYEMU_APDBG").is_ok() && cnt[0] < 20 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut"); }
+                                if std::env::var("EASYEMU_APDBG").is_ok() && cnt[0] > 7800 && cnt[0] < 7804 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut late"); }
                                 if port == 0x3f8 { if let Some(f) = ap_ser.as_mut() { use std::io::Write; let _ = f.write_all(d); let _ = f.flush(); } }
                             }
                             Ok(VcpuExit::Hlt) => { cnt[4]+=1; }
@@ -1662,7 +1685,17 @@ impl MicroVm {
                                 if e.errno() == libc::EINTR {
                                     if let (Ok(r), Ok(sr)) = (ap_vcpu.get_regs(), ap_vcpu.get_sregs()) {
                                         let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip).unwrap_or_default();
-                                        tracing::info!(ap, rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp), stack=%stack, "AP STALL STACK");
+                                        let tscdl = {
+                                            use kvm_bindings::{kvm_msr_entry, Msrs};
+                                            Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:0x6e0,reserved:0,data:0}; ap_vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                        };
+                                        let tscnow = {
+                                            use kvm_bindings::{kvm_msr_entry, Msrs};
+                                            Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:0x10,reserved:0,data:0}; ap_vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                        };
+                                        tracing::info!(ap, rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
+                                            iflag=(r.rflags&0x200!=0), tsc=format!("{:#x}",tscnow), tscdl=format!("{:#x}",tscdl),
+                                            stack=%stack, "AP STALL STACK");
                                     }
                                     continue;
                                 }
@@ -1674,7 +1707,9 @@ impl MicroVm {
                         if std::env::var("EASYEMU_APDBG").is_ok() {
                             let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if n % 2000 == 0 {
-                                tracing::info!(ap, ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3], hlt=cnt[4], other=cnt[7], "AP exits");
+                                let (rip, iflag) = ap_vcpu.get_regs().ok().map(|r| (r.rip, r.rflags & 0x200 != 0)).unwrap_or((0,false));
+                                let mp = ap_vcpu.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
+                                tracing::info!(ap, ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3], hlt=cnt[4], other=cnt[7], rip=format!("{:#x}",rip), iflag, mp, "AP exits");
                             }
                         }
                     }
@@ -1708,6 +1743,17 @@ impl MicroVm {
                         unsafe { libc::pthread_kill(tid, libc::SIGUSR1); }
                         let atid = AP_TID.load(std::sync::atomic::Ordering::Relaxed);
                         if atid != 0 { unsafe { libc::pthread_kill(atid as libc::pthread_t, libc::SIGUSR1); } }
+                    }
+                    // EXPERIMENT: if EASYEMU_WAKE1 is set, periodically inject a reschedule IPI (vector
+                    // 0xfb) to CPU1's LAPIC, to test whether the AP responds to any cross-CPU interrupt.
+                    if std::env::var("EASYEMU_WAKE1").is_ok() {
+                        if let Some(vmfd) = VMFD.get() {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: 0xFEE0_1000, address_hi: 0, data: 0xfb,
+                                flags: 0, devid: 0, pad: [0; 12],
+                            };
+                            let _ = unsafe { libc::ioctl(*vmfd, 0x4020_aea5u64, &msi as *const _) };
+                        }
                     }
                 }
             });
@@ -2076,6 +2122,16 @@ impl MicroVm {
                         self.ioapic2.read(addr, &mut data[..]);
                         continue;
                     }
+                    // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
+                    // KVM's split irqchip has no in-kernel IOAPIC0, so the guest's IOAPIC0 MMIO would
+                    // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
+                    // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
+                    if self.split_irqchip && self.ioapic0.owns_addr(addr) {
+                        if std::env::var("EASYEMU_IOAPIC0").is_ok() {
+                            self.ioapic0.read(addr, &mut data[..]);
+                            continue;
+                        }
+                    }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
@@ -2148,6 +2204,15 @@ impl MicroVm {
                     // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
                     if ioapic::IoApic2::owns(addr) {
                         self.ioapic2.write(addr, data);
+                        continue;
+                    }
+                    // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
+                    if self.split_irqchip && self.ioapic0.owns_addr(addr) {
+                        self.ioapic0.write(addr, data);
+                        if std::env::var("EASYEMU_IOAPICDBG").is_ok() {
+                            let v = data.iter().take(4).enumerate().fold(0u32, |a,(i,b)| a|((*b as u32)<<(8*i)));
+                            tracing::info!(addr=format!("{:#x}",addr), val=format!("{:#x}",v), sel=self.ioapic0.sel(), "IOAPIC0 WR");
+                        }
                         continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
@@ -2250,6 +2315,25 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
+        // split-irqchip: KVM has no in-kernel PIT/IOAPIC0, so the guest's 8254 timer (GSI2, per the
+        // IRQ0->GSI2 MADT override) never fires and the boot clockevent dies ("clk: Disabling unused
+        // clocks" then idle forever). Drive a periodic tick through the guest-programmed IOAPIC0 RTE
+        // for GSI2: read its vector/dest and inject via KVM_SIGNAL_MSI ~1kHz, matching the in-kernel
+        // PIT's rate. Only active under split; otherwise the in-kernel PIT+IOAPIC0 handle it.
+        if self.split_irqchip && std::env::var("EASYEMU_IOAPIC0").is_ok() {
+            if self.split_last_tick.elapsed().as_micros() >= 1000 {
+                self.split_last_tick = std::time::Instant::now();
+                // IRQ0 is routed to GSI 2 in our MADT (ISO override).
+                if let Some((addr, data)) = self.ioapic0.msi_for_gsi(2, false) {
+                    let msi = kvm_bindings::kvm_msi {
+                        address_lo: (addr & 0xffff_ffff) as u32,
+                        address_hi: (addr >> 32) as u32,
+                        data, flags: 0, devid: 0, pad: [0; 12],
+                    };
+                    let _ = self.vm.signal_msi(msi);
+                }
+            }
+        }
         // microvm: virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel irqchip can't route
         // those, so translate the device's level assert into an MSI via the guest-programmed IOAPIC2 RTE
         // and inject with KVM_SIGNAL_MSI. Level semantics: inject once per 0->1 edge; the guest acks by
@@ -2477,18 +2561,21 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                 }
             }
             0xb | 0x1f => {
-                // x2APIC topology. Subleaf 0 reports the SMT level; subleaf 1 the core/package level.
-                // Report the REAL number of logical processors and THIS vCPU's x2APIC id so SMP guests
-                // route IPIs correctly (hard-coding 1 CPU / id 0 for every vCPU collided AP ids with the
-                // BSP and deadlocked smp_init). For a single CPU this reduces to the prior values.
+                // x2APIC topology. Model each vCPU as its own core with 1 SMT thread (qemu's default
+                // topology for -smp N,cores=N,threads=1). Leaf 0xB semantics:
+                //   subleaf 0 (level type 1 = SMT): ebx = threads per core = 1, shift = log2(1) = 0
+                //   subleaf 1 (level type 2 = Core): ebx = total logical processors = ncpus, shift = 0
+                // Previously subleaf 0 reported ebx=ncpus (i.e. "N threads per core"), which Linux
+                // flagged as "[Firmware Bug]: CPUID leaf 0xb subleaf 0 has shift level 0 but N CPUs"
+                // and patched up — qemu never emits this. edx = this vCPU's x2APIC id.
                 if e.index == 0 {
-                    e.eax = 0;                                   // shift 0
-                    e.ebx = ncpus.max(1);                        // logical processors at SMT level
+                    e.eax = 0;                                   // shift 0 (1 thread/core)
+                    e.ebx = 1;                                   // logical processors at SMT level
                     e.ecx = (1 << 8) | 0;                        // level type = 1 (SMT)
                     e.edx = apic_id;                             // this vCPU's x2APIC id
                 } else if e.index == 1 && ncpus > 1 {
                     e.eax = 0;
-                    e.ebx = ncpus.max(1);
+                    e.ebx = ncpus.max(1);                        // logical processors at Core level
                     e.ecx = (2 << 8) | 0;                        // level type = 2 (Core)
                     e.edx = apic_id;
                 } else {

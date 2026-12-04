@@ -28,6 +28,8 @@ use std::sync::Arc;
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
+use crate::virtio_ring;
+
 // virtio-mmio register offsets
 const MAGIC: u64 = 0x000;
 const VERSION: u64 = 0x004;
@@ -114,30 +116,15 @@ const CFG_MAX_DISCARD_SEG: u64 = 40; // u32
 const CFG_DISCARD_SECTOR_ALIGNMENT: u64 = 44; // u32
 const CFG_LEN: u64 = 48;
 
-const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
-const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descriptors
+const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descriptors (test only)
+const VIRTQ_DESC_F_NEXT2: u16 = 1;    // VIRTQ_DESC_F_NEXT (test helper: chain within a table)
 
-const QUEUE_MAX: u32 = 128;
+const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 
-#[derive(Clone, Copy)]
-struct Desc {
-    addr: u64,
-    len: u32,
-    flags: u16,
-    next: u16,
-}
-
-/// State of the one queue this transport exposes.
-#[derive(Default, Clone, Copy)]
-struct Queue {
-    num: u32,
-    ready: bool,
-    desc: u64,
-    avail: u64,
-    used: u64,
-    last_avail: u16,
-}
+/// State of the one queue this transport exposes: the shared ring (desc/avail/used + ready) built
+/// on the rust-vmm `virtio-queue` crate.
+type Queue = virtio_ring::Ring;
 
 /// A virtio-blk device behind a virtio-mmio transport at one guest-physical region.
 pub struct VirtioBlkMmio {
@@ -233,17 +220,12 @@ impl VirtioBlkMmio {
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
             QUEUE_SEL => self.queue_sel = val,
-            QUEUE_NUM => self.queue.num = val,
+            QUEUE_NUM => self.queue.set_num(val),
             QUEUE_READY => {
                 // virtio 1.2 4.2.3.4: writing 0 to QueueReady RESETS the queue (addresses and
                 // state), so a driver that re-programs a queue (e.g. on reset/rebind) starts clean.
-                // MEASURED with the Linux/NetBSD/FreeBSD drivers this is exercised on driver resets;
-                // the reference (qemu hw/virtio/virtio-mmio.c) resets queue state here.
-                if val == 0 {
-                    self.queue = Queue::default();
-                } else {
-                    self.queue.ready = true;
-                }
+                // Ring::set_ready handles both: 1 arms it, 0 resets to a fresh state.
+                self.queue.set_ready(val != 0);
             }
             QUEUE_DESC_LOW => self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64,
             QUEUE_DESC_HIGH => self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32),
@@ -347,57 +329,10 @@ impl VirtioBlkMmio {
         self.status & 0x4 != 0 // DRIVER_OK bit
     }
 
-    /// Walk a descriptor chain from `head`, expanding indirect tables. A descriptor with
-    /// VIRTQ_DESC_F_INDIRECT is not "next"-linked DAG-wise: its `addr`/`len` point at a contiguous
-    /// array of `len/16` descriptors that REPLACE it in the chain (virtio 1.2 2.4.5.3). This is what
-    /// VIRTIO_F_INDIRECT_DESC buys: a driver can describe a large scatter/gather list by one head
-    /// table instead of linking many descriptors.
-    fn collect_chain(&self, mem: &GuestMemoryMmap, head: u16) -> Vec<Desc> {
-        let mut chain = Vec::new();
-        let mut idx = head;
-        // Bound total work regardless of guest input.
-        let mut guard = 0usize;
-        loop {
-            guard += 1;
-            if guard > 1024 { break; }
-            let d = self.read_desc(mem, idx);
-            if d.flags & VIRTQ_DESC_F_INDIRECT != 0 {
-                // `d.addr` points at the table, `d.len` is its byte length (multiple of 16).
-                let count = (d.len / 16) as u16;
-                for i in 0..count {
-                    if chain.len() >= 512 { break; }
-                    let mut b = [0u8; 16];
-                    let base = d.addr + (i as u64) * 16;
-                    if mem.read_slice(&mut b, GuestAddress(base)).is_err() { break; }
-                    chain.push(Desc {
-                        addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                        len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-                        flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
-                        next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
-                    });
-                }
-                // The INDIRECT descriptor must not also be NEXT-linked (spec); stop after the table.
-                break;
-            }
-            chain.push(d);
-            if d.flags & VIRTQ_DESC_F_NEXT == 0 {
-                break;
-            }
-            idx = d.next;
-        }
-        chain
-    }
-
-    fn read_desc(&self, mem: &GuestMemoryMmap, idx: u16) -> Desc {
-        let base = self.queue.desc + (idx as u64) * 16;
-        let mut b = [0u8; 16];
-        mem.read_slice(&mut b, GuestAddress(base)).ok();
-        Desc {
-            addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
-            next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
-        }
+    /// Walk a descriptor chain from `head`, expanding indirect tables — delegated to the shared
+    /// `virtio_ring` adapter (which uses the rust-vmm `virtio-queue` crate's `DescriptorChain`).
+    fn collect_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> Vec<virtio_ring::Desc> {
+        self.queue.collect_chain(mem, head)
     }
 
     /// Process every available descriptor chain in the queue, then mark used + raise IRQ.
@@ -417,40 +352,23 @@ impl VirtioBlkMmio {
         if !self.queue.ready || self.queue.num == 0 {
             return;
         }
-        // avail ring: [flags u16][idx u16][ring: u16 * num][used_event u16]
-        let avail_idx_addr = self.queue.avail + 2;
-        let mut idx_b = [0u8; 2];
-        mem.read_slice(&mut idx_b, GuestAddress(avail_idx_addr)).ok();
-        let avail_idx = u16::from_le_bytes(idx_b);
-        let ring_base = self.queue.avail + 4;
-        let num = self.queue.num as u16;
-
-        while self.queue.last_avail != avail_idx {
-            let slot = (self.queue.last_avail % num) as u64;
-            let mut head_b = [0u8; 2];
-            mem.read_slice(&mut head_b, GuestAddress(ring_base + slot * 2)).ok();
-            let head = u16::from_le_bytes(head_b);
-            let written = self.handle_chain(mem, head);
-            // used ring: [flags u16][idx u16][ring: {id u32,len u32} * num][avail_event u16]
-            let used_idx_addr = self.queue.used + 2;
-            let mut uidx_b = [0u8; 2];
-            mem.read_slice(&mut uidx_b, GuestAddress(used_idx_addr)).ok();
-            let used_idx = u16::from_le_bytes(uidx_b);
-            let used_ring = self.queue.used + 4;
-            let entry = used_ring + (used_idx as u64 % num as u64) * 8;
-            let _ = mem.write_obj(head as u32, GuestAddress(entry));
-            let _ = mem.write_obj(written, GuestAddress(entry + 4));
-            let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(used_idx_addr));
-            self.queue.last_avail = self.queue.last_avail.wrapping_add(1);
+        // Drain every newly-available chain via the shared virtio-queue adapter. `handle_chain`
+        // returns the used length; the adapter posts the used-ring entry and advances the cursor.
+        // Take the Ring out so the closure can borrow `self` mutably (handle_chain needs &mut self).
+        let mut ring = std::mem::take(&mut self.queue);
+        let drained = ring.drain(mem, |_head, chain| {
+            Some(self.handle_chain(mem, chain))
+        });
+        self.queue = ring;
+        if drained.any_used {
+            // raise the interrupt for the completions we just posted
+            self.interrupt_status |= 1; // used ring update
+            self.irq_pending = true;
         }
-        // raise the interrupt for the completions we just posted
-        self.interrupt_status |= 1; // used ring update
-        self.irq_pending = true;
     }
 
     /// Serve one descriptor chain: header / data / status, per the virtio-blk request layout.
-    fn handle_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> u32 {
-        let chain = self.collect_chain(mem, head);
+    fn handle_chain(&mut self, mem: &GuestMemoryMmap, chain: &[virtio_ring::Desc]) -> u32 {
         if chain.len() < 2 {
             return 0;
         }
@@ -724,9 +642,11 @@ mod tests {
             b[14..16].copy_from_slice(&next.to_le_bytes());
             m.write_slice(&b, GuestAddress(base)).unwrap();
         };
-        // Indirect table entries: [0]=header(read), [1]=data(write), [2]=status(write)
-        write_desc(ind + 0, 0x2000, 16, 0, 0);
-        write_desc(ind + 16, 0x3000, 512, VIRTQ_DESC_F_WRITE, 0);
+        // Indirect table entries: [0]=header(read,NEXT), [1]=data(write,NEXT), [2]=status(write).
+        // Per virtio 1.2 2.7.5.3 the table's descriptors form a chain via the NEXT flag (the crate
+        // honours this; a flat table without NEXT would be a single-descriptor chain).
+        write_desc(ind + 0, 0x2000, 16, VIRTQ_DESC_F_NEXT2, 1);
+        write_desc(ind + 16, 0x3000, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT2, 2);
         write_desc(ind + 32, 0x4000, 1, VIRTQ_DESC_F_WRITE, 0);
         // header: type=VIRTIO_BLK_T_IN(0), reserved, sector=1
         let mut hdr = [0u8; 16];
