@@ -2577,16 +2577,28 @@ impl MicroVm {
                 static IE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = IE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n < 8 {
+                    // Read the raw kvm_run.internal fields: suberror names the failure class
+                    // (1=EMULATION, 2=UNSUPPORTED, 3=HYPERV, 4=IRQ_WINDOW...), ndata+data carry detail.
+                    let (suberror, ndata, d0, d1) = {
+                        let kr = vcpu.get_kvm_run();
+                        // SAFETY: `kr` is the vcpu's own kvm_run mmap; reading its `internal` union is
+                        // valid when exit_reason == KVM_EXIT_INTERNAL_ERROR (which we are handling).
+                        unsafe {
+                            let int = &kr.__bindgen_anon_1.internal;
+                            (int.suberror, int.ndata, int.data[0], int.data[1])
+                        }
+                    };
                     if let Ok(r) = vcpu.get_regs() {
                         let sr = vcpu.get_sregs().ok();
                         tracing::warn!(rip = format!("{:#x}", r.rip), rsp = format!("{:#x}", r.rsp),
                             rax = format!("{:#x}", r.rax), rbx = format!("{:#x}", r.rbx),
-                            rcx = format!("{:#x}", r.rcx), rdx = format!("{:#x}", r.rdx),
+                            rdx = format!("{:#x}", r.rdx),
+                            suberror, ndata, d0 = format!("{:#x}", d0), d1 = format!("{:#x}", d1),
                             cr0 = sr.as_ref().map(|s| format!("{:#x}", s.cr0)).unwrap_or_default(),
                             cr3 = sr.as_ref().map(|s| format!("{:#x}", s.cr3)).unwrap_or_default(),
                             cr4 = sr.as_ref().map(|s| format!("{:#x}", s.cr4)).unwrap_or_default(),
                             efer = sr.as_ref().map(|s| format!("{:#x}", s.efer)).unwrap_or_default(),
-                            "KVM_EXIT_INTERNAL_ERROR @ RIP");
+                            "KVM_EXIT_INTERNAL_ERROR");
                     }
                 }
             }
