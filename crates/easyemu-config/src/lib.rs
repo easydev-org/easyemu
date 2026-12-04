@@ -42,6 +42,19 @@ pub struct Net {
     /// The tap interface name on the host (e.g. `qemutap0`). easyemu creates and configures it.
     pub tap: String,
     pub mac: String,
+    /// When true, attach a REAL host TAP backend: open `/dev/net/tun` for `tap`, pass frames to the
+    /// host bridge (qemu `-netdev tap`). When false/absent, the device is the in-process loopback that
+    /// answers DHCP/ARP so a guest comes up with no host privileges (but no real connectivity).
+    #[serde(default)]
+    pub up: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Share {
+    /// Where the HTTP share listens (e.g. `172.30.0.1:8080`, the bridge address the guest routes to).
+    pub listen: String,
+    /// The host directory served under `/shared/`.
+    pub dir: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +101,11 @@ pub struct MachineConfig {
     pub net: Option<Net>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display: Option<Display>,
+
+    /// Host-side HTTP file share, serving a directory to the guest over `/shared/` (curl/Invoke-WebRequest,
+    /// no mount). Modelled on easyvm's share; see `easyemu_vmm::share`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub share: Option<Share>,
 
     /// Optional NoCloud cloud-init seed directory (containing `meta-data`, `user-data`,
     /// `network-config`). When set, the files are injected into the root disk's overlay under
@@ -173,6 +191,7 @@ mod tests {
             disks: vec![Disk { path: "/d.raw".into(), overlay: true }],
             net: None,
             display: None,
+            share: None,
             cloud_seed: None,
             work_dir: "/work".into(),
             serial_log: Some("/work/console.log".into()),
@@ -197,6 +216,7 @@ mod tests {
             disks: vec![Disk { path: "/d.raw".into(), overlay: false }],
             net: None,
             display: None,
+            share: None,
             cloud_seed: None,
             work_dir: "/work".into(),
             serial_log: None,

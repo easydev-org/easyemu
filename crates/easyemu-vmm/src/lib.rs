@@ -41,6 +41,8 @@ pub mod virtio_blk;
 pub mod virtio_gpu;
 pub mod vnc;
 pub mod virtio_net;
+pub mod tap;
+pub mod share;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -141,6 +143,15 @@ static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::Atomi
 static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static AP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Wake the BSP vCPU out of KVM_RUN (so the run loop re-enters and drains device queues). Used by the
+/// tap reader thread and the input watcher. A no-op before the run loop has published its thread id.
+fn wake_bsp() {
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+    }
+}
 static VMFD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 #[cfg(unix)]
 extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
@@ -619,8 +630,26 @@ impl MicroVm {
             input_tab = Some(tab);
         }
         let mut net: Option<VirtioNetMmio> = None;
-        if config.net.is_some() {
-            net = Some(VirtioNetMmio::new(net_gsi));
+        if let Some(ncfg) = config.net.as_ref() {
+            let mut nd = VirtioNetMmio::new(net_gsi);
+            if ncfg.up {
+                // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
+                // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
+                match tap::Tap::open(&ncfg.tap) {
+                    Ok(t) => {
+                        tracing::info!(tap = %ncfg.tap, "virtio-net: attached real TAP backend");
+                        nd.attach_tap(t);
+                        let inbox = nd.rx_inbox.clone().unwrap();
+                        nd.tap.as_ref().unwrap().spawn_reader(inbox, wake_bsp);
+                    }
+                    Err(e) => {
+                        // LOUD, not silent: a guest that boots with an unopened tap has no network and
+                        // the reason must be in the log, not a hang later.
+                        tracing::warn!(tap = %ncfg.tap, err = %e, "virtio-net: could not open TAP; falling back to loopback (no connectivity)");
+                    }
+                }
+            }
+            net = Some(nd);
             mmio_devs.push(acpi::MmioDev {
                 uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: net_gsi,
             });
@@ -2579,6 +2608,17 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
+        // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
+        // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
+        // there is no tap backend this is a cheap no-op.
+        if self.net.is_some() {
+            let mem = self.memory.clone();
+            if let Some(n) = self.net.as_mut() {
+                if n.pump_tap_rx(&mem) {
+                    n.irq_pending = true;
+                }
+            }
+        }
         // Drain VNC input events into the virtio-input devices and deliver them to the guest.
         if self.input_kbd.is_some() || self.input_tab.is_some() {
             let evs: Vec<virtio_input::InputEvent> = {
@@ -2678,7 +2718,10 @@ impl MicroVm {
         // irqchip can't route those, so translate the device's level assert into an MSI via the
         // guest-programmed IOAPIC2 RTE and inject with KVM_SIGNAL_MSI.
         if self.virtio_irq_base >= 24 {
-            if self.blk.is_some() {
+            // Enter whenever ANY virtio-mmio device is present — NOT only when blk is. A diskless boot
+            // (initrd-only, or a net-only guest) still has virtio-net/virtio-gpu IRQs to deliver, and
+            // gating this on blk made net RX unreachable on the ioapic2 layout.
+            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() {
                 let devs: [(usize, u32, bool, bool); 3] = [
                     (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
                         self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),

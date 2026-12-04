@@ -112,6 +112,47 @@ impl Ring {
         Drained { serviced, any_used }
     }
 
+    /// Serve up to `limit` avail buffers, in order, and STOP there — leaving any further guest-posted
+    /// buffers untouched in the avail ring. This is essential for a device that produces fewer items
+    /// than the guest has posted (e.g. virtio-net RX: the guest posts 256 empty buffers, the tap has
+    /// 2 frames). The plain `drain` would collect ALL buffers from the iterator (advancing the queue's
+    /// next_avail past every one) and then `break` when the closure returns None for extras, silently
+    /// DESTROYING the unfilled buffers — after which the guest, seeing its buffers vanish, stops
+    /// refilling and RX stalls. `limit` must be the number of items the device can actually produce.
+    pub fn drain_limited<F>(&mut self, mem: &GuestMemoryMmap, limit: usize, mut serve: F) -> Drained
+    where
+        F: FnMut(u16, &[Desc]) -> Option<u32>,
+    {
+        if limit == 0 { return Drained { serviced: 0, any_used: false }; }
+        self.sync();
+        let mut batch: Vec<(u16, Vec<Desc>)> = Vec::new();
+        if let Ok(iter) = self.q.iter(mem) {
+            for chain in iter.take(limit) {
+                let head = chain.head_index();
+                let descs: Vec<Desc> = chain
+                    .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
+                    .collect();
+                batch.push((head, descs));
+            }
+        }
+        let mut serviced = 0u32;
+        let mut any_used = false;
+        for (head, chain) in &batch {
+            match serve(*head, chain) {
+                Some(used_len) => {
+                    if self.q.add_used(mem, *head, used_len).is_ok() {
+                        serviced += 1;
+                        any_used = true;
+                    } else {
+                        break;
+                    }
+                }
+                None => break,
+            }
+        }
+        Drained { serviced, any_used }
+    }
+
     /// Collect a single chain starting at `head` (expanding indirect tables), or empty.
     pub fn collect_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> Vec<Desc> {
         self.sync();

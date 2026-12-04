@@ -124,6 +124,13 @@ pub struct VirtioNetMmio {
     pub gsi: u32,
     pub irq_pending: bool,
     pub deassert: bool,
+    /// Real host TAP backend (qemu `-netdev tap`). When `Some`, TX frames go out the tap and a reader
+    /// thread feeds received frames into `rx_inbox`; when `None`, the device is the slirp-like loopback
+    /// (DHCP/ARP answered in-process), which is what boots a guest with no host privileges.
+    pub(super) tap: Option<super::tap::Tap>,
+    /// Frames received from the tap by the reader thread, waiting for `process_rx` to hand them to the
+    /// guest. Shared with the reader thread (Arc<Mutex>); when tap is None this stays empty.
+    pub(super) rx_inbox: Option<std::sync::Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>>,
 }
 
 impl VirtioNetMmio {
@@ -141,7 +148,17 @@ impl VirtioNetMmio {
             gsi,
             irq_pending: false,
             deassert: false,
+            tap: None,
+            rx_inbox: None,
         }
+    }
+
+    /// Attach a real TAP backend. TX frames are written to `tap`; a background reader thread (spawned
+    /// by the caller with `spawn_tap_reader`) delivers received frames into `rx_inbox`. `mac` overrides
+    /// the config-space MAC so the guest's NIC has the same address the host bridge/DHCP expects.
+    pub fn attach_tap(&mut self, tap: super::tap::Tap) {
+        self.tap = Some(tap);
+        self.rx_inbox = Some(std::sync::Arc::new(std::sync::Mutex::new(VecDeque::new())));
     }
 
     pub fn read(&self, offset: u64, data: &mut [u8]) {
@@ -229,12 +246,22 @@ impl VirtioNetMmio {
     pub(crate) fn device_features(&self) -> u32 {
         match self.device_features_sel {
             0 => {
-                (1u32 << NET_F_MAC)
-                    | (1u32 << NET_F_STATUS)
-                    | (1u32 << NET_F_CSUM)
-                    | (1u32 << NET_F_HOST_TSO4)
-                    | (1u32 << NET_F_HOST_TSO6)
-                    | (1u32 << NET_F_HOST_ECN)
+                let base = (1u32 << NET_F_MAC) | (1u32 << NET_F_STATUS);
+                if self.tap.is_some() {
+                    // REAL TAP, no IFF_VNET_HDR: the tap hands/takes plain Ethernet frames, so it cannot
+                    // complete checksums/GSO for us. Advertise ONLY MAC+STATUS — the guest computes full
+                    // TCP/UDP checksums itself and never sends GSO-sized frames, so the frames we write
+                    // to the tap are already correct and the host accepts them. (Advertising CSUM/TSO
+                    // here without TUNSETOFFLOAD made every TCP segment arrive with a bad checksum and
+                    // be dropped — ARP/IPv6-ND still worked, which masked the cause.)
+                    base
+                } else {
+                    // LOOPBACK (slirp-like): the in-process responder parses raw frames and never needs
+                    // real checksums, and the guest with no real link benefits from the same features
+                    // qemu's user-mode net advertises.
+                    base | (1u32 << NET_F_CSUM) | (1u32 << NET_F_HOST_TSO4)
+                        | (1u32 << NET_F_HOST_TSO6) | (1u32 << NET_F_HOST_ECN)
+                }
             }
             1 => 1, // VIRTIO_F_VERSION_1
             _ => 0,
@@ -277,9 +304,22 @@ impl VirtioNetMmio {
                     let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
                     tracing::info!(len = frame.len(), ethertype = format!("{:#x}", et), "NET TX frame");
                 }
-                // Respond like qemu's slirp: answer DHCP so the guest gets a lease, answer ARP for the
-                // gateway, otherwise drop (we are not a full NAT). This is what makes networkd come up.
-                if let Some(reply) = self.respond(&frame) {
+                if let Some(tap) = self.tap.as_ref() {
+                    // REAL TAP: the host bridge is the wire. Send the frame out; the reader thread
+                    // brings replies back. We do NOT synthesise DHCP/ARP here — a real DHCP server
+                    // lives on the bridge, and answering in-process would fight it.
+                    match tap.write_frame(&frame) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if std::env::var("EASYEMU_NETDBG").is_ok() {
+                                tracing::info!(len = frame.len(), "NET TX dropped (tap EAGAIN)");
+                            }
+                        }
+                        Err(e) => tracing::warn!(err = %e, "NET tap write failed"),
+                    }
+                } else if let Some(reply) = self.respond(&frame) {
+                    // LOOPBACK (no tap): answer DHCP/ARP in-process so a privileges-free guest still
+                    // brings its interface up (slirp-like; no real connectivity).
                     if std::env::var("EASYEMU_NETDBG").is_ok() {
                         tracing::info!(len = reply.len(), "NET reply queued");
                     }
@@ -431,7 +471,12 @@ impl VirtioNetMmio {
     fn process_rx(&mut self, mem: &GuestMemoryMmap) {
         if self.queues[0].num == 0 || self.rx_pending.is_empty() { return; }
         let mut ring = std::mem::take(&mut self.queues[0]);
-        let _ = ring.drain(mem, |_head, chain| {
+        // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
+        // every guest-posted RX buffer (up to 256) even when only a couple of frames existed, and then
+        // `break`-ed on the extras — silently destroying them so the guest never got them back and RX
+        // stalled after the first few packets. `drain_limited` leaves the surplus buffers in the ring.
+        let limit = self.rx_pending.len();
+        let _ = ring.drain_limited(mem, limit, |_head, chain| {
             if self.rx_pending.is_empty() { return None; }
             let frame = self.rx_pending.pop_front().unwrap();
             // Write the virtio-net header (all zero for a plain frame) then the frame into the
@@ -465,6 +510,28 @@ impl VirtioNetMmio {
         self.raise_interrupt();
     }
 
+    /// Pull frames the tap reader thread has received into the guest RX queue and deliver them.
+    /// Called from the run loop's `drive_irq_lines` (which also wakes a HLT-parked vCPU). Returns true
+    /// if any frame was queued for delivery (so the caller raises the net IRQ line / MSI).
+    pub fn pump_tap_rx(&mut self, mem: &GuestMemoryMmap) -> bool {
+        let inbox = match self.rx_inbox.as_ref() {
+            Some(i) => i.clone(),
+            None => return false,
+        };
+        let frames: Vec<Vec<u8>> = {
+            let mut q = inbox.lock().unwrap();
+            if q.is_empty() { return false; }
+            q.drain(..).collect()
+        };
+        for f in frames {
+            self.rx_pending.push_back(f);
+        }
+        self.process_rx(mem);
+        true
+    }
+}
+
+impl VirtioNetMmio {
     fn raise_interrupt(&mut self) {
         self.interrupt_status |= 1;
         self.irq_pending = true;
@@ -580,5 +647,43 @@ mod tests {
         assert_eq!(&reply[6..12], &MAC, "src MAC is ours");
         assert_eq!(&reply[28..32], &NET_GATEWAY_IP, "SPA = gateway asked about");
         assert_eq!(&reply[38..42], &NET_GUEST_IP, "TPA = sender IP");
+    }
+
+    #[test]
+    fn tap_rx_frame_is_delivered_into_guest_buffer() {
+        // Set up queue 0 (RX) with one writable descriptor the size of hdr+frame, then push a frame
+        // through the inbox (as the tap reader would) and pump. The guest buffer must contain the
+        // 12-byte virtio-net header followed by the frame, and a used entry must be posted.
+        let mem = mem();
+        let mut d = dev();
+        d.attach_tap(super::super::tap::Tap::dummy_for_test()); // sets rx_inbox
+        // program RX queue 0: num 8, addr table, one avail buffer
+        const DESC: u64 = 0x2000; const AVAIL: u64 = 0x3000; const USED: u64 = 0x4000; const BUF: u64 = 0x5000;
+        d.queues[0].set_num(8);
+        d.queues[0].desc = DESC; d.queues[0].avail = AVAIL; d.queues[0].used = USED;
+        d.queues[0].set_ready(true);
+        let buflen: u32 = 12 + 60;
+        let mut desc = [0u8; 16];
+        desc[0..8].copy_from_slice(&BUF.to_le_bytes());
+        desc[8..12].copy_from_slice(&buflen.to_le_bytes());
+        desc[12..14].copy_from_slice(&0x2u16.to_le_bytes()); // WRITE
+        mem.write_slice(&desc, GuestAddress(DESC)).unwrap();
+        // avail idx = 1, ring[0]=head 0 ; used idx = 0
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(AVAIL + 2u64)).unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(AVAIL + 4)).unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2)).unwrap();
+        // push a frame into the inbox
+        let frame = vec![0xABu8; 60];
+        d.rx_inbox.as_ref().unwrap().lock().unwrap().push_back(frame.clone());
+        assert!(d.pump_tap_rx(&mem), "pump should report a delivered frame");
+        // verify header (12 zero bytes) + frame in the guest buffer
+        let mut got = vec![0u8; buflen as usize + 4];
+        mem.read_slice(&mut got, GuestAddress(BUF)).unwrap();
+        assert_eq!(&got[0..12], &[0u8; 12], "virtio-net header");
+        assert_eq!(&got[12..12 + 60], &frame[..], "frame body delivered");
+        // used idx advanced to 1
+        let mut u = [0u8; 2];
+        mem.read_slice(&mut u, GuestAddress(USED + 2)).unwrap();
+        assert_eq!(u16::from_le_bytes(u), 1, "one used entry posted");
     }
 }

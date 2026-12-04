@@ -88,6 +88,13 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             None => tracing::warn!("display configured but no virtio-gpu framebuffer is available"),
         }
     }
+    if let Some(sh) = &config.share {
+        match easyemu_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir)) {
+            Ok(addr) => tracing::info!(share = %addr, dir = %sh.dir,
+                "host HTTP share listening (guest: curl http://<host>:<port>/shared/<name>)"),
+            Err(e) => tracing::warn!(err = %e, listen = %sh.listen, "share bind failed"),
+        }
+    }
     vm.run()?;
     Ok(())
 }
