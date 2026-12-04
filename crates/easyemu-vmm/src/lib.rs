@@ -51,6 +51,7 @@ pub mod virtio_balloon;
 pub mod tpm_tis;
 pub mod share;
 pub mod guest_agent;
+pub mod agent_reverse;
 
 use std::io::Write;
 use std::sync::Arc;

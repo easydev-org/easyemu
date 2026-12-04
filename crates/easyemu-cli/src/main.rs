@@ -59,14 +59,32 @@ fn main() -> ExitCode {
 fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
     let mut listen = "127.0.0.1:8080".to_string();
+    let mut agent_listen: Option<String> = None;
+    let mut agent_token = String::new();
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config_path = it.next(),
             "--listen" => listen = it.next().ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?,
+            // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
+            // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
+            // command falls back to the forward HTTP client.
+            "--agent-listen" => agent_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?),
+            "--agent-token" => agent_token = it.next().ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?,
             other => anyhow::bail!("unknown flag {other:?}"),
         }
     }
+    // Bind the reverse agent listener (if requested) BEFORE the VM starts: the guest's agent dials out
+    // the moment it boots, so a listener that appeared later would miss the first connect.
+    let agent_listener = match &agent_listen {
+        Some(addr) => {
+            let l = easyemu_vmm::agent_reverse::AgentListener::bind(addr, agent_token)
+                .map_err(|e| anyhow::anyhow!("--agent-listen {addr}: {e}"))?;
+            tracing::info!(addr = %l.local_addr(), "agent reverse listener bound (guest dials out here)");
+            Some(std::sync::Arc::new(l))
+        }
+        None => None,
+    };
     // --config is OPTIONAL: without it the daemon starts with NO VM ("not_started") and a client issues
     // POST /api/command {"command":"launch", ...} to start one. With it, that VM is the initial occupant.
     let config = match config_path {
@@ -97,10 +115,17 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     let control = match &config {
         Some(c) => {
             if !easyemu_vmm::kvm_available() { anyhow::bail!("KVM is not available (/dev/kvm missing)"); }
-            Some(daemon::spawn_vm(c)?)
+            let mut ctl = daemon::spawn_vm(c)?;
+            // Share the reverse listener with the VM's control so the `agent` command can use it.
+            if let Some(l) = &agent_listener {
+                std::sync::Arc::get_mut(&mut ctl).map(|v| v.agent = Some(l.clone()));
+            }
+            Some(ctl)
         }
         None => None,
     };
+    // The daemon-wide listener, so a VM started later by `launch` also gets the agent channel.
+    daemon::set_agent_listener(agent_listener.clone());
     // Periodic metrics snapshot for a log-scraping supervisor.
     if let Some(secs) = config.as_ref().and_then(|c| c.metrics_interval_secs).filter(|s| *s > 0) {
         std::thread::spawn(move || loop {

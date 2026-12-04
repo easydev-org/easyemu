@@ -21,6 +21,10 @@ virtio-queue = { workspace = true }
 vmm-sys-util = { workspace = true }
 vm-superio = { workspace = true }
 zerocopy = { workspace = true }
+prost = { workspace = true }
+
+[build-dependencies]
+prost-build = { workspace = true }
 
 [lints]
 workspace = true

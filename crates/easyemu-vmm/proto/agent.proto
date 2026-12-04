@@ -1,0 +1,217 @@
+// easyvm-agent protocol v2 — protobuf, one length-prefixed Frame per message.
+//
+// = WHY PROTOBUF AND NOT JSON ==========================================================
+//
+// v1 was length-prefixed JSON. It was dependency-free and readable, but a large file had to be
+// base64'd into a JSON string (33% bigger, and it doubled memory), and control vs data needed a
+// hand-rolled `kind` byte bolted onto the frame. protobuf removes all three problems:
+//
+//   * `bytes data` carries a file chunk as RAW bytes - no base64, no 33% tax;
+//   * `oneof msg` puts control requests, replies and file chunks in ONE envelope - no kind hack;
+//   * field numbers give forward/backward compatibility for free, where JSON needed hand rules.
+//
+// The price is one pure-Go dependency (google.golang.org/protobuf) and a codegen step (the generated
+// .pb.go files are committed, so CI and cross-compiles need no protoc). It does NOT affect the agent's
+// static single binary or the six-platform cross build.
+//
+// = THE WIRE ===========================================================================
+//
+//   varint length  then  that many bytes of a serialized Frame
+//
+// protobuf is not self-delimiting, so the length prefix is ours (a varint, which is what proto uses
+// internally anyway). One Frame per frame; a reader reads a varint, then exactly that many bytes.
+
+syntax = "proto3";
+
+package easyvm.agent.v2;
+
+option go_package = "github.com/easydev-org/easyeditfs/agent/proto/gen;agentpb";
+
+// Frame is ONE message on the wire, either direction.
+message Frame {
+  // id correlates a Reply with its Request. File chunks carry the id of the file-write/file-read they
+  // belong to, so an out-of-order reply is never ambiguous (the transport handles requests
+  // concurrently - see serve.go).
+  uint64 id = 1;
+
+  oneof msg {
+    Request   req   = 2; // host -> guest: do something
+    Reply     reply = 3; // guest -> host: the answer
+    FileChunk chunk = 4; // either direction: a block of a streamed file
+  }
+}
+
+// Request is one operation. The op is a typed oneof, so the guest dispatches with no string parsing.
+message Request {
+  string auth = 1; // shared secret; empty disables the check
+
+  oneof op {
+    PingRequest        ping        = 10;
+    InfoRequest        info        = 11;
+    ExecRequest        exec        = 12;
+    ExecStatusRequest  exec_status = 13;
+    JobRequest         job         = 14;
+    KillRequest        kill        = 15;
+    FileGetRequest     file_get    = 16;
+    FilePutRequest     file_put    = 17;
+    FileStatRequest    file_stat   = 18;
+    FileListRequest    file_list   = 19;
+    FileOpenRequest    file_open   = 20; // start a streamed transfer
+    FileReadRequest    file_read   = 21; // pull the next chunk (backpressure: one per pull)
+    FileWriteStart     file_write_start = 22;
+    FileCloseRequest   file_close  = 23;
+    ShutdownRequest    shutdown    = 24;
+    NetIfacesRequest   net_ifaces  = 25;
+  }
+}
+
+message Reply {
+  bool ok = 1;
+  Error error = 2;
+
+  oneof body {
+    PingReply        ping        = 10;
+    InfoReply        info        = 11;
+    ExecReply        exec        = 12;
+    ExecStatusReply  exec_status = 13;
+    JobReply         job         = 14;
+    FileGetReply     file_get    = 15;
+    FilePutReply     file_put    = 16;
+    FileStatReply    file_stat   = 17;
+    FileListReply    file_list   = 18;
+    FileOpenReply    file_open   = 19;
+    FileCloseReply   file_close  = 20;
+    ShutdownReply    shutdown    = 21;
+    NetIfacesReply   net_ifaces  = 22;
+  }
+}
+
+message Error {
+  string code = 1;    // stable: "unauth", "bad_body", "no_job", "unknown_op", ...
+  string message = 2; // human, free to change
+}
+
+// ============================ control ============================
+
+message PingRequest {}
+message PingReply   { bool pong = 1; }
+
+message InfoRequest {}
+message InfoReply {
+  string version = 1;
+  uint32 protocol = 2; // == 2
+  string os = 3;       // runtime.GOOS
+  string arch = 4;     // runtime.GOARCH
+  bool   privileged = 5;
+  repeated string ops = 6; // the ops this build actually implements
+}
+
+// ============================ execute ============================
+
+message ExecRequest {
+  // ONE of these. `shell` runs through the platform shell (cmd /c, sh -c); `argv` runs directly.
+  string shell = 1;
+  repeated string argv = 2;
+  string cwd = 3;
+  repeated string env = 4; // "K=V"
+  uint32 timeout_sec = 5;
+  bool   capture_output = 6; // default true
+}
+message ExecReply { uint64 pid = 1; } // async: poll exec_status or job
+
+message ExecStatusRequest { uint64 pid = 1; }
+message ExecStatusReply {
+  bool exited = 1;
+  int32 exitcode = 2; // valid when exited and not signalled
+  int32 signal = 3;   // abnormal termination
+  bytes out_data = 4;
+  bytes err_data = 5;
+  bool out_truncated = 6;
+  bool err_truncated = 7;
+}
+
+message JobRequest { uint64 pid = 1; bool wait = 2; }
+message JobReply {
+  string state = 1; // "running" | "exited"
+  int32 code = 2;
+  bytes stdout = 3;
+  bytes stderr = 4;
+}
+
+message KillRequest { uint64 pid = 1; }
+
+// ============================ files (small + streamed) ============================
+
+message FileGetRequest { string path = 1; uint64 offset = 2; uint32 count = 3; } // count 0 = whole
+message FileGetReply   { bytes data = 1; bool eof = 2; }
+
+message FilePutRequest { string path = 1; bytes data = 2; uint32 mode = 3; bool append = 4; }
+message FilePutReply   { uint64 wrote = 1; }
+
+message FileStatRequest { string path = 1; }
+message FileStatReply {
+  uint64 size = 1;
+  uint32 mode = 2;
+  int64  mtime_unix = 3;
+  bool   is_dir = 4;
+  bool   symlink = 5;
+}
+
+message FileListRequest { string path = 1; }
+message FileListReply   { repeated DirEntry entries = 1; }
+message DirEntry {
+  string name = 1;
+  uint64 size = 2;
+  uint32 mode = 3;
+  bool   is_dir = 4;
+  bool   symlink = 5;
+}
+
+// ---- streamed transfer (any size; backpressure by pull) ----
+
+message FileOpenRequest { string path = 1; Mode mode = 2; }
+enum Mode { READ = 0; WRITE = 1; }
+message FileOpenReply  { uint32 stream = 1; uint64 size = 2; } // size known for READ
+
+// PULL the next chunk: the guest reads at most `max` bytes at `offset` and answers with ONE FileChunk
+// (id = the request id, stream = this stream). The host asks for the next chunk only after it has
+// written the previous one - so the guest holds at most one chunk in memory, at any file size.
+message FileReadRequest { uint32 stream = 1; uint64 offset = 2; uint32 max = 3; }
+
+// START a write. The host then sends FileChunk frames (offset = where in the file), each acknowledged
+// by the next FileWriteStart's implicit flow - simplest is window=1: send one chunk, wait for the
+// guest's reply, send the next.
+message FileWriteStart { uint32 stream = 1; uint64 offset = 2; bool eof = 3; }
+
+message FileCloseRequest { uint32 stream = 1; }
+message FileCloseReply   { uint64 bytes = 1; bytes sha256 = 2; }
+
+// A block of a streamed file. direction is implied by the stream's Mode. `data` is RAW - no base64.
+message FileChunk {
+  uint32 stream = 1;
+  uint64 offset = 2;
+  bool   eof = 3;
+  bytes  data = 4;
+}
+
+// ============================ power / query ============================
+
+message ShutdownRequest { Mode2 mode = 1; }
+enum Mode2 { POWERDOWN = 0; HALT = 1; REBOOT = 2; }
+message ShutdownReply   { bool accepted = 1; }
+
+message NetIfacesRequest {}
+message NetIfacesReply { repeated NetIface ifaces = 1; }
+message NetIface {
+  string name = 1;
+  string hardware_address = 2; // "" if none (loopback/tunnel)
+  uint32 mtu = 3;
+  repeated string flags = 4;   // "up","loopback","broadcast","pointtopoint","multicast","running"
+  repeated IpAddr ip_addresses = 5;
+}
+message IpAddr {
+  string ip = 1;
+  string ip_type = 2; // "ipv4" | "ipv6"
+  uint32 prefix = 3;
+  string scope = 4;   // v6 link-local zone = interface name (Go's net.IPNet has no zone)
+}

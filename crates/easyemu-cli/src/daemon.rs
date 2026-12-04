@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex};
 
 use easyemu_vmm::virtio_gpu::SharedFb;
 use easyemu_vmm::guest_agent::AgentClient;
+use easyemu_vmm::agent_reverse::{AgentListener, AgentSession};
 use easyemu_vmm::virtio_input::InputEvent;
 use easyemu_config::{MachineConfig, MachineKind};
 
@@ -40,6 +41,9 @@ pub struct VmControl {
     pub vnc: Option<String>,
     /// Guest RAM (host_base, len) so the daemon can snapshot it. None if unavailable.
     pub ram: Option<(usize, u64)>,
+    /// The reverse agent listener (guest dials out to us). None when `serve` was not given an
+    /// `--agent-listen` address; then the `agent` command falls back to the forward HTTP client.
+    pub agent: Option<Arc<AgentListener>>,
 }
 
 /// The daemon: VM control + its bound HTTP address.
@@ -55,6 +59,19 @@ pub struct Daemon {
 /// occupant. VM-specific commands (state/screenshot/key/…/stop/snapshot) act on whatever is current.
 /// (`easyemu serve` is one-VM-at-a-time, like easyvm's single slot.)
 static CURRENT: Mutex<Option<Arc<VmControl>>> = Mutex::new(None);
+
+/// The daemon-wide reverse agent listener, shared by every VM slot (a `launch` replaces the VM but the
+/// agent channel is a property of the daemon, not the guest). Set once by `serve`.
+static AGENT_LISTENER: Mutex<Option<Arc<AgentListener>>> = Mutex::new(None);
+
+/// Install the daemon-wide reverse agent listener (`serve --agent-listen`). Later `launch`ed VMs
+/// inherit it in `spawn_vm`.
+pub fn set_agent_listener(l: Option<Arc<AgentListener>>) {
+    *AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = l;
+}
+fn agent_listener() -> Option<Arc<AgentListener>> {
+    AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 fn set_current(c: Arc<VmControl>) { *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c); }
 fn current() -> Option<Arc<VmControl>> { CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone() }
@@ -109,6 +126,7 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
         started: std::time::SystemTime::now(),
         vnc: vnc.clone(),
         ram: if ram_host != 0 { Some((ram_host, ram_len)) } else { None },
+        agent: agent_listener(),
     });
     if let Some(disp) = &config.display {
         if let Some(fb) = &fb {
@@ -298,12 +316,18 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
     // `launch` builds/replaces the VM slot, so it does NOT need a current VM. Handle it before the
     // "needs a VM" guard below.
     if cmd == "launch" { return launch_vm(req); }
+    // The `agent` channel is a property of the DAEMON, not the guest: the listener is bound by
+    // `serve --agent-listen` and the guest dials out to it. So `agent` works even when no VM slot is
+    // populated (not_started) — dispatch it here before the "needs a VM" guard.
+    if cmd == "agent" || cmd == "qga" {
+        return agent_cmd_standalone(req);
+    }
     // Commands that need a live VM. `ping`, `state`, `launch` work without one; everything else reports
     // "not started" if no VM is present, which is the state right after `serve` with no --config / launch.
     let needs_vm = matches!(cmd,
         "stop" | "shutdown" | "destroy" | "screenshot" | "key" | "type" | "click" | "double"
         | "move" | "pause" | "resume" | "snapshot" | "restore" | "hotplug" | "add_disk"
-        | "hotunplug" | "remove_disk" | "agent" | "qga");
+        | "hotunplug" | "remove_disk");
     if needs_vm && ctl_opt.is_none() {
         return err("no VM running (not started); POST launch first");
     }
@@ -374,7 +398,6 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             move_to(ctl, x, y);
             ok("")
         }
-        "agent" | "qga" => agent_cmd(ctl, req),
         "hotplug" | "add_disk" => {
             let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
             if path.is_empty() { return err("hotplug needs path"); }
@@ -598,29 +621,81 @@ fn scale(v: i64, dim: u32) -> u32 {
     ((v.clamp(0, d - 1) as i64) * 32767 / (d - 1).max(1)) as u32
 }
 
-fn agent_cmd(ctl: &Arc<VmControl>, req: &serde_json::Value) -> String {
-    let Some(addr) = &ctl.agent_addr else {
-        return "{\"ok\":false,\"error\":\"no guest agent configured\"}".to_string();
-    };
-    let host = addr.rsplit_once(':').map(|(h, _)| h).unwrap_or(addr);
-    let sub = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("");
-    let client = match AgentClient::new(host, 47590) {
-        Ok(c) => c,
-        Err(e) => return format!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())),
-    };
-    // `agent_path` could be "/exec", "/files?path=", etc. For the daemon subset we support exec + files.
-    let result = if let Some(body) = req.get("agent_body").and_then(|v| v.as_str()) {
-        if sub.contains("exec") {
-            if let Some(sh) = serde_json::from_str::<serde_json::Value>(body).ok()
-                .and_then(|v| v.get("sh").and_then(|s| s.as_str()).map(|s| s.to_string())) {
-                client.exec_sh(&sh, 3600).map(|r| format!(
-                    "{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(&r.stdout), r.code))
-            } else { Ok("{\"ok\":false,\"error\":\"unsupported agent body\"}".to_string()) }
-        } else { Ok("{\"ok\":false,\"error\":\"unsupported agent_path\"}".to_string()) }
-    } else {
-        client.health().map(|h| format!("{{\"ok\":true,\"facts\":{{\"agent_version\":{}}}}}", json_str(&h.version)))
-    };
-    result.unwrap_or_else(|e| format!("{{\"ok\":false,\"error\":{}}}", json_str(&e.to_string())))
+/// The `/api/command {"command":"agent", ...}` handler. The client speaks the easyvm `/api` shape —
+/// `agent_path` (`/healthz`, `/info`, `/exec`, `/shutdown`) plus an optional `agent_body` JSON — and
+/// this maps it onto the reverse channel's protocol-v2 ops (the same mapping easyvm's daemon does).
+///
+/// PREFERS THE REVERSE CHANNEL: if `serve` was started with `--agent-listen`, the guest's
+/// `easyvm-agent -connect` is already connected and we send the request over that accepted socket.
+/// Only when there is no listener do we fall back to the older forward HTTP client (a guest that runs
+/// an HTTP agent on :47590), so both deployments keep working.
+/// `agent` when there may be no VM slot: uses only the daemon-wide listener (or the forward fallback
+/// without a guest address). Used by `dispatch` before the needs-a-VM guard.
+fn agent_cmd_standalone(req: &serde_json::Value) -> String {
+    let path = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let body = req.get("agent_body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+    let timeout = req.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(120);
+    match agent_listener() {
+        Some(listener) => match listener.session() {
+            Some(sess) => match agent_reverse_dispatch(&sess, &path, &body, timeout) {
+                Ok((output, status)) => format!(
+                    "{{\"ok\":true,\"output\":{},\"status\":{}}}", json_str(&output), status),
+                Err(e) => err_json(&e),
+            },
+            None => err_json("the guest agent has not connected yet (it must run `easyvm-agent -connect <host>:<port>` at boot)"),
+        },
+        None => err_json("no agent channel: start `serve` with --agent-listen <bridge-ip:47590> so the guest's easyvm-agent can connect out"),
+    }
+}
+
+fn err_json(m: &str) -> String { format!("{{\"ok\":false,\"error\":{}}}", json_str(m)) }
+
+/// Map the easyvm `/api` agent path onto a protocol-v2 op over the reverse session. Returns
+/// `(output, status)` where `status` is the exec exit code (or 200 for non-exec ops), matching how
+/// easyvm's `Response{Output, Status}` is read by clients.
+fn agent_reverse_dispatch(
+    sess: &AgentSession,
+    path: &str,
+    body: &str,
+    timeout_secs: u64,
+) -> Result<(String, i32), String> {
+    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    let t = std::time::Duration::from_secs(timeout_secs.max(1));
+    match path.as_str() {
+        "/healthz" => { sess.ping().map_err(|e| e.to_string())?; Ok((r#"{"ok":true}"#.to_string(), 200)) }
+        "/info" => {
+            let i = sess.info().map_err(|e| e.to_string())?;
+            let ops: Vec<String> = i.ops.iter().map(|o| format!("\"{}\"", o.replace('"', "\\\""))).collect();
+            Ok((format!(
+                "{{\"version\":{},\"protocol\":{},\"os\":{},\"arch\":{},\"privileged\":{},\"ops\":[{}]}}",
+                json_str(&i.version), i.protocol, json_str(&i.os), json_str(&i.arch), i.privileged, ops.join(",")),
+                200))
+        }
+        "/exec" => {
+            let (sh, argv) = parse_exec_body(body)?;
+            let r = sess.exec(&sh, &argv, t).map_err(|e| e.to_string())?;
+            let mut out = r.stdout;
+            out.extend_from_slice(&r.stderr);
+            Ok((String::from_utf8_lossy(&out).into_owned(), r.code))
+        }
+        "/shutdown" => { sess.shutdown().map_err(|e| e.to_string())?; Ok((r#"{"shutting_down":true}"#.to_string(), 200)) }
+        other => Err(format!(
+            "`agent` does not serve {other} over the reverse channel; it serves /healthz, /info, /exec, /shutdown")),
+    }
+}
+
+/// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
+fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
+    let v: serde_json::Value = serde_json::from_str(body)
+        .map_err(|e| format!("the /exec body is not JSON: {e}"))?;
+    let sh = v.get("sh").and_then(|s| s.as_str()).unwrap_or("").to_string();
+    let argv: Vec<String> = v.get("argv").and_then(|a| a.as_array())
+        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+        .unwrap_or_default();
+    if sh.is_empty() && argv.is_empty() {
+        return Err("`/exec` needs `sh` or `argv`".into());
+    }
+    Ok((sh, argv))
 }
 
 // ---- PNG encoder (store-only deflate; no external deps) ------------------------------------

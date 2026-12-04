@@ -63,3 +63,6 @@ vmm-sys-util = "0.15"
 vm-superio = "0.8"
 # zerocopy: repr(C) ACPI subtable structs for the acpi_tables MADT builder.
 zerocopy = { version = "0.8", features = ["derive"] }
+# prost: the easyvm-agent protocol v2 wire (protobuf), generated from proto/agent.proto.
+prost = "0.14"
+prost-build = "0.14"
