@@ -40,13 +40,26 @@ pub struct Disk {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Net {
     /// The tap interface name on the host (e.g. `qemutap0`). easyemu creates and configures it.
+    /// MUST be unique per instance when many VMs share one network namespace (density mode B).
     pub tap: String,
+    /// The NIC MAC (e.g. `52:54:00:56:4d:01`). MUST be unique per instance on a shared L2 segment,
+    /// or ARP collides. Empty => a deterministic address derived from the tap name.
+    #[serde(default)]
     pub mac: String,
     /// When true, attach a REAL host TAP backend: open `/dev/net/tun` for `tap`, pass frames to the
     /// host bridge (qemu `-netdev tap`). When false/absent, the device is the in-process loopback that
     /// answers DHCP/ARP so a guest comes up with no host privileges (but no real connectivity).
     #[serde(default)]
     pub up: bool,
+    /// The host bridge the tap is attached to (informational for density mode B: the deploy script
+    /// names the bridge; the VMM only sees the tap). Absent = the script's default.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge: Option<String>,
+    /// Guest subnet (CIDR) for the slirp-like loopback responder (tap mode uses the real bridge's
+    /// DHCP/DNS instead). Default keeps qemu's `10.0.2.0/24`. Present so density mode B can give each
+    /// instance a distinct /24 without a code change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

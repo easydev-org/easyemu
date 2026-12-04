@@ -1,0 +1,27 @@
+# Example: microvm with a real host TAP (brought up by scripts/net-up.sh 0) and the host HTTP share.
+# Provision the host side first:  scripts/net-up.sh 0 --share-dir /root/shared
+# Then:  easyemu run --config examples/net-tap.toml
+# Inside the guest:  curl -fsS http://172.30.1.1:8080/shared/<file>
+machine = "microvm"
+memory_mib = 1024
+vcpus = 1
+work_dir = "/tmp/easyemu-net"
+serial_log = "/tmp/easyemu-net/console.log"
+kernel = "microvm-bzImage"
+cmdline = "console=ttyS0 root=/dev/vda rw"
+
+[[disks]]
+path = "guest.raw"
+overlay = true
+
+[net]
+tap = "ee0tap"        # matches net-up.sh 0 (default --tap ee0tap)
+up = true
+mac = ""              # derived uniquely from the tap name; set explicitly in density mode B if you prefer
+
+[share]
+listen = "172.30.1.1:8080"   # net-up.sh 0 host IP (default subnet 172.30.1.0/24)
+dir = "/root/shared"
+
+[display]
+vnc = "127.0.0.1:5900"

@@ -131,6 +131,10 @@ pub struct VirtioNetMmio {
     /// Frames received from the tap by the reader thread, waiting for `process_rx` to hand them to the
     /// guest. Shared with the reader thread (Arc<Mutex>); when tap is None this stays empty.
     pub(super) rx_inbox: Option<std::sync::Arc<std::sync::Mutex<VecDeque<Vec<u8>>>>>,
+    /// The NIC's MAC. Defaults to a fixed locally-administered address, but MUST be overridden per
+    /// instance when many VMs share one host/network (otherwise ARP collides). Fed from
+    /// `config.net.mac`. Used in the virtio-net config space and as the source MAC of slirp replies.
+    mac: [u8; 6],
 }
 
 impl VirtioNetMmio {
@@ -150,8 +154,13 @@ impl VirtioNetMmio {
             deassert: false,
             tap: None,
             rx_inbox: None,
+            mac: MAC,
         }
     }
+
+    /// Override the NIC MAC (from config). Call before the guest runs; harmless if changed later but the
+    /// guest only reads it at probe time.
+    pub fn set_mac(&mut self, mac: [u8; 6]) { self.mac = mac; }
 
     /// Attach a real TAP backend. TX frames are written to `tap`; a background reader thread (spawned
     /// by the caller with `spawn_tap_reader`) delivers received frames into `rx_inbox`. `mac` overrides
@@ -270,7 +279,7 @@ impl VirtioNetMmio {
 
     pub(crate) fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
         let mut c = [0u8; CFG_LEN as usize];
-        c[CFG_MAC as usize..CFG_MAC as usize + 6].copy_from_slice(&MAC);
+        c[CFG_MAC as usize..CFG_MAC as usize + 6].copy_from_slice(&self.mac);
         c[CFG_STATUS as usize..CFG_STATUS as usize + 2]
             .copy_from_slice(&VIRTIO_NET_S_LINK_UP.to_le_bytes());
         // max_virtqueue_pairs (MQ not offered -> 0), mtu (0 = unspecified), speed/duplex/rss 0.
@@ -371,13 +380,13 @@ impl VirtioNetMmio {
         if tpa[0..3] != NET_GUEST_IP[0..3] { return None; }
         let mut r = vec![0u8; 42];
         r[0..6].copy_from_slice(sha);          // dst = requester MAC
-        r[6..12].copy_from_slice(&MAC);        // src = our MAC
+        r[6..12].copy_from_slice(&self.mac);   // src = our MAC
         r[12] = 0x08; r[13] = 0x06;            // ARP
         r[14..16].copy_from_slice(&1u16.to_be_bytes());      // htype Ethernet
         r[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype IPv4
         r[18] = 6; r[19] = 4;                  // hlen, plen
         r[20..22].copy_from_slice(&2u16.to_be_bytes());      // opcode 2 = reply
-        r[22..28].copy_from_slice(&MAC);       // SHA = our MAC
+        r[22..28].copy_from_slice(&self.mac);  // SHA = our MAC
         r[28..32].copy_from_slice(&tpa);       // SPA = the address asked about
         r[32..38].copy_from_slice(sha);        // THA = requester MAC
         r[38..42].copy_from_slice(&spa);       // TPA = requester IP
@@ -423,7 +432,7 @@ impl VirtioNetMmio {
         let mut f = vec![0u8; 14];
         let chaddr = &req[28..34];
         f[0..6].copy_from_slice(chaddr);
-        f[6..12].copy_from_slice(&MAC);
+        f[6..12].copy_from_slice(&self.mac);
         f[12] = 0x08; f[13] = 0x00;
         // BOOTP/DHCP payload (240 bytes fixed + options).
         let mut dhcp = vec![0u8; 240];

@@ -144,6 +144,37 @@ static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static AP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// Parse a `xx:xx:xx:xx:xx:xx` MAC string. Returns None on bad shape/non-hex.
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut out = [0u8; 6];
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 6 { return None; }
+    for (i, p) in parts.iter().enumerate() {
+        out[i] = u8::from_str_radix(p, 16).ok()?;
+    }
+    Some(out)
+}
+
+/// Derive a stable, locally-administered MAC from a tap name (FNV-1a hash). Deterministic, so the same
+/// instance gets the same MAC across restarts, but distinct tap names get distinct MACs. The high byte
+/// is forced to 0x52 (locally administered, unicast) to stay in the same space as qemu's defaults.
+fn derive_mac(tap: &str) -> [u8; 6] {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in tap.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    let mut m = [0x52u8, 0x54, 0x00, 0, 0, 0];
+    m[3] = (h >> 16) as u8;
+    m[4] = (h >> 8) as u8;
+    m[5] = h as u8;
+    m
+}
+
+fn format_mac(m: &[u8; 6]) -> String {
+    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+}
+
 /// Wake the BSP vCPU out of KVM_RUN (so the run loop re-enters and drains device queues). Used by the
 /// tap reader thread and the input watcher. A no-op before the run loop has published its thread id.
 fn wake_bsp() {
@@ -632,6 +663,18 @@ impl MicroVm {
         let mut net: Option<VirtioNetMmio> = None;
         if let Some(ncfg) = config.net.as_ref() {
             let mut nd = VirtioNetMmio::new(net_gsi);
+            // MAC: from config if set, else derive deterministically from the tap name so two instances
+            // never share a MAC by accident (the fixed default would collide on a shared L2 segment).
+            let mac = if !ncfg.mac.is_empty() {
+                parse_mac(&ncfg.mac).unwrap_or_else(|| {
+                    tracing::warn!(mac = %ncfg.mac, "invalid MAC in config; deriving from tap name");
+                    derive_mac(&ncfg.tap)
+                })
+            } else {
+                derive_mac(&ncfg.tap)
+            };
+            nd.set_mac(mac);
+            tracing::info!(mac = %format_mac(&mac), tap = %ncfg.tap, "virtio-net MAC");
             if ncfg.up {
                 // REAL TAP: open the host interface and start the RX reader thread. The reader pushes
                 // frames into an inbox and wakes the vCPU; the run loop drains it in drive_irq_lines.
@@ -3070,6 +3113,21 @@ pub fn kvm_available() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_and_derive_mac() {
+        assert_eq!(parse_mac("52:54:00:56:4d:01"), Some([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01]));
+        assert_eq!(parse_mac("52:54:00:56:4d"), None);
+        assert_eq!(parse_mac("zz:54:00:56:4d:01"), None);
+        // derived MACs are stable and distinct per tap name, and locally administered (0x52 first byte)
+        let a1 = derive_mac("ee-0");
+        let a2 = derive_mac("ee-0");
+        let b = derive_mac("ee-1");
+        assert_eq!(a1, a2, "deterministic per name");
+        assert_ne!(a1, b, "distinct names -> distinct MACs");
+        assert_eq!(a1[0], 0x52, "locally administered unicast prefix");
+        assert_eq!(format_mac(&a1).split(':').count(), 6);
+    }
 
     #[test]
     fn gdt_code_descriptor() {
