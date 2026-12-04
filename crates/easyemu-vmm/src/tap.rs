@@ -57,7 +57,7 @@ impl Tap {
         ifr[..name.len()].copy_from_slice(name.as_bytes());
         let flags = (IFF_TAP | IFF_NO_PI).to_le_bytes();
         ifr[IFNAMSIZ..IFNAMSIZ + 2].copy_from_slice(&flags);
-        let rc = unsafe { libc::ioctl(fd, TUNSETIFF, ifr.as_mut_ptr()) };
+        let rc = unsafe { libc::ioctl(fd, TUNSETIFF as _, ifr.as_mut_ptr()) };
         if rc < 0 {
             let e = io::Error::last_os_error();
             unsafe { libc::close(fd) };

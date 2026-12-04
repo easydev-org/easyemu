@@ -52,6 +52,30 @@ hand-made UFS2 test image failed only because its superblock sat at `fs_sblocklo
 
 The desktop layer (virtio-gpu + VNC + input) and the `q35`/UEFI path (Windows/macOS) are next.
 
+## It is one static binary (no apt package, no libc dependency)
+
+```sh
+scripts/build-static.sh        # -> dist/easyemu  (~1.8 MiB, static-pie, stripped)
+scp dist/easyemu host:/usr/local/bin/easyemu   # copy to ANY x86_64 Linux, run it
+```
+
+`dist/easyemu` is **statically linked against musl** — a `static-pie` ELF with **zero shared-library
+dependencies** (no `libc.so.6`, no `libgcc_s`, no dynamic loader). The same file runs on Debian,
+Arch, Alpine, a distroless container, etc. There is no `.deb`/apt package and nothing to install.
+
+What it *does* need is **kernel** interfaces, checked at runtime with a clear error, not libraries:
+
+| needs | when | error if missing |
+|---|---|---|
+| `/dev/kvm` | always (it is a KVM VMM) | "KVM is not available (/dev/kvm missing)" |
+| `/dev/net/tun` | `[net].up = true` (a real TAP) | names `/dev/net/tun` and the fix |
+| `CAP_NET_ADMIN` | the TAP / `scripts/net-up.sh` | names `CAP_NET_ADMIN` |
+
+You also supply the guest artifacts (a kernel `bzImage`, a root disk, and for the pc machine OVMF) —
+easyemu is the VMM, not the images. The static binary is the whole program: machine model, ACPI/MP
+tables, virtio-blk/net/gpu/input, NVMe/AHCI, the built-in VNC server, the host HTTP share and the
+guest-agent client all live in it.
+
 ## Reference parity
 
 easyemu follows **qemu as the reference implementation**. The rule that keeps it honest: the device

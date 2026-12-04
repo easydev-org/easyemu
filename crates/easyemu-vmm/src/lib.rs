@@ -457,7 +457,7 @@ fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::
     // Try reflink (FICLONE = 0x40049409 on Linux); ignore failure and fall back to a full copy.
     use std::os::unix::io::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
-    let r = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) };
+    let r = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
     if r != 0 {
         // Full sparse copy.
         drop(dst);
@@ -1553,7 +1553,7 @@ impl MicroVm {
                                 address_lo: 0xFEE0_0000 | (dest << 12), address_hi: 0, data: 0xec,
                                 flags: 0, devid: 0, pad: [0; 12],
                             };
-                            let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
+                            let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64 as _, &msi as *const _) };
                         }
                     });
                 }
