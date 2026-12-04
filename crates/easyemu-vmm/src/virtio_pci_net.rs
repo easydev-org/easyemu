@@ -41,7 +41,7 @@ impl VirtioPciNet {
         // num_queues@0x12 (u16), device_status@0x14 (u8), config_generation@0x15 (u8),
         // queue_select@0x16 (u16), queue_size@0x18 (u16), queue_msix_vector@0x1a, queue_enable@0x1c,
         // queue_notify_off@0x1e, queue_desc@0x20 (u64), queue_driver@0x28 (u64), queue_device@0x30 (u64).
-        let q = self.core.queues[(self.queue_select as usize).min(1)];
+        let q = &self.core.queues[(self.queue_select as usize).min(1)];
         let mut img = [0u8; 0x40];
         img[0x00..0x04].copy_from_slice(&self.core.device_features_sel.to_le_bytes());
         img[0x04..0x08].copy_from_slice(&self.core.device_features().to_le_bytes());
@@ -85,17 +85,17 @@ impl VirtioPciNet {
             0x14 => {
                 if !data.is_empty() {
                     self.core.status = data[0] as u32;
-                    if self.core.status == 0 { self.core.queues = [Queue::default(); 2]; }
+                    if self.core.status == 0 { self.core.queues = [Queue::new(), Queue::new()]; }
                 }
             }
             0x16 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
             0x18 => {
                 let n = Self::u16_at(data);
-                self.core.queues[qi].num = (n as u32).min(QUEUE_MAX);
+                self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX));
             }
             0x1c => {
                 let en = Self::u16_at(data) != 0;
-                if en { self.core.queues[qi].ready = true; } else { self.core.queues[qi] = Queue::default(); }
+                self.core.queues[qi].set_ready(en);
             }
             0x20 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
             0x24 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
