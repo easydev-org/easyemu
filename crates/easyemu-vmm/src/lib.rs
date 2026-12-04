@@ -36,6 +36,7 @@ pub type GuestMem = GuestMemoryMmap;
 
 pub mod uart8250;
 pub mod virtio_ring;
+pub mod virtio_input;
 pub mod virtio_blk;
 pub mod virtio_gpu;
 pub mod vnc;
@@ -92,6 +93,9 @@ const VIRTIO_NET_ADDR: u64 = VIRTIO_MMIO_BASE + 1 * VIRTIO_MMIO_LEN;
 const VIRTIO_NET_GSI: u32 = VIRTIO_IRQ_BASE + 1;
 // Slot 2: virtio-gpu.
 const VIRTIO_GPU_ADDR: u64 = VIRTIO_MMIO_BASE + 2 * VIRTIO_MMIO_LEN;
+// Slots 3/4: virtio-input keyboard + tablet (only when EASYEMU_INPUT + display).
+const VIRTIO_INPUT_KBD_ADDR: u64 = VIRTIO_MMIO_BASE + 3 * VIRTIO_MMIO_LEN;
+const VIRTIO_INPUT_TAB_ADDR: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_LEN;
 const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
@@ -218,6 +222,12 @@ pub struct MicroVm {
     net: Option<VirtioNetMmio>,
     /// virtio-gpu over a third virtio-mmio transport, if config.display is set.
     gpu: Option<VirtioGpuMmio>,
+    /// Optional virtio-input devices (keyboard + tablet) over extra virtio-mmio slots, fed from VNC.
+    /// Gated behind EASYEMU_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
+    input_kbd: Option<virtio_input::VirtioInput>,
+    input_tab: Option<virtio_input::VirtioInput>,
+    /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
+    input_events: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
     display_fb: Option<virtio_gpu::SharedFb>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
@@ -595,6 +605,18 @@ impl MicroVm {
                 uid: 2, addr: VIRTIO_GPU_ADDR, len: VIRTIO_MMIO_LEN, gsi: gpu_gsi,
             });
         }
+        // Optional virtio-input (keyboard + tablet) as extra virtio-mmio slots, only when a display is
+        // configured AND EASYEMU_INPUT is set (the guest kernel needs CONFIG_VIRTIO_INPUT to bind them).
+        let mut input_kbd: Option<virtio_input::VirtioInput> = None;
+        let mut input_tab: Option<virtio_input::VirtioInput> = None;
+        if config.display.is_some() && std::env::var("EASYEMU_INPUT").is_ok() {
+            let kbd = virtio_input::VirtioInput::new(virtio_input::InputKind::Keyboard, virtio_irq_base + 3);
+            let tab = virtio_input::VirtioInput::new(virtio_input::InputKind::Tablet, virtio_irq_base + 4);
+            mmio_devs.push(acpi::MmioDev { uid: 3, addr: VIRTIO_INPUT_KBD_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 3 });
+            mmio_devs.push(acpi::MmioDev { uid: 4, addr: VIRTIO_INPUT_TAB_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 4 });
+            input_kbd = Some(kbd);
+            input_tab = Some(tab);
+        }
         let mut net: Option<VirtioNetMmio> = None;
         if config.net.is_some() {
             net = Some(VirtioNetMmio::new(net_gsi));
@@ -776,7 +798,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base, serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
     }
@@ -925,7 +947,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, display_fb: pc_display_fb,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
             pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
@@ -1035,6 +1057,7 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
+            input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
             cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
@@ -1260,6 +1283,12 @@ impl MicroVm {
 
     /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
     pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> { self.display_fb.clone() }
+
+    /// Shared queue that the VNC backend pushes keyboard/pointer events into; the run loop drains it
+    /// into the virtio-input devices. Returned even when input is disabled (pushes are then ignored).
+    pub fn input_queue(&self) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>> {
+        self.input_events.clone()
+    }
 
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
@@ -2322,8 +2351,14 @@ impl MicroVm {
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+                    let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
                         self.gpu.as_ref().unwrap().read(gpu_off, data);
+                    } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+                        self.input_kbd.as_ref().unwrap().read(kbd_off, data);
+                    } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+                        self.input_tab.as_ref().unwrap().read(tab_off, data);
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         self.net.as_ref().unwrap().read(net_off, data);
                         if std::env::var("EASYEMU_NETDBG").is_ok() {
@@ -2405,12 +2440,18 @@ impl MicroVm {
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                    let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+                    let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
                         if std::env::var("EASYEMU_GPUDBG").is_ok() {
                             let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
                             tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
                         }
                         self.gpu.as_mut().unwrap().write(gpu_off, data, &self.memory);
+                    } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+                        self.input_kbd.as_mut().unwrap().write(kbd_off, data, &self.memory);
+                    } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+                        self.input_tab.as_mut().unwrap().write(tab_off, data, &self.memory);
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         self.net.as_mut().unwrap().write(net_off, data, &self.memory);
                     } else if blk_off < VIRTIO_MMIO_LEN {
@@ -2502,6 +2543,39 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
+        // Drain VNC input events into the virtio-input devices and deliver them to the guest.
+        if self.input_kbd.is_some() || self.input_tab.is_some() {
+            let evs: Vec<virtio_input::InputEvent> = {
+                let mut q = self.input_events.lock().unwrap();
+                q.drain(..).collect()
+            };
+            for ev in evs {
+                // Pointer/ABS events go to the tablet; key events to the keyboard.
+                if ev.type_ == 0x03 /* EV_ABS */ || ev.type_ == 0x02 /* EV_REL */ {
+                    if let Some(t) = self.input_tab.as_mut() { t.pending.push_back(ev); }
+                    if let Some(k) = self.input_kbd.as_mut() { k.pending.push_back(ev); }
+                } else {
+                    if let Some(k) = self.input_kbd.as_mut() { k.pending.push_back(ev); }
+                    if let Some(t) = self.input_tab.as_mut() { t.pending.push_back(ev); }
+                }
+            }
+            let mem = self.memory.clone();
+            let mut kbd_irq = false;
+            let mut tab_irq = false;
+            if let Some(k) = self.input_kbd.as_mut() { kbd_irq = k.flush_events(&mem); }
+            if let Some(t) = self.input_tab.as_mut() { tab_irq = t.flush_events(&mem); }
+            // Deliver a level interrupt on the input GSIs (both are within IOAPIC0 range).
+            if kbd_irq { let _ = self.vm.set_irq_line(self.virtio_irq_base + 3, true); }
+            if tab_irq { let _ = self.vm.set_irq_line(self.virtio_irq_base + 4, true); }
+            if self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false) {
+                let _ = self.vm.set_irq_line(self.virtio_irq_base + 3, false);
+                if let Some(k) = self.input_kbd.as_mut() { k.deassert = false; }
+            }
+            if self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false) {
+                let _ = self.vm.set_irq_line(self.virtio_irq_base + 4, false);
+                if let Some(t) = self.input_tab.as_mut() { t.deassert = false; }
+            }
+        }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
         // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
         // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.

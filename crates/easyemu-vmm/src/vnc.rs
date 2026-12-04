@@ -9,9 +9,16 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
 use crate::virtio_gpu::SharedFb;
+use crate::virtio_input::InputEvent;
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex};
 
 /// Start a VNC server on `listen` (e.g. "0.0.0.0:5900") serving `fb`. Returns once the listener is bound.
 pub fn spawn(listen: &str, fb: SharedFb) -> std::io::Result<std::net::SocketAddr> {
+    spawn_with_input(listen, fb, Arc::new(Mutex::new(VecDeque::new())))
+}
+
+pub fn spawn_with_input(listen: &str, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(listen)?;
     let addr = listener.local_addr()?;
     std::thread::spawn(move || {
@@ -19,8 +26,9 @@ pub fn spawn(listen: &str, fb: SharedFb) -> std::io::Result<std::net::SocketAddr
             match stream {
                 Ok(s) => {
                     let fb = fb.clone();
+                    let input = input.clone();
                     std::thread::spawn(move || {
-                        if let Err(e) = serve(s, fb) {
+                        if let Err(e) = serve(s, fb, input) {
                             tracing::debug!(err = %e, "vnc client disconnected");
                         }
                     });
@@ -32,7 +40,7 @@ pub fn spawn(listen: &str, fb: SharedFb) -> std::io::Result<std::net::SocketAddr
     Ok(addr)
 }
 
-fn serve(mut s: TcpStream, fb: SharedFb) -> std::io::Result<()> {
+fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>) -> std::io::Result<()> {
     // --- ProtocolVersion: offer 3.8 ---
     s.write_all(b"RFB 003.008\n")?;
     let mut ver = [0u8; 12];
@@ -98,14 +106,36 @@ fn serve(mut s: TcpStream, fb: SharedFb) -> std::io::Result<()> {
                 send_framebuffer(&mut s, &fb)?;
             }
             4 => {
-                // KeyEvent: down(1) pad(2) key(4). Ignored (no input injection yet).
+                // KeyEvent: down(1) pad(2) key(4) keysym. Map the X11 keysym to a Linux keycode and push
+                // a key press/release. (Absolute X11 keysyms map to keycodes; a small table covers the
+                // common keys, and printable ASCII maps through the standard layout.)
                 let mut k = [0u8; 7];
                 s.read_exact(&mut k)?;
+                let down = k[0] != 0;
+                let keysym = u32::from_be_bytes([k[3], k[4], k[5], k[6]]);
+                if let Some(code) = keysym_to_keycode(keysym) {
+                    let mut q = input.lock().unwrap();
+                    q.push_back(InputEvent::key(code, down));
+                    q.push_back(InputEvent::syn());
+                }
             }
             5 => {
-                // PointerEvent: button(1) x(2) y(2). Ignored.
+                // PointerEvent: button(1) x(2) y(2). Move the tablet pointer to absolute coords and push
+                // button events for the left button (button mask bit0).
                 let mut p = [0u8; 5];
                 s.read_exact(&mut p)?;
+                let button_mask = p[0];
+                let (w, h) = { let f = fb.lock().unwrap(); (f.width.max(1), f.height.max(1)) };
+                let x = u16::from_be_bytes([p[1], p[2]]) as u32;
+                let y = u16::from_be_bytes([p[3], p[4]]) as u32;
+                let ax = (x.min(w - 1) * 32767) / (w - 1).max(1);
+                let ay = (y.min(h - 1) * 32767) / (h - 1).max(1);
+                let mut q = input.lock().unwrap();
+                q.push_back(InputEvent::abs(0x00, ax)); // ABS_X
+                q.push_back(InputEvent::abs(0x01, ay)); // ABS_Y
+                // Button 1 (BTN_LEFT = 0x110) state.
+                q.push_back(InputEvent::key(0x110, button_mask & 1 != 0));
+                q.push_back(InputEvent::syn());
             }
             6 => {
                 // ClientCutText: 3 pad + u32 len + text. Ignore.
@@ -147,4 +177,54 @@ fn send_framebuffer(s: &mut TcpStream, fb: &SharedFb) -> std::io::Result<()> {
         pad.clear();
     }
     s.flush()
+}
+
+/// Map an X11 keysym (from an RFB KeyEvent) to a Linux input keycode (input-event-codes.h). Covers
+/// printable US ASCII and the common control/arrow keys — enough for a usable desktop.
+fn keysym_to_keycode(keysym: u32) -> Option<u16> {
+    // Printable ASCII: keysym == ASCII code maps to KEY_* following the US layout.
+    let code = match keysym {
+        // letters (lowercase keysyms) -> KEY_A..KEY_Z = 30..50
+        0x61..=0x7a => 30 + (keysym - 0x61) as u16,
+        // digits 1..9,0 -> KEY_1..KEY_0 = 2..11
+        0x31..=0x39 => 2 + (keysym - 0x31) as u16,
+        0x30 => 11,
+        // punctuation (US layout)
+        0x20 => 57, // space
+        0x0d => 28, // Return
+        0x09 => 15, // Tab
+        0x1b => 1,  // Esc
+        0x08 => 14, // BackSpace
+        0x2d => 12, // minus
+        0x3d => 13, // equal
+        0x5b => 26, // bracketleft
+        0x5d => 27, // bracketright
+        0x5c => 43, // backslash
+        0x3b => 39, // semicolon
+        0x27 => 40, // apostrophe
+        0x60 => 41, // grave
+        0x2c => 51, // comma
+        0x2e => 52, // period
+        0x2f => 53, // slash
+        // modifiers / editing
+        0xffe1 => 42, // Shift_L
+        0xffe2 => 54, // Shift_R
+        0xffe3 => 29, // Control_L
+        0xffe4 => 97, // Control_R
+        0xffe9 => 56, // Alt_L
+        0xffea => 100,// Alt_R
+        0xffe5 => 58, // Caps_Lock
+        // arrows (keypad-style cursor keys)
+        0xff51 => 105, // Left
+        0xff52 => 103, // Up
+        0xff53 => 106, // Right
+        0xff54 => 108, // Down
+        0xff50 => 102, // Home
+        0xff57 => 107, // End
+        0xff55 => 104, // Page_Up
+        0xff56 => 109, // Page_Down
+        0xffff => 111, // Delete
+        _ => return None,
+    };
+    Some(code)
 }

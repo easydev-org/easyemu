@@ -805,3 +805,17 @@ KVM 定时器"判断,本质是这个 **IRQ 位掩码写错**导致的 ttyS0 故�
 | **Linux Arch i3** | microvm, i3 桌面 | 到 login(login=6);VNC 此时黑色(渲染时序,另计) |
 根因是同一个:DSDT COM1 的 IRQ 描述符把 IRQ 号当位掩码写(4→IRQ2 级联),ttyS0 起不来 → serial-getty/
 sysinit 阻塞。改成 IRQ4 后三 OS 的串口 getty 全部正常,block 全解。
+
+### virtio-input(mmio)键鼠 + VNC 输入转发(本轮实现,B 方案)
+microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输无关,走 virtio-mmio 即可(非 PC 专属)。
+本轮实现(VMM 侧完整,环境变量 `EASYEMU_INPUT=1` + 有 display 时启用):
+- 新模块 `virtio_input.rs`:标准 virtio-input 设备(MMIO transport, device_id 18),键盘 + tablet 两种;
+  事件队列为只读事件队列(客机投空 buffer,设备仅在**有事件时**填充并 post used;空 buffer 保持 pending,
+  用自管 `last_avail` 游标,不能用 drain 一次性消费)。
+- config space 正确实现 `virtio_input_config`(select/subsel 写、ID_NAME/SERIAL、EV_BITS/ABS_BITS/KEY_BITS 位图)。
+- 两个输入设备占 virtio-mmio slot 3/4,GSI = virtio_irq_base+3/+4,进 ACPI DSDT(LNRO0005 uid 3/4)。
+- VNC:`vnc::spawn_with_input` 把 RFB KeyEvent/PointerEvent 翻译成 Linux input 事件(X11 keysym→keycode;
+  绝对坐标→ABS_X/ABS_Y 0..32767;button1)。共享队列由 run loop 的 drive_irq_lines 排入设备并触发 GSI。
+- 验证:默认(不带 input)桌面照常到 login;`EASYEMU_INPUT=1` 也能到 login,且 VNC 发键鼠事件时 VMM 不崩。
+- **唯一前置**:客机内核需 `CONFIG_VIRTIO_INPUT=y`(当前三个内核均未开,`virtio_input` 符号=0)——需在内核
+  构建环境(`linux-appliance.config` 加该选项)重编 `microvm-bzImage`,换上后键鼠即生效。VMM 侧已就绪。
