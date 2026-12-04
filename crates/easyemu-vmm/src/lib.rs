@@ -207,16 +207,26 @@ fn forward_io_to_bsp(mmio: bool, write: bool, addr: u64, data: &[u8]) -> (Vec<u8
     IO_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(IoReq {
         mmio, write, addr, data: data.to_vec(), result: result.clone(),
     });
-    notify_wake();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(200);
+    // The BSP services the queue every loop iteration; kick it out of KVM_RUN. Re-kick periodically so a
+    // wake that landed while the BSP was mid-service is not lost. We must NOT return stale input data on
+    // a short timeout — a device read that times out gives the guest garbage (a real source of early-boot
+    // flakiness), so we keep waiting; only give up after a generous budget (and then only because the VM
+    // is being torn down). Sleep briefly between checks so this host thread does not starve the BSP's.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
+    let mut last_kick = std::time::Instant::now();
     loop {
         if let Some(v) = result.lock().unwrap_or_else(|e| e.into_inner()).take() {
             return v;
         }
+        if last_kick.elapsed() >= std::time::Duration::from_millis(1) {
+            notify_wake();
+            last_kick = std::time::Instant::now();
+        }
         if std::time::Instant::now() > deadline {
+            // Tear-down / shutdown: return the input buffer unchanged rather than hang the AP forever.
             return (data.to_vec(), false);
         }
-        std::thread::yield_now();
+        std::thread::sleep(std::time::Duration::from_micros(50));
     }
 }
 /// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
