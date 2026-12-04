@@ -593,3 +593,23 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 `vmlinux-to-elf` 只恢复了 **text 符号**(4 万+ T/t),**未恢复 .data/.bss 数据符号**(无 `init_task`),
 且无 BTF(无 task_struct 结构体偏移)。故无法直接定位 PID1 的 task_struct 内核栈。要完成 task-list 走查,
 需带 BTF 或数据符号的 vmlinux(当前 pod 只有 strip 内核 + vmlinux-to-elf 的 text-only 结果)。
+
+### 各 guest OS 实测状态（2026-12，实测而非计划）
+下表为本轮在 pod `qemuref2`（/dev/kvm）上用当前 HEAD 二进制**实测**的结果，仅记录可复现的证据：
+
+| Guest | 机型/入口 | 结果 | 证据 |
+|---|---|---|---|
+| **Linux (Arch, i3 桌面)** | microvm + virtio-mmio, 1 vCPU | **到登录/桌面** | VNC 1024×768 71350 色；`easyvm-arch` 登录 |
+| **Linux (Ubuntu noble, 服务器)** | pc + OVMF(UEFI) + NVMe | **通过 OVMF 引导进入 systemd** | `BdsDxe: starting Boot0003 "Ubuntu" ... shimx64.efi`；`EXT4-fs(nvme0n1p1) re-mounted`；systemd 到 swap.target |
+| **NetBSD** | microvm, PVH ELF (`/disks/netbsd-MICROMVM`) | **能加载并进入客机，但串口 0 输出** | 日志 `loaded ELF/PVH kernel pvh_entry=0x20b460`；vCPU 停在 KVM_RUN（HLT），未产生 I/O 退出；串口 0 字节 |
+| **FreeBSD** | microvm | **不可用**：当前无 FreeBSD 内核（`/disks/fbroot/boot/kernel` 为空；`mrw-fb1.toml` 误用 Linux bzImage） | 0 字节控制台 |
+| **OpenBSD / illumos** | — | **未准备镜像**，未测 | — |
+| **Windows / macOS / BlissOS** | pc+OVMF（基础设施存在） | **未准备镜像**，未测 | — |
+
+**已确认可用的基础设施**（Windows/macOS 的前提）：
+- `pc` 机型（UEFI/OVMF + q35 风格 PCI + AHCI + NVMe + ECAM/MCFG + 完整 ACPI）**已能通过 OVMF 引导真实 OS**（见 Ubuntu 行）。
+- 缺：TPM2（Windows 11 需要）、XHCI、stdvga 变体、AppleSMC/OSK（macOS）——这些是模块级新增，不是架构缺失。
+
+**诚实结论**：目前真正"运行到可交互"的是 **Linux（microvm 桌面 + pc/UEFI 服务器）**。BSD 系里 NetBSD
+能进内核但串口路由未通；FreeBSD 无可用内核镜像；OpenBSD/illumos/Windows/macOS/BlissOS 既无镜像也未测。
+要全部可用需要：各 OS 的可引导镜像/内核 + NetBSD 串口引导修正 + Windows(TPM/XHCI/stdvga) + macOS(AppleSMC/OSK/cpuid)。
