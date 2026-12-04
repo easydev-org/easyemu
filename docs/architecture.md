@@ -794,3 +794,14 @@ easyfsmod login: root → Password:                 # 串口输入可交互
 **效果**:debian appliance 内核 + 磁盘在 easyemu microvm(ACPI)下**完整启动到 `easyfsmod login:`(373 行),
 并且串口可交互登录**。Arch i3 microvm 也更好(520 行 login=7)。之前所有"停在 journald/系统的 systemd 排序、
 KVM 定时器"判断,本质是这个 **IRQ 位掩码写错**导致的 ttyS0 故障。102 测试通过。
+
+### ★★★ 各 OS 现均可到 login(COM1 IRQ 位掩码修复后,本轮实测)
+修复 COM1 `_CRS` IRQ 位掩码(1<<4)后,用 ghcr easyfsmod 内核 + 磁盘实测:
+| Guest | 配置 | 结果 |
+|---|---|---|
+| **Linux debian appliance** | microvm ACPI on, 1 vCPU | **`easyfsmod login:`(373 行),串口可交互(`root`→`Password:`)** |
+| **FreeBSD** | microvm ACPI off, UFS2 根 | **`FreeBSD/amd64 (easyfsmod-freebsd) (ttyu0)` → `login:`** |
+| **NetBSD** | microvm ACPI off, consoel=com | **`/etc/rc ...` → `login:`** |
+| **Linux Arch i3** | microvm, i3 桌面 | 到 login(login=6);VNC 此时黑色(渲染时序,另计) |
+根因是同一个:DSDT COM1 的 IRQ 描述符把 IRQ 号当位掩码写(4→IRQ2 级联),ttyS0 起不来 → serial-getty/
+sysinit 阻塞。改成 IRQ4 后三 OS 的串口 getty 全部正常,block 全解。
