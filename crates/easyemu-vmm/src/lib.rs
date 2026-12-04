@@ -44,6 +44,7 @@ pub mod virtio_net;
 pub mod tap;
 pub mod bus;
 pub mod metrics;
+pub mod virtio_balloon;
 pub mod share;
 pub mod guest_agent;
 
@@ -101,6 +102,8 @@ const VIRTIO_GPU_ADDR: u64 = VIRTIO_MMIO_BASE + 2 * VIRTIO_MMIO_LEN;
 // Slots 3/4: virtio-input keyboard + tablet (only when EASYEMU_INPUT + display).
 const VIRTIO_INPUT_KBD_ADDR: u64 = VIRTIO_MMIO_BASE + 3 * VIRTIO_MMIO_LEN;
 const VIRTIO_INPUT_TAB_ADDR: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_LEN;
+// Slot 5: virtio-balloon (only when machine.balloon).
+const VIRTIO_BALLOON_ADDR: u64 = VIRTIO_MMIO_BASE + 5 * VIRTIO_MMIO_LEN;
 const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
@@ -272,7 +275,7 @@ pub struct MicroVm {
     split_last_tick: std::time::Instant,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
-    virtio_msi_latch: [bool; 5],
+    virtio_msi_latch: [bool; 6],
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
     virtio_irq_base: u32,
@@ -287,6 +290,8 @@ pub struct MicroVm {
     /// Gated behind EASYEMU_INPUT because the guest kernel must have CONFIG_VIRTIO_INPUT to bind them.
     input_kbd: Option<virtio_input::VirtioInput>,
     input_tab: Option<virtio_input::VirtioInput>,
+    /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
+    balloon: Option<virtio_balloon::VirtioBalloonMmio>,
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
     input_events: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
@@ -470,28 +475,93 @@ fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_else(|| "disk.img".into());
     let ov = std::path::Path::new(work_dir).join(format!("{base}.overlay"));
-    let _ = std::fs::create_dir_all(work_dir);
+    std::fs::create_dir_all(work_dir)?;
     // (Re)create the overlay each boot so it starts from the pristine source.
     let _ = std::fs::remove_file(&ov);
     let src = std::fs::File::open(path)?;
     let dst = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&ov)?;
-    // Try reflink (FICLONE = 0x40049409 on Linux); ignore failure and fall back to a full copy.
+
+    // 1. REFLINK (best): an O(1) copy-on-write clone on btrfs/XFS(reflink). Costs no data copy.
     use std::os::unix::io::AsRawFd;
     const FICLONE: libc::c_ulong = 0x4004_9409;
     // SAFETY: both fds are valid open files owned by the caller; FICLONE takes no user pointer; result is checked.
     let r = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
-    if r != 0 {
-        // Full sparse copy.
-        drop(dst);
-        let mut s = std::fs::File::open(path)?;
-        let mut d = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&ov)?;
-        std::io::copy(&mut s, &mut d)?;
-        d.sync_all()?;
-        return std::fs::OpenOptions::new().read(true).write(true).open(&ov);
-    }
     drop(src);
     drop(dst);
+    if r == 0 {
+        return std::fs::OpenOptions::new().read(true).write(true).open(&ov);
+    }
+
+    // 2. SPARSE copy (fallback): copy only the DATA runs, leaving holes as holes. This is what
+    //    `cp --sparse=always` does and is REQUIRED for large sparse images: a plain `std::io::copy`
+    //    would turn a 128 GiB-apparent / 33 MiB-allocated disk into a dense 128 GiB file, hanging the
+    //    VMM and filling the host. If SEEK_DATA/SEEK_HOLE are unsupported here, we FAIL LOUDLY rather
+    //    than fall back to a dense copy — data safety over convenience.
+    sparse_copy(std::path::Path::new(path), &ov).map_err(|e| {
+        std::io::Error::new(e.kind(), format!(
+            "overlay of {path}: reflink unsupported and sparse copy failed ({e}); refusing to do a \
+             dense copy of a possibly-sparse disk. Use overlay=false, or a reflink filesystem (btrfs/XFS), \
+             or copy the disk yourself with `cp --sparse=always`."))
+    })?;
     std::fs::OpenOptions::new().read(true).write(true).open(&ov)
+}
+
+/// Copy `src` to `dst` preserving holes using SEEK_DATA/SEEK_HOLE. Writes only real data segments and
+/// then `ftruncate`s to the source length so the trailing hole is preserved. Returns an error
+/// (EOPNOTSUPP) if the kernel/filesystem does not support hole seeking — the caller turns that into a
+/// loud failure instead of silently densifying the image.
+fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+    let mut s = std::fs::File::open(src)?;
+    let size = s.metadata()?.len();
+    let mut d = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(dst)?;
+    let sfd = s.as_raw_fd();
+    let dfd = d.as_raw_fd();
+    let mut off: i64 = 0;
+    let end = size as i64;
+    // 1 MiB chunks keep memory bounded while still doing few syscalls on real data.
+    const CHUNK: usize = 1 << 20;
+    let mut buf = vec![0u8; CHUNK];
+    while off < end {
+        // SAFETY: lseek on a valid fd with SEEK_DATA/SEEK_HOLE; returns the next boundary or -1 on
+        // error (ENXIO = no more data; EINVAL/EOPNOTSUPP = unsupported, treated as an error here).
+        let data = unsafe { libc::lseek(sfd, off, libc::SEEK_DATA) };
+        if data < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.raw_os_error() == Some(libc::ENXIO) { break; } // no more data: rest is hole
+            return Err(e);
+        }
+        if data >= end { break; }
+        // SAFETY: same as above; SEEK_HOLE finds the end of this data run.
+        let hole = unsafe { libc::lseek(sfd, data, libc::SEEK_HOLE) };
+        if hole < 0 { return Err(std::io::Error::last_os_error()); }
+        let run_end = hole.min(end);
+        let mut pos = data;
+        while pos < run_end {
+            let want = ((run_end - pos) as usize).min(CHUNK);
+            // SAFETY: pread/pwrite with valid fds and a buffer of `want` <= buf.len() bytes.
+            let n = unsafe { libc::pread(sfd, buf.as_mut_ptr() as *mut _, want, pos) };
+            if n < 0 { return Err(std::io::Error::last_os_error()); }
+            if n == 0 { break; }
+            let mut written = 0i64;
+            while written < n as i64 {
+                // SAFETY: pwrite with a valid dst fd and a source pointer+len that stay inside `buf`
+                // (offset `written` in [0, n), length n-written), at a valid file offset.
+                let w = unsafe { libc::pwrite(dfd, buf.as_ptr().add(written as usize) as *const _, (n as i64 - written) as usize, pos + written) };
+                if w < 0 { return Err(std::io::Error::last_os_error()); }
+                written += w as i64;
+            }
+            pos += n as i64;
+        }
+        off = run_end;
+    }
+    // Preserve the trailing hole / exact length.
+    // SAFETY: ftruncate on a valid fd to the source length.
+    if unsafe { libc::ftruncate(dfd, end) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    d.sync_all()?;
+    Ok(())
 }
 
 impl MicroVm {
@@ -630,6 +700,7 @@ impl MicroVm {
         let mut blk: Option<VirtioBlkMmio> = None;
         let mut mmio_devs: Vec<acpi::MmioDev> = Vec::new();
         if let Some(d) = config.disks.first() {
+            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             blk = Some(VirtioBlkMmio::new(file, blk_gsi)
@@ -645,7 +716,8 @@ impl MicroVm {
         if config.pci {
             let mut br = pci::PciBridge::new();
             if let Some(d) = config.disks.first() {
-                let file = open_disk(&d.path, d.overlay, &config.work_dir)
+                tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
+            let file = open_disk(&d.path, d.overlay, &config.work_dir)
                     .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
                 let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
@@ -682,6 +754,14 @@ impl MicroVm {
             mmio_devs.push(acpi::MmioDev { uid: 4, addr: VIRTIO_INPUT_TAB_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 4 });
             input_kbd = Some(kbd);
             input_tab = Some(tab);
+        }
+        // virtio-balloon over slot 5, when requested. Needs the RAM host base (for madvise) and len.
+        let mut balloon: Option<virtio_balloon::VirtioBalloonMmio> = None;
+        if config.balloon {
+            let ram_host = mem.get_host_address(GuestAddress(0)).map(|p| p as usize).unwrap_or(0);
+            let dev = virtio_balloon::VirtioBalloonMmio::new(virtio_irq_base + 5, ram_host, mem_size);
+            mmio_devs.push(acpi::MmioDev { uid: 5, addr: VIRTIO_BALLOON_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 5 });
+            balloon = Some(dev);
         }
         let mut net: Option<VirtioNetMmio> = None;
         if let Some(ncfg) = config.net.as_ref() {
@@ -720,7 +800,7 @@ impl MicroVm {
                 uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: net_gsi,
             });
         }
-        tracing::info!(mmio = mmio_devs.len(), input = config.input, display = config.display.is_some(), "create: mmio devices");
+        tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi {
             let ecam = if pci_bridge.is_some() {
@@ -884,7 +964,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 6], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
     }
@@ -957,6 +1037,7 @@ impl MicroVm {
         // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
+            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
@@ -1035,8 +1116,8 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 6], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1079,6 +1160,7 @@ impl MicroVm {
         br.add(0, 0, 0, Box::new(pci::HostBridge));
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
+            tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
@@ -1146,9 +1228,9 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
-            input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            input_kbd: None, input_tab: None, balloon: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 6], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1361,6 +1443,20 @@ impl MicroVm {
 
     /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
     pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> { self.display_fb.clone() }
+
+    /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
+    /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
+    /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
+    pub fn request_balloon(&mut self, pages: u32) {
+        if let Some(b) = self.balloon.as_mut() {
+            b.request_inflate(pages);
+        }
+    }
+
+    /// Pages the guest has currently ballooned (returned to the host).
+    pub fn balloon_actual(&self) -> u32 {
+        self.balloon.as_ref().map(|b| b.actual_pages()).unwrap_or(0)
+    }
 
     /// Shared queue that the VNC backend pushes keyboard/pointer events into; the run loop drains it
     /// into the virtio-input devices. Returned even when input is disabled (pushes are then ignored).
@@ -2288,12 +2384,15 @@ impl MicroVm {
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
                     let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
                     let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+                    let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
                         if let Some(g) = self.gpu.as_ref() { g.read(gpu_off, data); }
                     } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
                         if let Some(k) = self.input_kbd.as_ref() { k.read(kbd_off, data); }
                     } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
                         if let Some(t) = self.input_tab.as_ref() { t.read(tab_off, data); }
+                    } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+                        if let Some(b) = self.balloon.as_ref() { b.read(balloon_off, data); }
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         if let Some(n) = self.net.as_ref() { n.read(net_off, data); }
                         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -2377,6 +2476,7 @@ impl MicroVm {
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
                     let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
                     let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+                    let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
@@ -2387,6 +2487,8 @@ impl MicroVm {
                         if let Some(k) = self.input_kbd.as_mut() { k.write(kbd_off, data, &self.memory); }
                     } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
                         if let Some(t) = self.input_tab.as_mut() { t.write(tab_off, data, &self.memory); }
+                    } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+                        if let Some(b) = self.balloon.as_mut() { b.write(balloon_off, data, &self.memory); }
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         if let Some(n) = self.net.as_mut() { n.write(net_off, data, &self.memory); }
                     } else if blk_off < VIRTIO_MMIO_LEN {
@@ -2579,18 +2681,22 @@ impl MicroVm {
             // Enter whenever ANY virtio-mmio device is present — NOT only when blk is. A diskless boot
             // (initrd-only, or a net-only guest) still has virtio-net/virtio-gpu IRQs to deliver, and
             // gating this on blk made net RX unreachable on the ioapic2 layout.
-            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() {
-                let devs: [(usize, u32, bool, bool); 3] = [
+            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() || self.balloon.is_some() {
+                let balloon_gsi = self.virtio_irq_base + 5;
+                let devs: [(usize, u32, bool, bool); 4] = [
                     (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
                         self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
                     (1, VIRTIO_NET_GSI, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
                         self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
                     (2, VIRTIO_GPU_GSI, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
                         self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
+                    (3, balloon_gsi, self.balloon.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false)),
                 ];
                 if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
                 if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
                 if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
+                if let Some(b) = self.balloon.as_mut() { std::mem::take(&mut b.deassert); }
                 for (i, gsi, pending, deassert) in devs {
                     if deassert { self.virtio_msi_latch[i] = false; }
                     if pending && !deassert && !self.virtio_msi_latch[i] {
@@ -2631,6 +2737,13 @@ impl MicroVm {
                     let _ = self.vm.set_irq_line(self.virtio_irq_base + 2, false);
                 } else if gpu.core.irq_pending {
                     let _ = self.vm.set_irq_line(self.virtio_irq_base + 2, true);
+                }
+            }
+            if let Some(balloon) = self.balloon.as_mut() {
+                if std::mem::take(&mut balloon.deassert) {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 5, false);
+                } else if balloon.irq_pending {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 5, true);
                 }
             }
             if self.blk.is_some() {
@@ -2941,6 +3054,40 @@ pub fn install_signal_handlers() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparse_copy_preserves_holes() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = std::env::temp_dir().join(format!("ee-sparse-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("src.img");
+        let dst = dir.join("dst.img");
+        // 8 MiB apparent, data only in two 4 KiB islands -> tiny allocated size.
+        {
+            let mut f = std::fs::File::create(&src).unwrap();
+            f.set_len(8 << 20).unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            f.write_all(&[0xAA; 4096]).unwrap();
+            f.seek(SeekFrom::Start(4 << 20)).unwrap();
+            f.write_all(&[0xBB; 4096]).unwrap();
+            f.sync_all().unwrap();
+        }
+        sparse_copy(&src, &dst).unwrap();
+        // Same length.
+        assert_eq!(std::fs::metadata(&dst).unwrap().len(), 8 << 20);
+        // Contents at the data islands are preserved.
+        let mut buf = [0u8; 8];
+        use std::os::unix::fs::FileExt;
+        let f = std::fs::File::open(&dst).unwrap();
+        f.read_exact_at(&mut buf, 0).unwrap();
+        assert_eq!(buf, [0xAA; 8]);
+        f.read_exact_at(&mut buf, 4 << 20).unwrap();
+        assert_eq!(buf, [0xBB; 8]);
+        // The hole in between reads back as zeros (not left stale).
+        f.read_exact_at(&mut buf, 2 << 20).unwrap();
+        assert_eq!(buf, [0; 8]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn parse_and_derive_mac() {

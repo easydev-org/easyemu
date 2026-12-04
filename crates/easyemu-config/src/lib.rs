@@ -143,6 +143,9 @@ pub struct MachineConfig {
     /// because the guest kernel needs CONFIG_VIRTIO_INPUT to bind them.
     #[serde(default)]
     pub input: bool,
+    /// Expose virtio-balloon (over virtio-mmio) for dynamic guest-memory reclaim. Default false.
+    #[serde(default)]
+    pub balloon: bool,
     /// PVH boot: bias added to the `%rbx` start_info pointer. FreeBSD's Xen-derived PVH stub reads the
     /// start_info at `%rbx - 0x80000000` (so it needs 0x80000000); NetBSD's GENPVH stub uses the raw
     /// physical address (0). Default 0.
@@ -267,7 +270,7 @@ mod tests {
             memory_mib: 1536,
             vcpus: 4,
             acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, pvh_rbx_bias: 0,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, pvh_rbx_bias: 0,
             kernel: Some("/k".into()),
             initrd: None,
             cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
@@ -296,7 +299,7 @@ mod tests {
             memory_mib: 2048,
             vcpus: 4,
             acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, pvh_rbx_bias: 0,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, pvh_rbx_bias: 0,
             kernel: None,
             initrd: None,
             cmdline: None,
@@ -316,6 +319,21 @@ mod tests {
         let mut bad = c.clone();
         bad.disks.clear();
         assert!(bad.validate().is_err());
+    }
+
+    #[test]
+    fn balloon_flag_parses_before_disks() {
+        let t = r#"
+machine = "microvm"
+kernel = "/k"
+cmdline = "console=ttyS0"
+work_dir = "/w"
+balloon = true
+[[disks]]
+path = "/d.raw"
+"#;
+        let c = MachineConfig::from_toml(t).unwrap();
+        assert!(c.balloon, "balloon = true before [[disks]] must parse into the top-level config");
     }
 
     #[test]
