@@ -184,7 +184,13 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
         };
         body.extend_from_slice(&as_bytes(&e));
     }
-    // Legacy ISA IRQ routing (INT entries), matching kvm_setup_default_irq_routing().
+    // Legacy ISA IRQ routing (INT entries), matching kvm_setup_default_irq_routing(). virtio-mmio
+    // lines (GSI 5..7 in the acpi=off layout) are LEVEL-triggered, so mark those level (MP irqflag
+    // bit1); the rest stay bus-default (edge). Without level, NetBSD/FreeBSD program the line as edge
+    // and miss a still-asserted virtio completion.
+    // Legacy ISA IRQ routing (INT entries), matching kvm_setup_default_irq_routing(). Keep bus-default
+    // (conforming) flags: NetBSD's MP parser rejects explicit level/trigger encodings (it panics on
+    // "unknown MPS interrupt trigger"), and the guest programs the virtio IOAPIC RTE itself anyway.
     for i in 0..=gsi_legacy_end {
         let e = MpcIntsrc {
             type_: MP_INTSRC,
