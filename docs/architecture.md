@@ -601,7 +601,7 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 |---|---|---|---|
 | **Linux (Arch, i3 桌面)** | microvm + virtio-mmio, 1 vCPU | **到登录/桌面** | VNC 1024×768 71350 色；`easyvm-arch` 登录 |
 | **Linux (Ubuntu noble, 服务器)** | pc + OVMF(UEFI) + NVMe | **通过 OVMF 引导进入 systemd** | `BdsDxe: starting Boot0003 "Ubuntu" ... shimx64.efi`；`EXT4-fs(nvme0n1p1) re-mounted`；systemd 到 swap.target |
-| **NetBSD** | microvm, PVH ELF (`/disks/netbsd-MICROMVM`) | **能加载并进入客机，但串口 0 输出** | 日志 `loaded ELF/PVH kernel pvh_entry=0x20b460`；vCPU 停在 KVM_RUN（HLT），未产生 I/O 退出；串口 0 字节 |
+| **NetBSD** | microvm, PVH ELF (`/disks/netbsd-MICROMVM`) | **串口引导成功，到 `root device:` 提示**（但未找到磁盘） | `cmdline="console=com root=ld0a rw"` 时输出 2.7KB：`mainbus0: Intel MP Specification`、`com0 at isa0 port 0x3f8 irq 4: ns16550a`、`com0: console`、`boot device: <unknown>`、`root device:`。**关键修正：NetBSD 用 `console=com`（非 `com0`）**。缺 virtio-mmio 发现：NetBSD 走 MP 表、忽略 ACPI，故看不到我们的 LNRO0005 磁盘 |
 | **FreeBSD** | microvm | **不可用**：当前无 FreeBSD 内核（`/disks/fbroot/boot/kernel` 为空；`mrw-fb1.toml` 误用 Linux bzImage） | 0 字节控制台 |
 | **OpenBSD / illumos** | — | **未准备镜像**，未测 | — |
 | **Windows / macOS / BlissOS** | pc+OVMF（基础设施存在） | **未准备镜像**，未测 | — |
