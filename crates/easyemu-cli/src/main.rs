@@ -51,6 +51,9 @@ fn main() -> ExitCode {
 ///   easyemu agent --host 172.30.1.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
 ///   easyemu agent --host 172.30.1.2 get /etc/os-release
 ///   easyemu agent --host 172.30.1.2 put /tmp/x ./local-file
+///   easyemu agent --host 172.30.1.2 ls /var/log
+///   easyemu agent --host 172.30.1.2 rm /tmp/x
+///   easyemu agent --host 172.30.1.2 shutdown
 ///   easyemu agent --host 172.30.1.2 health --wait 60
 fn agent(args: Vec<String>) -> anyhow::Result<i32> {
     use easyemu_vmm::guest_agent::AgentClient;
@@ -76,7 +79,10 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
         "health" => {
             let wait = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30u64);
             client.wait_ready(Duration::from_secs(wait)).map_err(|e| anyhow::anyhow!("{e}"))?;
-            println!("agent at {host} reachable");
+            match client.health() {
+                Ok(h) => println!("agent at {host} reachable: root={} version={}", h.root, h.version),
+                Err(_) => println!("agent at {host} reachable"),
+            }
             Ok(0)
         }
         "exec" => {
@@ -112,13 +118,32 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
             eprintln!("wrote {} bytes to {gpath}", data.len());
             Ok(0)
         }
-        other => anyhow::bail!("unknown agent subcommand {other:?} (exec|get|put|health)"),
+        "ls" => {
+            let path = rest.get(1).map(|s| s.as_str()).unwrap_or("/");
+            let entries = client.list_dir(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            for e in entries {
+                let kind = if e.is_dir { "d" } else if e.symlink { "l" } else { "-" };
+                println!("{kind} {:>12}  {}", e.size, e.name);
+            }
+            Ok(0)
+        }
+        "rm" => {
+            let path = rest.get(1).ok_or_else(|| anyhow::anyhow!("rm needs a guest path"))?;
+            client.delete_file(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            Ok(0)
+        }
+        "shutdown" => {
+            client.shutdown().map_err(|e| anyhow::anyhow!("{e}"))?;
+            eprintln!("agent at {host}: shutdown requested");
+            Ok(0)
+        }
+        other => anyhow::bail!("unknown agent subcommand {other:?} (exec|get|put|ls|rm|shutdown|health)"),
     }
 }
 
 fn print_usage() {
     println!(
-        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml [--no-boot]\n  easyemu agent --host <guest-ip> exec|get|put|health ...\n"
+        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml [--no-boot]\n  easyemu agent --host <guest-ip> exec|get|put|ls|rm|shutdown|health ...\n"
     );
 }
 

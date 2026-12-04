@@ -86,8 +86,11 @@ channel needed. `easyemu agent` is the client:
 easyemu agent --host 172.30.0.2 health --wait 30     # wait until the agent answers
 easyemu agent --host 172.30.0.2 exec -- uname -a      # run an argv, print stdout, exit with its code
 easyemu agent --host 172.30.0.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
-easyemu agent --host 172.30.0.2 get /etc/os-release   # download a guest file to stdout
+easyemu agent --host 172.30.0.2 get /etc/os-release   # download a guest file to stdout (binary-safe)
 easyemu agent --host 172.30.0.2 put /tmp/x ./local    # upload a file into the guest
+easyemu agent --host 172.30.0.2 ls /var/log           # list a directory (type/size/name)
+easyemu agent --host 172.30.0.2 rm /tmp/x             # delete a file (missing file is not an error)
+easyemu agent --host 172.30.0.2 shutdown              # power the guest off
 ```
 
 The agent is a single static Go binary (`easyvm-agent-linux-amd64` from its releases). Deliver it to a
@@ -110,3 +113,6 @@ guest's bridge IP.
   and started it. From the host: `easyemu agent --host 172.30.0.2 health` → reachable; and
   `easyemu agent exec --sh "cat /tmp/fetched.txt; uname -r; id -un"` → the share content, `kernel=7.3.7`,
   `root` — i.e. the host drove the real desktop through the agent end to end.
+- Full agent API verified against the real guest agent: `health` → `root=true version=v0.1.0`;
+  `ls /tmp` lists entries; `put` writes then `get` returns the exact bytes; `rm` deletes (gone from
+  the next `ls`); `shutdown` drives the guest to "System Power Off". `get` is binary-safe (raw body).
