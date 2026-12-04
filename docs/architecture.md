@@ -779,3 +779,18 @@ IRQ0->GSI2 override 把定时器放 GSI2 → GSI2 **没有任何路由**,8254/PI
   **systemd 早期 unit 排序的停滞**,加了服务改变了排序就通过——是 **guest systemd 排序**问题,非 KVM/定时器/CPU。
 - 另:DSDT 串口修复后 ttyS0 已 probe(`ttyS0 I/O:0x3f8 ... 16550A`),但 IRQ 显示 2(应为 4),与我们的
   IRQ0->GSI2 ISO override 有关,待后续把 COM1 的 IRQ 修正为 4。
+
+### ★ 修复:COM1 DSDT 的 IRQ 描述符用错(写 IRQ 号而非位掩码)→ appliance 到 login
+**根因(决定性)**:`aml_serial()` 的 `_CRS` 里用 `0x22`(IRQNoFlags 小资源)写 IRQ,该描述符要的是
+**2 字节 IRQ 位掩码**,不是 IRQ 号。原来写 `4u16` = bit2 = **IRQ2(PIC 级联)**,于是内核把 ttyS0 判成
+`irq = 2`,串口初始化/枚举失败,`dev-ttyS0.device` 不出现,systemd 的 serial-getty 一直等、sysinit 阻塞。
+**修正**:改写成 `1u16 << 4`(=0x10,bit4=**IRQ4**)。修复后:
+```
+ttyS0 I/O:0x3f8 (irq = 51, ...) is a 16550A      # 与 qemu 的 irq=51 完全一致
+Found device dev-ttyS0.device - /dev/ttyS0
+easyfsmod login:                                  # 到达登录
+easyfsmod login: root → Password:                 # 串口输入可交互
+```
+**效果**:debian appliance 内核 + 磁盘在 easyemu microvm(ACPI)下**完整启动到 `easyfsmod login:`(373 行),
+并且串口可交互登录**。Arch i3 microvm 也更好(520 行 login=7)。之前所有"停在 journald/系统的 systemd 排序、
+KVM 定时器"判断,本质是这个 **IRQ 位掩码写错**导致的 ttyS0 故障。102 测试通过。

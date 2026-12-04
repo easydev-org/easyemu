@@ -808,9 +808,11 @@ fn aml_serial() -> Vec<u8> {
     res.extend_from_slice(&0x3FFu16.to_le_bytes());
     res.push(0x00); // alignment
     res.push(0x08); // length = 8
-    // IRQ descriptor (0x22): IRQ 4, edge, active-high
+    // IRQ descriptor (0x22 = IRQNoFlags small resource): a 2-byte IRQ MASK, not an IRQ number.
+    // IRQ4 => mask (1 << 4) = 0x0010. (Writing 4 here sets bit 2 = IRQ2, the PIC cascade — which is
+    // exactly the bogus "irq = 2" the kernel logged for ttyS0.)
     res.push(0x22);
-    res.extend_from_slice(&4u16.to_le_bytes());
+    res.extend_from_slice(&(1u16 << 4).to_le_bytes());
     res.push(0x79); res.push(0x00); // EndTag
     let mut crs = Vec::new();
     crs.push(0x11);
