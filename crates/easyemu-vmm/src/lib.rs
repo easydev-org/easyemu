@@ -155,6 +155,10 @@ static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by `request_vm_stop()`: stops the CURRENT VM only, WITHOUT marking the whole process as shutting
+/// down. The daemon uses this for its `stop` command (tear down the guest, keep serving); SIGTERM uses
+/// `SHUTDOWN` instead, which also ends `easyemu serve`'s loop.
+static VM_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by `pause_vm()`; the run loop stops entering KVM_RUN and spin-holds (sleeping) until cleared.
 /// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be
 /// read/restored consistently.
@@ -1610,6 +1614,7 @@ impl MicroVm {
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
         SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+        VM_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
         {
             use std::os::unix::io::AsRawFd;
         }
@@ -2139,8 +2144,10 @@ impl MicroVm {
             // Graceful stop: an external supervisor's SIGTERM/SIGINT set SHUTDOWN. Return Ok so the
             // MicroVm drops, running destructors (fds close, overlay flushes) — a clean stop, not a
             // SIGABRT that skips cleanup.
-            if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
-                tracing::info!("shutdown requested (SIGTERM/SIGINT); stopping VM cleanly");
+            if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+                || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                tracing::info!("stop requested; stopping VM cleanly");
                 return Ok(());
             }
             // PAUSE: hold here (OUTSIDE KVM_RUN) so the full vCPU state is stable and readable. The
@@ -3267,6 +3274,18 @@ pub fn request_stop() {
     }
 }
 
+/// Ask the running VM to stop WITHOUT stopping the daemon process. Used by the daemon `stop` command:
+/// the current guest is torn down (destructors flush the overlay) but `easyemu serve` keeps accepting
+/// requests, so the slot returns to `not_started` and a later `launch` can start a new guest.
+pub fn request_vm_stop() {
+    VM_STOP.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+    }
+}
+
 /// Pause the running VM: the run loop stops re-entering KVM_RUN and holds until `resume_vm()`. The
 /// vCPU is kicked out of KVM_RUN (SIGUSR1) so the pause takes effect promptly. Used by snapshot and the
 /// daemon's pause; the caller should poll `is_paused()` (or sleep briefly) before reading vCPU state.
@@ -3287,6 +3306,11 @@ pub fn resume_vm() {
 /// Whether the VM is currently paused (the run loop is holding outside KVM_RUN).
 pub fn is_paused() -> bool {
     PAUSED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// Whether a SIGTERM/SIGINT has requested shutdown (used by the daemon's serve loop).
+pub fn is_shutdown() -> bool {
+    SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 pub fn install_signal_handlers() {

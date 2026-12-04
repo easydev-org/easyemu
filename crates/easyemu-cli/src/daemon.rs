@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 use easyemu_vmm::virtio_gpu::SharedFb;
 use easyemu_vmm::guest_agent::AgentClient;
 use easyemu_vmm::virtio_input::InputEvent;
+use easyemu_config::{MachineConfig, MachineKind};
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
 pub struct VmControl {
@@ -43,24 +44,35 @@ pub struct VmControl {
 
 /// The daemon: VM control + its bound HTTP address.
 pub struct Daemon {
-    pub control: Arc<VmControl>,
+    /// The startup `--config` VM, if any. The live VM is in `CURRENT` (which `launch`/`stop` mutate);
+    /// this keeps the initial handle alive so its run thread / fd owners are not dropped early.
+    #[allow(dead_code)]
+    pub control: Option<Arc<VmControl>>,
     pub addr: std::net::SocketAddr,
 }
+
+/// The CURRENT VM slot: `launch` replaces it, `stop` clears it. The startup `--config` VM is the initial
+/// occupant. VM-specific commands (state/screenshot/key/…/stop/snapshot) act on whatever is current.
+/// (`easyemu serve` is one-VM-at-a-time, like easyvm's single slot.)
+static CURRENT: Mutex<Option<Arc<VmControl>>> = Mutex::new(None);
+
+fn set_current(c: Arc<VmControl>) { *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c); }
+fn current() -> Option<Arc<VmControl>> { CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone() }
+fn clear_current() { *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None; }
 
 impl Daemon {
     /// Start the control HTTP server on `listen`, driving `control`. Returns once the listener is bound;
     /// the accept loop runs on a background thread.
-    pub fn serve(listen: &str, control: Arc<VmControl>) -> std::io::Result<Daemon> {
+    pub fn serve(listen: &str, control: Option<Arc<VmControl>>) -> std::io::Result<Daemon> {
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
-        let ctl = control.clone();
+        if let Some(c) = &control { set_current(c.clone()); }
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
                     Ok(s) => {
-                        let ctl = ctl.clone();
                         std::thread::spawn(move || {
-                            if let Err(e) = handle_conn(s, &ctl) {
+                            if let Err(e) = handle_conn(s) {
                                 tracing::debug!(err = %e, "daemon control connection closed");
                             }
                         });
@@ -73,7 +85,53 @@ impl Daemon {
     }
 }
 
-fn handle_conn(mut s: TcpStream, ctl: &Arc<VmControl>) -> std::io::Result<()> {
+/// Build a VM from `config`, start its listeners (VNC/share/metrics) and its run thread, and return
+/// the control handles. Used by both `serve` (startup) and `launch` (per request). The run thread ends
+/// when the VM stops (request_stop) or the guest halts.
+pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
+    let mut vm = match config.machine {
+        MachineKind::Pc => {
+            if config.kernel.is_some() { easyemu_vmm::MicroVm::create_pc_kernel(config)? }
+            else { easyemu_vmm::MicroVm::create_pc(config)? }
+        }
+        MachineKind::Microvm => easyemu_vmm::MicroVm::create(config)?,
+    };
+    let input = vm.input_queue();
+    let fb = vm.display_fb();
+    let (ram_host, ram_len) = vm.ram_region();
+    let vnc = config.display.as_ref().map(|d| d.vnc.clone());
+    let running = Arc::new(AtomicBool::new(true));
+    let ctl = Arc::new(VmControl {
+        input: input.clone(),
+        fb: fb.clone(),
+        agent_addr: None,
+        running: running.clone(),
+        started: std::time::SystemTime::now(),
+        vnc: vnc.clone(),
+        ram: if ram_host != 0 { Some((ram_host, ram_len)) } else { None },
+    });
+    if let Some(disp) = &config.display {
+        if let Some(fb) = &fb {
+            let _ = easyemu_vmm::vnc::spawn_with_input(&disp.vnc, fb.clone(), input.clone());
+        }
+    }
+    if let Some(sh) = &config.share {
+        let _ = easyemu_vmm::share::spawn(&sh.listen, std::path::PathBuf::from(&sh.dir));
+    }
+    if let Some(m) = &config.metrics {
+        let _ = easyemu_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir));
+    }
+    std::thread::spawn(move || {
+        if let Err(e) = vm.run() {
+            tracing::warn!(err = %e, "VM run ended with error");
+        }
+        running.store(false, Ordering::SeqCst);
+        tracing::info!("VM run thread finished");
+    });
+    Ok(ctl)
+}
+
+fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     let mut head = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -111,11 +169,11 @@ fn handle_conn(mut s: TcpStream, ctl: &Arc<VmControl>) -> std::io::Result<()> {
     match (method, path) {
         ("GET", "/healthz") => respond(&mut s, 200, "text/plain", b"ok\n"),
         ("GET", "/api/state") | ("GET", "/api/status") => {
-            let st = state_json(ctl);
+            let st = match current() { Some(c) => state_json(&c), None => state_absent() };
             respond(&mut s, 200, "application/json", st.as_bytes())
         }
         ("GET", "/api/screen.png") | ("GET", "/screen.png") => {
-            match screenshot_png(ctl) {
+            match current().as_ref().and_then(screenshot_png) {
                 Some(png) => respond(&mut s, 200, "image/png", &png),
                 None => respond(&mut s, 404, "text/plain", b"no framebuffer\n"),
             }
@@ -126,7 +184,7 @@ fn handle_conn(mut s: TcpStream, ctl: &Arc<VmControl>) -> std::io::Result<()> {
                 Err(e) => return respond(&mut s, 400, "application/json",
                     format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}").as_bytes()),
             };
-            let resp = dispatch(ctl, &req);
+            let resp = dispatch(current(), &req);
             respond(&mut s, 200, "application/json", resp.as_bytes())
         }
         _ => respond(&mut s, 404, "text/plain", b"not found\n"),
@@ -134,16 +192,140 @@ fn handle_conn(mut s: TcpStream, ctl: &Arc<VmControl>) -> std::io::Result<()> {
 }
 
 /// Dispatch one `{command, ...}` request and return a JSON response body `{ok, ...}`.
-fn dispatch(ctl: &Arc<VmControl>, req: &serde_json::Value) -> String {
+/// Build a `MachineConfig` from an easyvm-style `launch` request. Accepts `kernel`, `disk`, `cmdline`,
+/// `memory_mib`, `vcpus`, `work_dir`, `acpi`, and easyvm's verbatim `args` (a qemu argv) — we parse the
+/// `-kernel/-initrd/-append/-m/-smp/-machine microvm,…` subset and any `-drive file=…` as the disk.
+/// Shape 1 (`config` TOML) is handled by the caller before reaching here.
+fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
+    let s = |k: &str| req.get(k).and_then(|v| v.as_str()).map(|s| s.to_string());
+    let u32v = |k: &str| req.get(k).and_then(|v| v.as_u64()).map(|n| n as u32);
+    let mut kernel = s("kernel");
+    let mut initrd = s("initrd");
+    let mut cmdline = s("cmdline");
+    let mut disk = s("disk");
+    let mut mem = u32v("memory_mib");
+    let mut vcpus = u32v("vcpus");
+    // Parse easyvm's qemu argv subset if present.
+    if let Some(args) = req.get("args").and_then(|v| v.as_array()) {
+        let args: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
+        let mut i = 0;
+        while i < args.len() {
+            let a = args[i];
+            let next = args.get(i + 1).copied();
+            match a {
+                "-kernel" => { kernel = next.map(|s| s.to_string()); i += 1; }
+                "-initrd" | "-initrd-file" => { initrd = next.map(|s| s.to_string()); i += 1; }
+                "-append" => { cmdline = next.map(|s| s.to_string()); i += 1; }
+                "-m" => { if let Some(v) = next { mem = v.trim_end_matches('M').trim_end_matches('m').parse().ok(); } i += 1; }
+                "-smp" => { if let Some(v) = next { vcpus = v.split(',').next().and_then(|n| n.parse().ok()).or(vcpus); } i += 1; }
+                d if d.starts_with("-drive") || d == "-hda" => {
+                    // -drive file=PATH,...  or -hda PATH
+                    let spec = next.unwrap_or("").to_string();
+                    if let Some(f) = spec.split(',').find_map(|kv| kv.strip_prefix("file=")) {
+                        disk = Some(f.to_string());
+                    } else if d == "-hda" && !spec.is_empty() {
+                        disk = Some(spec);
+                    }
+                    if next.is_some() { i += 1; }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let kernel = kernel.ok_or("launch needs a kernel (or a -kernel in args, or a config)")?;
+    let mut toml = String::new();
+    toml.push_str("machine = \"microvm\"\n");
+    toml.push_str(&format!("kernel = {}\n", json_str(&kernel)));
+    if let Some(i) = &initrd { toml.push_str(&format!("initrd = {}\n", json_str(i))); }
+    if let Some(c) = &cmdline { toml.push_str(&format!("cmdline = {}\n", json_str(c))); }
+    toml.push_str(&format!("memory_mib = {}\n", mem.unwrap_or(1024)));
+    toml.push_str(&format!("vcpus = {}\n", vcpus.unwrap_or(1)));
+    let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easyemu-daemon".into());
+    toml.push_str(&format!("work_dir = {}\n", json_str(&work_dir)));
+    // Expose the serial console at <work_dir>/console.log (like easyvm) unless the caller overrides it.
+    let serial = s("serial_log").unwrap_or_else(|| format!("{work_dir}/console.log"));
+    toml.push_str(&format!("serial_log = {}\n", json_str(&serial)));
+    if let Some(false) = req.get("acpi").and_then(|v| v.as_bool()) {
+        toml.push_str("acpi = false\nmptable = true\n");
+    }
+    if let Some(d) = &disk {
+        toml.push_str(&format!("[[disks]]\npath = {}\noverlay = true\n", json_str(d)));
+    }
+    if let Some(vnc) = s("vnc") {
+        toml.push_str(&format!("[display]\nvnc = {}\n", json_str(&vnc)));
+    }
+    MachineConfig::from_toml(&toml).map_err(|e| format!("launch config: {e}"))
+}
+
+/// Handle `{"command":"launch", ...}`: build a `MachineConfig`, tear down any current VM, start the new
+/// one in the slot, and return the JSON response. Does not require a pre-existing VM.
+fn launch_vm(req: &serde_json::Value) -> String {
+    let ok = |extra: &str| format!("{{\"ok\":true{extra}}}");
+    let err = |m: &str| format!("{{\"ok\":false,\"error\":{}}}", json_str(m));
+    // Build the config from either an inline TOML `config`, or easyvm-style fields / verbatim qemu `args`.
+    let config = match req.get("config").and_then(|v| v.as_str()) {
+        Some(toml_text) => match MachineConfig::from_toml(toml_text) {
+            Ok(c) => c,
+            Err(e) => return err(&format!("bad config: {e}")),
+        },
+        None => match translate_launch(req) {
+            Ok(c) => c,
+            Err(e) => return err(&e),
+        },
+    };
+    // Replace the current VM: stop the old one, wait for its run thread to leave KVM_RUN and drop, then
+    // build the new one. `request_vm_stop` stops only that guest, not the daemon.
+    if current().is_some() {
+        easyemu_vmm::request_vm_stop();
+        for _ in 0..50 {
+            if current().is_none_or(|c| !c.running.load(Ordering::SeqCst)) { break; }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        clear_current();
+    }
+    easyemu_vmm::install_signal_handlers();
+    match spawn_vm(&config) {
+        Ok(ctl) => { set_current(ctl); ok(",\"launched\":true") }
+        Err(e) => err(&format!("launch: {e:#}")),
+    }
+}
+
+fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String {
     let cmd = req.get("command").and_then(|c| c.as_str()).unwrap_or("");
     let ok = |extra: &str| format!("{{\"ok\":true{extra}}}");
     let err = |m: &str| format!("{{\"ok\":false,\"error\":{}}}", json_str(m));
+    // `launch` builds/replaces the VM slot, so it does NOT need a current VM. Handle it before the
+    // "needs a VM" guard below.
+    if cmd == "launch" { return launch_vm(req); }
+    // Commands that need a live VM. `ping`, `state`, `launch` work without one; everything else reports
+    // "not started" if no VM is present, which is the state right after `serve` with no --config / launch.
+    let needs_vm = matches!(cmd,
+        "stop" | "shutdown" | "destroy" | "screenshot" | "key" | "type" | "click" | "double"
+        | "move" | "pause" | "resume" | "snapshot" | "restore" | "hotplug" | "add_disk"
+        | "hotunplug" | "remove_disk" | "agent" | "qga");
+    if needs_vm && ctl_opt.is_none() {
+        return err("no VM running (not started); POST launch first");
+    }
+    let ctl_owned: Arc<VmControl> = match ctl_opt {
+        Some(c) => c,
+        None => match cmd {
+            // ping and state still answer without a VM.
+            "ping" => return format!("{{\"ok\":true,\"pong\":true,\"state\":{}}}", state_absent()),
+            "state" | "status" => return format!("{{\"ok\":true,\"state\":{}}}", state_absent()),
+            _ => return err("no VM running"),
+        },
+    };
+    let ctl = &ctl_owned;
     match cmd {
         "ping" => format!("{{\"ok\":true,\"pong\":true,\"state\":{}}}", state_json(ctl)),
         "state" | "status" => format!("{{\"ok\":true,\"state\":{}}}", state_json(ctl)),
         "stop" | "shutdown" | "destroy" => {
-            easyemu_vmm::request_stop();
+            easyemu_vmm::request_vm_stop();
             ctl.running.store(false, Ordering::SeqCst);
+            // Return the daemon to the "not_started" state so the next `state` reflects no VM and a
+            // subsequent `launch` starts fresh (easyvm's stop teardown frees the slot).
+            clear_current();
             ok("")
         }
         "screenshot" => match screenshot_png(ctl) {
@@ -275,6 +457,12 @@ fn dispatch(ctl: &Arc<VmControl>, req: &serde_json::Value) -> String {
         }
         other => err(&format!("unknown command {other:?}")),
     }
+}
+
+/// State when the daemon has launched no VM (serve started without --config, or after stop). This is the
+/// "not_started" state a client checks before calling `launch`.
+fn state_absent() -> String {
+    "{\"status\":\"not_started\",\"qemu\":{\"running\":false}}".to_string()
 }
 
 fn state_json(ctl: &Arc<VmControl>) -> String {
