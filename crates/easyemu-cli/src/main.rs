@@ -164,6 +164,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     tracing::info!(machine = ?config.machine, memory_mib = config.memory_mib, vcpus = config.vcpus,
         "loaded config");
 
+    // Install SIGTERM/SIGINT handling before creating the VM, so a stop request during setup is
+    // honoured (the run loop sees SHUTDOWN and returns cleanly) instead of default-terminating.
+    easyemu_vmm::install_signal_handlers();
+
     if !easyemu_vmm::kvm_available() {
         anyhow::bail!("KVM is not available (/dev/kvm missing) - cannot boot a guest here");
     }
@@ -201,6 +205,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Err(e) => tracing::warn!(err = %e, listen = %sh.listen, "share bind failed"),
         }
     }
+    // Readiness: all listeners are bound and the VMM is about to enter the run loop. A supervisor
+    // (systemd Type=notify, k8s readiness) can watch for this line; SIGTERM from here on stops cleanly.
+    tracing::info!("ready");
     vm.run()?;
+    tracing::info!("stopped");
     Ok(())
 }

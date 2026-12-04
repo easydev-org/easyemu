@@ -142,6 +142,10 @@ pub enum VmmError {
 /// A booted-or-bootable microvm.
 static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
+/// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
+/// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
+static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Parse a `xx:xx:xx:xx:xx:xx` MAC string. Returns None on bad shape/non-hex.
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
@@ -185,6 +189,20 @@ fn wake_bsp() {
 }
 #[cfg(unix)]
 extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
+
+/// SIGTERM/SIGINT handler: mark shutdown and kick the BSP out of KVM_RUN (same SIGUSR1 wake the
+/// input watcher uses) so a HLT-parked vCPU notices promptly. Async-signal-safe: only an atomic store
+/// and pthread_kill.
+#[cfg(unix)]
+extern "C" fn sigterm_handler(_sig: libc::c_int) {
+    SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` is a pthread_t the run loop stored from its own pthread_self(); pthread_kill only
+        // sends a signal to that thread and takes no user pointer.
+        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+    }
+}
 
 /// Walk the guest 4-level page table from `cr3` and read up to 40 qwords of the kernel stack at `rsp`.
 fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -> Option<String> {
@@ -1351,6 +1369,7 @@ impl MicroVm {
 
     /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
     pub fn run(&mut self) -> Result<(), VmmError> {
+        SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         {
             use std::os::unix::io::AsRawFd;
         }
@@ -1850,6 +1869,13 @@ impl MicroVm {
             // re-injected on the very next KVM_RUN before we ever dropped it -> an endless spurious
             // interrupt storm (~100k ISR reads, 99.9% isr=0, for a few hundred real notifications), and
             // guests crashed at random kernel addresses. Drive here so the deassert lands first.
+            // Graceful stop: an external supervisor's SIGTERM/SIGINT set SHUTDOWN. Return Ok so the
+            // MicroVm drops, running destructors (fds close, overlay flushes) — a clean stop, not a
+            // SIGABRT that skips cleanup.
+            if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                tracing::info!("shutdown requested (SIGTERM/SIGINT); stopping VM cleanly");
+                return Ok(());
+            }
             self.drive_irq_lines();
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2881,6 +2907,23 @@ fn add_e820(
 /// Whether this environment can run KVM — fail fast with a clear message.
 pub fn kvm_available() -> bool {
     std::path::Path::new("/dev/kvm").exists()
+}
+
+/// Install the SIGTERM/SIGINT handler early (before VM creation), so a supervisor's stop request during
+/// setup is not the default terminate action but sets `SHUTDOWN`: the run loop then sees it and returns
+/// Ok, letting destructors flush the overlay and close fds. Safe to call more than once.
+pub fn install_signal_handlers() {
+    SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+    // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGTERM/SIGINT; sigaction reads it for
+    // the duration of the call only. The handler is async-signal-safe (atomic store + pthread_kill).
+    unsafe {
+        let mut sa: libc::sigaction = std::mem::zeroed();
+        sa.sa_sigaction = sigterm_handler as usize;
+        sa.sa_flags = 0;
+        libc::sigemptyset(&mut sa.sa_mask);
+        libc::sigaction(libc::SIGTERM, &sa, std::ptr::null_mut());
+        libc::sigaction(libc::SIGINT, &sa, std::ptr::null_mut());
+    }
 }
 
 #[cfg(test)]
