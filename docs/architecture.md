@@ -575,3 +575,21 @@ split 跳过 GSI0 IRQFD 路由,原 paced-PIT 无效。改为 1kHz 向 BSP LAPIC 
 结论(收敛):systemd 在 `bpf-restrict-fs` 之后准备**首个 fork/executor**,两核随即 idle、无 pending 设备、
 定时器在远期——是 **systemd 特定的等待无事件唤醒**。下一步应抓 **systemd 自身任务的阻塞点**(需从内核
 task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 同点做 task 状态对比。
+
+### 定时器注入实验与"spurious LAPIC timer"发现(2026-12)
+`EASYEMU_SPLIT_TICK` 用 KVM_SIGNAL_MSI 向 BSP LAPIC 注入向量 0xec(LVT timer 向量):
+- 1kHz:行数 290→409(但仍在 bpf-restrict-fs 停)。
+- 10kHz(`EASYEMU_TICKUS=100`):暴增到 **55669 行**,但内容是 `Spurious LAPIC timer interrupt on cpu 0`
+  刷屏——说明**向量 0xec 确为 LAPIC timer 向量,但注入时 LAPIC 定时器并未计数,故被判为 spurious**。
+  即客机实际用 **TSC-deadline**(不是 LVT 周期计数),注入 0xec 无效/有害。
+- 注入 0xfb(重调度 IPI)干净(无 spurious)但不推进(294)。
+- `EASYEMU_NO_TSD`(关 TSC-deadline)、`nohz=off`、`nohlt`、`irqaffinity=0`、`lsm=capability`(跳过 bpf-restrict-fs)
+  均仍不到登录;`lsm=capability` 能让 systemd 走到 udev(6.18s,~4× 慢)但仍停。
+
+结论:卡点是 systemd 在首个 fork 后等待某个**事件**(非定时器、非调度),而两核 idle、TSC-deadline 在很远的
+未来(dl_in_past=false)。同一 VM `init=/bin/bash` 在 2-vCPU 正常 → 用户态工作,问题 systemd/udev 专有。
+
+### task-list 走查的障碍
+`vmlinux-to-elf` 只恢复了 **text 符号**(4 万+ T/t),**未恢复 .data/.bss 数据符号**(无 `init_task`),
+且无 BTF(无 task_struct 结构体偏移)。故无法直接定位 PID1 的 task_struct 内核栈。要完成 task-list 走查,
+需带 BTF 或数据符号的 vmlinux(当前 pod 只有 strip 内核 + vmlinux-to-elf 的 text-only 结果)。

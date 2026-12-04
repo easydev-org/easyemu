@@ -1333,13 +1333,21 @@ impl MicroVm {
                 let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
                 if vmfd >= 0 {
                     std::thread::spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_micros(1000));
+                        std::thread::sleep(std::time::Duration::from_micros(std::env::var("EASYEMU_TICKUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64)));
                         let msi = kvm_bindings::kvm_msi {
                             address_lo: 0xFEE0_0000, address_hi: 0, data: std::env::var("EASYEMU_TICKVEC").ok().and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"),16).ok()).map(|x| x as u32).unwrap_or(0xec),
                             flags: 0, devid: 0, pad: [0; 12],
                         };
                         // KVM_SIGNAL_MSI = _IOW(0xAE, 0xa5, struct kvm_msi[32 bytes]) = 0x4020aea5.
                         let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
+                        // Also wake the AP (dest LAPIC 1) so a task parked there can run its timer.
+                        if std::env::var("EASYEMU_TICK_BOTH").is_ok() {
+                            let msi2 = kvm_bindings::kvm_msi {
+                                address_lo: 0xFEE0_1000, address_hi: 0, data: msi.data,
+                                flags: 0, devid: 0, pad: [0; 12],
+                            };
+                            let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi2 as *const _) };
+                        }
                     });
                 }
             }
