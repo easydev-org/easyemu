@@ -642,3 +642,19 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 - 试过 `EASYEMU_SPLIT=1`、`EASYEMU_PIT=0`、`EASYEMU_NO_TSD=1`(现已真正生效)、`nohz=off`、`highres=off`——都不解。
 - 结论：**这是我们 VMM 在"userspace idle 后 TSC-deadline/idle 定时器唤醒"上的系统性缺陷**（qemu 同环境正常）。
   一旦修好，Linux appliance + FreeBSD rc + NetBSD init 三者会一起推进——这是当前最关键的单一修复点。
+
+### Firecracker 参考实现对照（arch/x86_64）——补齐了 boot-state 对齐项
+读了 Firecracker `src/vmm/src/arch/x86_64/{vcpu,msr,regs,interrupts,vm}.rs`，逐项对齐（均已提交）：
+- **create_boot_msr_entries**: MISC_ENABLE=FAST_STRING、**MTRRdefType=(1<<11)|0x6**(MTRR enable + write-back,
+  不是 0)、**MSR_IA32_TSC=0**（重要:KVM 据 TSC 判定是否 prime TSC-deadline,基础 TSC 若错会漏 prime）。
+  已把我们的 BSP MTRRdefType 从 0 改回 E|WB，并显式置 TSC=0。
+- **setup_fpu**: fcw=0x37f, mxcsr=0x1f80（我们之前从不 set_fpu）。已加。
+- **interrupts::set_lint**: LINT0=ExtINT, LINT1=NMI（我们 BSP 之前不设 LAPIC LINT）。已加。
+- **vm.rs**: create_irq_chip + create_pit2(SPEAKER_DUMMY) + set_tss —— 与我们一致（无差异）。
+- **run loop**: Firecracker 无 VcpuExit::Hlt 分支,靠 in-kernel irqchip 在 KVM_RUN 内阻塞+定时器唤醒——与我们相同。
+
+**结果**:上述对齐后,Arch i3 microvm 仍到登录(login=10)、102 测试通过;但 **debian appliance / FireBSD rc /
+NetBSD init 仍在 userspace 并行启动点冻结**（同 qemu 能到 `easyfsmod login:` 的对照）。LAPIC 诊断:stall 时
+`tdcr=0`(deadline 未 armed)、`lvt_timer=0x400ec` 但 `ticr=0`、无 pending —— 即客机已 idle,等待的定时器/事件
+没有把它唤醒。这仍是我们 VMM 与 qemu 在某处的运行期差异,尚未定位到;已排除:MTRR/FPU/LINT/TSC=0/CPUID 模型/
+split/PIT=0/NO_TSD/nohz/highres/clocksource。

@@ -1295,7 +1295,34 @@ impl MicroVm {
         } // end !raw_cpuid
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
-        // = INITIALIZE FPU / XSAVE / XCRS LIKE QEMU DOES ====================================
+        // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
+        // Firecracker setup_fpu() sets a specific control word + MXCSR (fcw=0x37f, mxcsr=0x1f80);
+        // without it the guest can start with a KVM-default FPU state that userspace doing FP
+        // (systemd, hashing) trips over. Set it explicitly.
+        {
+            let fpu = kvm_bindings::kvm_fpu { fcw: 0x37f, mxcsr: 0x1f80, ..Default::default() };
+            let _ = vcpu.set_fpu(&fpu);
+        }
+        // LINT0 = ExtINT (route the 8259 PIC through the LAPIC), LINT1 = NMI — exactly Firecracker's
+        // set_lint() / qemu. Without LINT0=ExtINT the guest's legacy PIC interrupts are not delivered
+        // through the LAPIC, and a guest that (re)programs the PIC (systemd/rc) can wedge waiting for
+        // an IRQ that never arrives.
+        {
+            if let Ok(mut lapic) = vcpu.get_lapic() {
+                let get = |l: &kvm_bindings::kvm_lapic_state, o: usize| -> u32 {
+                    u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8])
+                };
+                let set = |l: &mut kvm_bindings::kvm_lapic_state, o: usize, v: u32| {
+                    for (i, b) in v.to_le_bytes().iter().enumerate() { l.regs[o+i] = *b as i8; }
+                };
+                // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
+                let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
+                let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
+                set(&mut lapic, 0x350, l0);
+                set(&mut lapic, 0x360, l1);
+                let _ = vcpu.set_lapic(&lapic);
+            }
+        }
         // MEASURED (ioctl dump): qemu issues KVM_SET_XSAVE twice before RUN and we never do. A vCPU
         // whose XSAVE/XCR0 is unset can fault the guest's early FPU/AVX init. We round-trip the reset
         // state and set XCR0 to the architectural x87|SSE|AVX set the CPUID advertises, so FPU init
@@ -1322,12 +1349,19 @@ impl MicroVm {
             let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
             let entries = [
                 e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
+                e(0x10, 0),                   // IA32_TSC = 0 (Firecracker sets this). KVM arms the
+                                              // TSC-deadline timer relative to this TSC; a stale/absurd
+                                              // TSC base makes KVM wrongly skip priming the deadline, so
+                                              // the idle vCPU never wakes. Start the guest TSC at 0.
                 e(0x8b, 0xd00042100000000),   // IA32_BIOS_SIGN_ID (microcode signature)
                 e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
                 e(0x1a0, 1),                  // MISC_ENABLE: fast-string
-                e(0x2ff, 0),                  // MTRRdefType: 0 (qemu's BSP value; MUST match the AP's
-                                              // reset default or the kernel logs "inconsistent MTRRdefType
-                                              // settings" on SMP and stalls)
+                e(0x2ff, (1 << 11) | 0x6),    // MTRRdefType: MTRR ENABLE (bit11) + write-back (0x6).
+                                              // Firecracker sets exactly this (create_boot_msr_entries).
+                                              // Setting 0 disables MTRR => guest RAM is UNCACHED (UC),
+                                              // which is pathologically slow / breaks timing. Match the
+                                              // reference and the AP's value (below) to avoid the
+                                              // "inconsistent MTRRdefType" SMP path too.
                 e(0x345, 0x2000),             // PERF_CTL (qemu sets this)
                 e(0x6e0, 0),                  // TSC_DEADLINE cleared (qemu clears it)
             ];
