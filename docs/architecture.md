@@ -633,3 +633,12 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 - **结论**:Linux appliance / FreeBSD rc / NetBSD init 三者都卡在"userspace 并行启动后的 idle 唤醒"。根因是
   **TSC-deadline(以及 idle 定时器)在 kernel 使用它时不投递**,与之前多 vCPU 调查发现的同一类缺陷一致。
   这是当前三 OS 一起到登录/rc 的最后一道系统性障碍。
+
+### 决定性对照：同一 kernel+disk+config，qemu 到 `easyfsmod login:`，easyemu stall
+用 ghcr 的 debian appliance 内核 + 磁盘，`-M microvm,acpi=on`：
+- **qemu**：跑完 systemd-random-seed/sysctl，启动 serial-getty，**到达 `easyfsmod login:`**。
+- **easyemu**：同一 config 在 `systemd-random-seed`/`systemd-sysctl` 并行启动点冻结(guest 时间 ~1.1s);
+  LAPIC `lvt_timer=0x400ec` 但 `ticr=0`、`tdcr=0`、无 pending → vCPU 停在 KVM_RUN 等一个不来的定时器。
+- 试过 `EASYEMU_SPLIT=1`、`EASYEMU_PIT=0`、`EASYEMU_NO_TSD=1`(现已真正生效)、`nohz=off`、`highres=off`——都不解。
+- 结论：**这是我们 VMM 在"userspace idle 后 TSC-deadline/idle 定时器唤醒"上的系统性缺陷**（qemu 同环境正常）。
+  一旦修好，Linux appliance + FreeBSD rc + NetBSD init 三者会一起推进——这是当前最关键的单一修复点。
