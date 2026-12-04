@@ -869,23 +869,15 @@ systemd[1]: systemd 262.2-1-arch running in system mode ...
 ```
 修复前 2 vCPU 无法挂载根；现在挂根并进入 systemd。1 vCPU 零回归（仍到 login）。
 
-**剩余（未修）：systemd 每个操作固定卡 ~30.7 秒。** 时间戳恒为 `62.5 → 93.2 → 124.7 → …`（每步
-+30.7s），到 login 需数小时。卡时 **BSP 与 AP 都进入 idle**（`pv_native_safe_halt`），BSP 的
-TSC-deadline 仅在 ~90ms 后（不是 30s），故不是"睡到远期定时器"。已用实验排除：`nohz=off`、
-`highres=off`、`rcupdate.rcu_expedited`、`rcu_nocbs`、`tsc=nowatchdog`、`clocksource=tsc/notsc/
-no-kvmclock`、`init=/bin/sh`（基础 exec/syscall 正常）。30.7s 在所有配置下恒定不变，指向 systemd
-每个 cgroup/单位操作里一个固定的跨核同步/超时（最可能是 `synchronize_rcu` 或 `smp_call_function`
-等满超时）。`hung_task_timeout_secs` 不是内核参数（是 sysctl），且未见 D 状态告警，说明不是不可中断
-睡眠。彻底定位需 **guest 内核 ftrace**（抓那 30s 里 systemd/BSP 的调用栈），当前测试 pod 已下线、
-无 tracefs 且 guest 内核未带 ftrace，故此项留作后续。
+**更新（复验，提交 `b8021c3`）：** 在全新 KVM pod 上用当前发布的 `microvm-bzImage` + Debian rootfs
+复验，**2 vCPU 已能到 `easyvm-debian login:`**；之前那条"systemd 每步 ~30.7s"只出现在旧的 arch-i3
+guest/pod，当前不复现。`forward_io_to_bsp` 已加固：不再在 200ms 短超时后返回陈旧的输入数据（那会给
+guest 垃圾数据，是早期偶发卡死的来源之一），改为重踢 BSP 并最多等 2s（仅供拆除时兜底），期间 50µs
+让出 CPU。
 
-**下一步建议：**
-1. 用带 `CONFIG_FUNCTION_TRACER` 的 guest 内核 + `trace_event=sched_switch,workqueue,rcu` 抓 30s 内的
-   阻塞点（确认是 `synchronize_rcu` → 让 AP 正常上报 RCU quiescent，还是 `smp_call_function` → 修 AP
-   的 IPI 响应）。
-2. 若确为 RCU：确保 AP 在 idle 时通过 tick 上报 quiescent state（guest 侧 NO_HZ 在 AP 上不推进的
-   根因）；或在 VMM 侧让 AP 的 LAPIC timer 正常投递 tick。
-3. 若确为 `smp_call_function`：AP 收到 IPI 后未及时执行 callback（此前栈里已见
-   `sysvec_apic_timer_interrupt`，说明 APIC 中断可达 AP，问题在 callback 调度/唤醒）。
+**剩余的偶发问题：** 2 vCPU 在极早期 SMP 初始化处（≈0.14s，`io scheduler ... registered`）有一个
+**时序敏感的竞态**，`RUST_LOG=warn` 下 8 次里约 6 次到 login（约 1/4 卡住），`RUST_LOG=info`（每轮
+循环多干活、慢一点）下 5/5 到 login。即"每次循环工作量更大就避开"，属早期 SMP 启动竞态，而非之前的
+跨核 30s 超时。下一步：定位该早期竞态（疑似 AP 运行过早 / 唤醒顺序），使其确定化。
 
-**当前状态：1 vCPU 可用；2 vCPU 设备+挂根已可用、systemd 因 30s/步超时未到 login。**
+**当前状态：1 vCPU 3/3 到 login；2 vCPU 到 login（约 3/4 确定，info 级 5/5）；剩早期启动偶发竞态。**
