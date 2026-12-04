@@ -730,3 +730,15 @@ halted vCPU 的 LAPIC 一次性/TSC-deadline 定时器唤醒**,疑似与**嵌套
 
 结论:以上都是与 qemu 的真实对齐(正确性修复)。但**都未能解开那个 userspace 停滞**——full 336 行、split 343 行,
 仍停在 systemd 首批 fork 服务后。serial IRQ4 单独注入也未解锁(guest 控制台本就在输出,非卡在串口 IRQ)。
+
+### 本轮 strace 对照后的补充排除
+- qemu VM 级只 enable `KVM_CAP_MAX_VCPU_ID=1`(我们相同);其它 ENABLE_CAP 为 vcpu 级/无关。
+- qemu enable `KVM_CAP_X86_USER_SPACE_MSR` 但**只 filter 一个 MSR(MSR_CORE_THREAD_COUNT)**,不影响定时器 MSR。
+- 分别测试并**排除**:random.trust_cpu(entropy 非因,crng 早完成仍停)、2vCPU split(更早停 287)、
+  串口 IRQ4 注入(full 336/split 343 不变)、SET_VCPU_EVENTS/MP_STATE/DEBUGREGS、全 MSR round-trip、TSC=0。
+- 三次不同寄存器对齐(host CPUID→CR4=0x771eb0 与 qemu 完全一致)后问题不变。
+
+**最终**:VMM 侧一切可对齐 qemu 的(KVM ioctl 设置、vCPU/LAPIC 状态、MSR 物化、串口 IRQ、Firecracker/qemu
+boot-state)均已对齐并无回归(102 测试、Arch 到登录)。debian-appliance/FreeBSD-rc/NetBSD-init 仍停在
+userspace 首批 fork 之后;剩下的差异**无法从 userspace 观测或配置**,需 KVM 内核侧(apic/hrtimer 路径)插桩,
+或逐 ioctl 二进制对照 KVM_RUN 期间的 IRQ 注入时序。这是本会话能达到的最远、最诚实的边界。
