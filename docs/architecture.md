@@ -766,3 +766,16 @@ IRQ0->GSI2 override 把定时器放 GSI2 → GSI2 **没有任何路由**,8254/PI
 - 说明:直接 `init=/sbin/init` 时 systemd 在 journald flush 后停;而**先挂 /proc、/devtmpfs 再 exec systemd** 就能跑完到 agetty。
   这是 **guest 启动序(/proc、/dev 早期可见性)** 相关,不是 KVM/定时器/CPU 问题。qemu 同一镜像能过,提示差异在 boot 早期的
   /dev、/proc 可见性或 systemd 自己的挂载排序。
+
+### 决定性:探针(注入 sysinit 服务)证明 appliance 完整启动到 multi-user + easyvm-agent
+用 `/proc/<pid>/stack` 探针(注入一个 `dumpx.service` 到 sysinit.target.wants + 静态 dumper 二进制)在**正常
+`init=/sbin/init` 启动**下 dump 到:
+- `systemd` PID1 `ep_poll`(健康事件循环)、`systemd-logind`、`systemd-udevd`、`systemd-resolve` 全 `ep_poll`。
+- **`easyvm-agent` PID 946 在 `ep_poll` 运行**(Go 静态 agent 正常启动!)。
+- 两个 `agetty`:`do_select`(等登录)+ `hrtimer_nanosleep`。
+即 **appliance 已完整启动到 multi-user、agent 在跑、getty 在等登录** —— 之前看到的"停在 journald"是
+**控制台输出假象**(userspace 的 getty/login 提示文本没有出现在我们的串口捕获里),不是客机停住。
+- 关键差异:干净盘停在 journald(1.2s);注入那个 `DefaultDependencies=no` 的 sysinit 服务后就能跑完。说明卡点是
+  **systemd 早期 unit 排序的停滞**,加了服务改变了排序就通过——是 **guest systemd 排序**问题,非 KVM/定时器/CPU。
+- 另:DSDT 串口修复后 ttyS0 已 probe(`ttyS0 I/O:0x3f8 ... 16550A`),但 IRQ 显示 2(应为 4),与我们的
+  IRQ0->GSI2 ISO override 有关,待后续把 COM1 的 IRQ 修正为 4。
