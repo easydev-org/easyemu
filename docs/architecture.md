@@ -613,3 +613,11 @@ task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 
 **诚实结论**：目前真正"运行到可交互"的是 **Linux（microvm 桌面 + pc/UEFI 服务器）**。BSD 系里 NetBSD
 能进内核但串口路由未通；FreeBSD 无可用内核镜像；OpenBSD/illumos/Windows/macOS/BlissOS 既无镜像也未测。
 要全部可用需要：各 OS 的可引导镜像/内核 + NetBSD 串口引导修正 + Windows(TPM/XHCI/stdvga) + macOS(AppleSMC/OSK/cpuid)。
+
+### BSD 实测进展（2026-12，用 ghcr.io/easydev-org/easyfsmod 发布的三个内核/磁盘）
+从 ghcr 拉取 `easyfsmod-{debian,freebsd,netbsd}-kernel` 与 `-disk`，用 easyemu microvm 启动：
+- **Linux(debian appliance 内核)**: `acpi=on`(默认) → virtio_blk vda + ext4 挂载成功(与 easyfsmod launch.py 一致,该内核未开 VIRTIO_MMIO_CMDLINE_DEVICES,必须靠 ACPI 发现)。
+- **FreeBSD(freebsd-kern.bin, PVH)**: `EASYEMU_ACPI=0` → `virtio_mmio0 at iomem 0xfeb00000 irq 5`, `vtblk0 8192MB`, `Trying to mount root from ufs:/dev/vtbd0` → **UFS2 根挂载成功**,进入 userspace rc(`Setting hostuuid`, `lo0 up`)。卡点:rc 输出在 lo0-up 后停(磁盘写仍在进行),疑似用户态 console/事件在 LAPIC one-shot 下推进停滞;`interrupting`/LAPIC 定时器已确认在跑(lvt_timer=0xef)。
+- **NetBSD(netbsd-MICROVM)**: 必须 `console=com`(非 com0)。`virtio_mmio.device=512@0xfeb00000:5` → `virtio0 ld0`, `root on ld0a`、`root file system type: ffs`、`kernel boot time: 120ms`(进入 init/userspace),但 `interrupting on -1`(IRQ5 intr_establish 失败)导致 rc 事件循环停。改用 `:24` 则 `interrupting on 24` 有效、ld0 绑定成功,但 probe 后停在 "waiting for devices"。**剩余:让 NetBSD 同时拿到有效中断并完成设备/根挂载。**
+
+关键实现(已提交):microvm `EASYEMU_ACPI=0` 走 qemu 的 acpi=off 布局——MP 表 + virtio IRQ base=5 + 自动追加 `virtio_mmio.device=512@0x<base>:<irq>`;用户显式给了 hint 则不重复追加。
