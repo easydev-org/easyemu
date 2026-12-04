@@ -25,6 +25,13 @@ fn main() -> ExitCode {
                 ExitCode::FAILURE
             }
         },
+        Some("agent") => match agent(args.collect()) {
+            Ok(code) => ExitCode::from(code as u8),
+            Err(e) => {
+                eprintln!("easyemu agent: {e:#}");
+                ExitCode::FAILURE
+            }
+        },
         Some("-h" | "--help" | "help") | None => {
             print_usage();
             ExitCode::SUCCESS
@@ -37,9 +44,81 @@ fn main() -> ExitCode {
     }
 }
 
+/// `easyemu agent` — drive the in-guest easyvm-agent over HTTP (the guest must be reachable on the
+/// bridge, which our real TAP provides). Subcommands: exec, get, put, health.
+///
+///   easyemu agent --host 172.30.1.2 exec -- uname -a
+///   easyemu agent --host 172.30.1.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
+///   easyemu agent --host 172.30.1.2 get /etc/os-release
+///   easyemu agent --host 172.30.1.2 put /tmp/x ./local-file
+///   easyemu agent --host 172.30.1.2 health --wait 60
+fn agent(args: Vec<String>) -> anyhow::Result<i32> {
+    use easyemu_vmm::guest_agent::AgentClient;
+    use std::time::Duration;
+    let mut host = String::new();
+    let mut port: u16 = 0;
+    let mut token = String::new();
+    let mut rest: Vec<String> = Vec::new();
+    let mut it = args.into_iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--host" => host = it.next().ok_or_else(|| anyhow::anyhow!("--host needs a value"))?,
+            "--port" => port = it.next().ok_or_else(|| anyhow::anyhow!("--port needs a value"))?.parse()?,
+            "--token" => token = it.next().ok_or_else(|| anyhow::anyhow!("--token needs a value"))?,
+            other => { rest.push(other.to_string()); rest.extend(it); break; }
+        }
+    }
+    if host.is_empty() { anyhow::bail!("--host <guest-ip> is required"); }
+    let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
+    let mut client = AgentClient::new(&host, port)?;
+    if !token.is_empty() { client = client.with_token(token); }
+    match sub {
+        "health" => {
+            let wait = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30u64);
+            client.wait_ready(Duration::from_secs(wait)).map_err(|e| anyhow::anyhow!("{e}"))?;
+            println!("agent at {host} reachable");
+            Ok(0)
+        }
+        "exec" => {
+            // after "exec": either "--sh <line>" or "--" argv...
+            let mut i = 1;
+            let (code, out, err) = if rest.get(i).map(|s| s.as_str()) == Some("--sh") {
+                let sh = rest.get(i + 1).ok_or_else(|| anyhow::anyhow!("--sh needs a line"))?;
+                let r = client.exec_sh(sh, 3600).map_err(|e| anyhow::anyhow!("{e}"))?;
+                (r.code, r.stdout, r.stderr)
+            } else {
+                if rest.get(i).map(|s| s.as_str()) == Some("--") { i += 1; }
+                let argv: Vec<&str> = rest[i..].iter().map(|s| s.as_str()).collect();
+                if argv.is_empty() { anyhow::bail!("exec needs a command (or --sh <line>)"); }
+                let r = client.exec_argv(&argv, 3600).map_err(|e| anyhow::anyhow!("{e}"))?;
+                (r.code, r.stdout, r.stderr)
+            };
+            print!("{out}");
+            if !err.is_empty() { eprint!("{err}"); }
+            Ok(code)
+        }
+        "get" => {
+            let path = rest.get(1).ok_or_else(|| anyhow::anyhow!("get needs a guest path"))?;
+            let data = client.read_file(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            use std::io::Write;
+            std::io::stdout().write_all(&data)?;
+            Ok(0)
+        }
+        "put" => {
+            let gpath = rest.get(1).ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
+            let lpath = rest.get(2).ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
+            let data = std::fs::read(lpath)?;
+            client.write_file(gpath, &data).map_err(|e| anyhow::anyhow!("{e}"))?;
+            eprintln!("wrote {} bytes to {gpath}", data.len());
+            Ok(0)
+        }
+        other => anyhow::bail!("unknown agent subcommand {other:?} (exec|get|put|health)"),
+    }
+}
+
 fn print_usage() {
     println!(
-        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml\n"
+        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml\n  easyemu agent --host <guest-ip> exec|get|put|health ...\n"
     );
 }
 

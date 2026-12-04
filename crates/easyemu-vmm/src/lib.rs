@@ -43,6 +43,7 @@ pub mod vnc;
 pub mod virtio_net;
 pub mod tap;
 pub mod share;
+pub mod guest_agent;
 
 use std::io::Write;
 use std::sync::Arc;

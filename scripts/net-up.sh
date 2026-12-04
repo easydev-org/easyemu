@@ -49,8 +49,8 @@ else
 fi
 SUBNET="172.30.${OCT}.0/24"
 HOST_IP="172.30.${OCT}.1"
-DHCP_START="172.30.${OCT}.100"
-DHCP_END="172.30.${OCT}.150"
+DHCP_START=""   # derived from HOST_IP after parsing unless --dhcp-start given
+DHCP_END=""     # derived from HOST_IP after parsing unless --dhcp-end given
 SHARE_PORT=8080
 SHARE_DIR="${HOME:-/root}/shared"
 RUN_DNSMASQ=1
@@ -74,6 +74,11 @@ while [ $# -gt 0 ]; do
         *) die "unknown option $1";;
     esac
 done
+# Derive the DHCP pool from the (possibly overridden) host IP's /24 base if not set explicitly.
+HOST_PREFIX="${HOST_IP%.*}"          # e.g. 172.30.0  or 172.30.8
+[ -n "$DHCP_START" ] || DHCP_START="${HOST_PREFIX}.100"
+[ -n "$DHCP_END" ]   || DHCP_END="${HOST_PREFIX}.150"
+
 [ "$DRY" = 1 ] || need ip iproute2
 
 # Strip the /NN from the subnet to get the network base for dnsmasq options.

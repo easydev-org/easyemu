@@ -76,6 +76,26 @@ listen = "172.30.1.1:8080"   # the bridge host IP; per-instance in mode B
 dir = "/root/shared"         # served at /shared/<name>
 ```
 
+## Guest agent (host-driven exec/files)
+
+With a real TAP the guest has a reachable IP, so the host drives the in-guest
+[`easyvm-agent`](https://github.com/easydev-org/easyvm-agent) over plain HTTP (`:47590`) — no reverse
+channel needed. `easyemu agent` is the client:
+
+```sh
+easyemu agent --host 172.30.0.2 health --wait 30     # wait until the agent answers
+easyemu agent --host 172.30.0.2 exec -- uname -a      # run an argv, print stdout, exit with its code
+easyemu agent --host 172.30.0.2 exec --sh "curl -fsS http://172.30.1.1:8080/shared/x"
+easyemu agent --host 172.30.0.2 get /etc/os-release   # download a guest file to stdout
+easyemu agent --host 172.30.0.2 put /tmp/x ./local    # upload a file into the guest
+```
+
+The agent is a single static Go binary (`easyvm-agent-linux-amd64` from its releases). Deliver it to a
+guest two ways: bake it into the image, or — simpler, and what the verification used — **put it in the
+share and fetch it**: the guest's bootstrap does `curl .../shared/easyvm-agent -o /tmp/easyvm-agent &&
+chmod +x ... && /tmp/easyvm-agent --addr 0.0.0.0 --port 47590 &`. Then the host reaches it at the
+guest's bridge IP.
+
 ## Verified
 
 - `net-up.sh` / `net-down.sh` create and remove bridge + tap + dnsmasq idempotently (in a
@@ -84,3 +104,9 @@ dir = "/root/shared"         # served at /shared/<name>
   over the real tap created by `net-up.sh 7`.
 - Host `curl http://172.30.0.2:8080/` reached a listener inside the guest (inbound RX path).
 - Share GET/PUT/healthz + path-traversal rejection verified with curl.
+- **Real Arch i3 desktop** (not just a probe init): booted with `net-up.sh 0 --subnet 172.30.0.0/24`
+  + a bootstrap script served from the share; the desktop fetched a file from the host share over the
+  real tap (`BOOTSTRAP-FETCHED: SHARE-FETCH-...`), fetched the `easyvm-agent` binary from the share,
+  and started it. From the host: `easyemu agent --host 172.30.0.2 health` → reachable; and
+  `easyemu agent exec --sh "cat /tmp/fetched.txt; uname -r; id -un"` → the share content, `kernel=7.3.7`,
+  `root` — i.e. the host drove the real desktop through the agent end to end.
