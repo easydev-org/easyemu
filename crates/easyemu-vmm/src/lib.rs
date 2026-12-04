@@ -106,6 +106,8 @@ const VIRTIO_INPUT_KBD_ADDR: u64 = VIRTIO_MMIO_BASE + 3 * VIRTIO_MMIO_LEN;
 const VIRTIO_INPUT_TAB_ADDR: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_LEN;
 // Slot 5: virtio-balloon (only when machine.balloon).
 const VIRTIO_BALLOON_ADDR: u64 = VIRTIO_MMIO_BASE + 5 * VIRTIO_MMIO_LEN;
+// Slot 6: spare slot for a HOT-ADDED virtio-blk (machine.hotplug pre-declares it in the DSDT).
+const VIRTIO_HOTPLUG_ADDR: u64 = VIRTIO_MMIO_BASE + 6 * VIRTIO_MMIO_LEN;
 const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
 // PCI ECAM window (MCFG). 256MB covers bus 0; a microvm/q35 bus needs far less but ECAM size for one
 // bus is 1MB; we reserve 16MB at 0xB0000000 (below the 4GiB MMIO hole, above RAM at 512MiB).
@@ -156,6 +158,15 @@ static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 /// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be
 /// read/restored consistently.
 static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A pending hotplug request, serviced by the run loop (which holds `&mut MicroVm`). `Some(path)` = add,
+/// `Some("")` = remove. The daemon sets it; the loop applies it in `drive_irq_lines` and clears it.
+static HOTPLUG_REQ: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+
+/// Ask the run loop to hot-add a disk at the spare slot (empty path = hot-remove).
+pub fn request_hotplug(path: &str) {
+    *HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.to_string());
+}
 
 /// Parse a `xx:xx:xx:xx:xx:xx` MAC string. Returns None on bad shape/non-hex.
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
@@ -283,7 +294,7 @@ pub struct MicroVm {
     split_last_tick: std::time::Instant,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
-    virtio_msi_latch: [bool; 6],
+    virtio_msi_latch: [bool; 7],
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
     virtio_irq_base: u32,
@@ -300,6 +311,8 @@ pub struct MicroVm {
     input_tab: Option<virtio_input::VirtioInput>,
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
     balloon: Option<virtio_balloon::VirtioBalloonMmio>,
+    /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
+    hot_blk: Option<VirtioBlkMmio>,
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
     input_events: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
@@ -791,6 +804,10 @@ impl MicroVm {
             mmio_devs.push(acpi::MmioDev { uid: 5, addr: VIRTIO_BALLOON_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 5 });
             balloon = Some(dev);
         }
+        // Reserve slot 6 in the DSDT for a runtime hot-added block device (no device attached yet).
+        if config.hotplug {
+            mmio_devs.push(acpi::MmioDev { uid: 6, addr: VIRTIO_HOTPLUG_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 6 });
+        }
         let mut net: Option<VirtioNetMmio> = None;
         if let Some(ncfg) = config.net.as_ref() {
             let mut nd = VirtioNetMmio::new(net_gsi);
@@ -997,7 +1014,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 6], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
     }
@@ -1149,8 +1166,8 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 6], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1261,9 +1278,9 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
-            input_kbd: None, input_tab: None, balloon: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            input_kbd: None, input_tab: None, balloon: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 6], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1513,6 +1530,39 @@ impl MicroVm {
     /// Pages the guest has currently ballooned (returned to the host).
     pub fn balloon_actual(&self) -> u32 {
         self.balloon.as_ref().map(|b| b.actual_pages()).unwrap_or(0)
+    }
+
+    /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
+    /// The guest's virtio-mmio driver discovers the new device on its next bus scan / GED event. Returns
+    /// an error if hotplug wasn't reserved at boot or a device is already attached.
+    pub fn hotplug_disk(&mut self, path: &str, work_dir: &str) -> Result<(), VmmError> {
+        if self.hot_blk.is_some() {
+            return Err(VmmError::Load("hotplug slot 6 already occupied".into()));
+        }
+        let file = open_disk(path, false, work_dir)
+            .map_err(|e| VmmError::Load(format!("hotplug open {path}: {e}")))?;
+        let dev = VirtioBlkMmio::new(file, self.virtio_irq_base + 6)
+            .map_err(|e| VmmError::Load(format!("hotplug blk: {e}")))?;
+        self.hot_blk = Some(dev);
+        // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
+        // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
+        self.ged.set_event(1 << 2);
+        let _ = self.vm.set_irq_line(9, true);
+        tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
+        Ok(())
+    }
+
+    /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
+    /// next MMIO access to the slot returns all-ones as an absent device would).
+    pub fn hotunplug_disk(&mut self) -> bool {
+        if self.hot_blk.take().is_some() {
+            self.ged.set_event(1 << 2);
+            let _ = self.vm.set_irq_line(9, true);
+            tracing::info!("hotplug: virtio-blk at slot 6 removed");
+            true
+        } else {
+            false
+        }
     }
 
     /// Shared queue that the VNC backend pushes keyboard/pointer events into; the run loop drains it
@@ -2452,6 +2502,7 @@ impl MicroVm {
                     let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
                     let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
                     let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+                    let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
                         if let Some(g) = self.gpu.as_ref() { g.read(gpu_off, data); }
                     } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
@@ -2460,6 +2511,8 @@ impl MicroVm {
                         if let Some(t) = self.input_tab.as_ref() { t.read(tab_off, data); }
                     } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
                         if let Some(b) = self.balloon.as_ref() { b.read(balloon_off, data); }
+                    } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+                        if let Some(b) = self.hot_blk.as_ref() { b.read(hot_off, data); }
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         if let Some(n) = self.net.as_ref() { n.read(net_off, data); }
                         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -2544,6 +2597,7 @@ impl MicroVm {
                     let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
                     let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
                     let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+                    let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
@@ -2556,6 +2610,8 @@ impl MicroVm {
                         if let Some(t) = self.input_tab.as_mut() { t.write(tab_off, data, &self.memory); }
                     } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
                         if let Some(b) = self.balloon.as_mut() { b.write(balloon_off, data, &self.memory); }
+                    } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+                        if let Some(b) = self.hot_blk.as_mut() { b.write(hot_off, data, &self.memory); }
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         if let Some(n) = self.net.as_mut() { n.write(net_off, data, &self.memory); }
                     } else if blk_off < VIRTIO_MMIO_LEN {
@@ -2647,6 +2703,17 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
+        // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
+        if let Some(path) = HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let wd = self.serial_path_for_tick.clone().and_then(|p| {
+                std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned())
+            }).unwrap_or_else(|| "/tmp".into());
+            if path.is_empty() {
+                self.hotunplug_disk();
+            } else if let Err(e) = self.hotplug_disk(&path, &wd) {
+                tracing::warn!(err = %e, "hotplug failed");
+            }
+        }
         // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
         // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
         // there is no tap backend this is a cheap no-op.
@@ -2760,9 +2827,10 @@ impl MicroVm {
             // Enter whenever ANY virtio-mmio device is present — NOT only when blk is. A diskless boot
             // (initrd-only, or a net-only guest) still has virtio-net/virtio-gpu IRQs to deliver, and
             // gating this on blk made net RX unreachable on the ioapic2 layout.
-            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() || self.balloon.is_some() {
+            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() || self.balloon.is_some() || self.hot_blk.is_some() {
                 let balloon_gsi = self.virtio_irq_base + 5;
-                let devs: [(usize, u32, bool, bool); 4] = [
+                let hot_gsi = self.virtio_irq_base + 6;
+                let devs: [(usize, u32, bool, bool); 5] = [
                     (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
                         self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
                     (1, VIRTIO_NET_GSI, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
@@ -2771,11 +2839,14 @@ impl MicroVm {
                         self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
                     (3, balloon_gsi, self.balloon.as_ref().map(|b| b.irq_pending).unwrap_or(false),
                         self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false)),
+                    (4, hot_gsi, self.hot_blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
                 ];
                 if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
                 if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
                 if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
                 if let Some(b) = self.balloon.as_mut() { std::mem::take(&mut b.deassert); }
+                if let Some(b) = self.hot_blk.as_mut() { std::mem::take(&mut b.deassert); }
                 for (i, gsi, pending, deassert) in devs {
                     if deassert { self.virtio_msi_latch[i] = false; }
                     if pending && !deassert && !self.virtio_msi_latch[i] {
@@ -2823,6 +2894,13 @@ impl MicroVm {
                     let _ = self.vm.set_irq_line(self.virtio_irq_base + 5, false);
                 } else if balloon.irq_pending {
                     let _ = self.vm.set_irq_line(self.virtio_irq_base + 5, true);
+                }
+            }
+            if let Some(h) = self.hot_blk.as_mut() {
+                if std::mem::take(&mut h.deassert) {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 6, false);
+                } else if h.irq_pending {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 6, true);
                 }
             }
             if self.blk.is_some() {

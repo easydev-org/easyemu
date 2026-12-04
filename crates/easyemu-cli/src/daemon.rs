@@ -193,6 +193,16 @@ fn dispatch(ctl: &Arc<VmControl>, req: &serde_json::Value) -> String {
             ok("")
         }
         "agent" | "qga" => agent_cmd(ctl, req),
+        "hotplug" | "add_disk" => {
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if path.is_empty() { return err("hotplug needs path"); }
+            easyemu_vmm::request_hotplug(path);
+            ok(&format!(",\"hotplug\":{}", json_str(path)))
+        }
+        "hotunplug" | "remove_disk" => {
+            easyemu_vmm::request_hotplug("");
+            ok(",\"hotunplug\":true")
+        }
         "pause" => { easyemu_vmm::pause_vm(); ok("") }
         "resume" => { easyemu_vmm::resume_vm(); ok("") }
         "restore" => {
