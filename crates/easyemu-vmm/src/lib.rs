@@ -2462,8 +2462,8 @@ impl MicroVm {
         // IRQ0->GSI2 MADT override) never fires and the boot clockevent dies ("clk: Disabling unused
         // clocks" then idle forever). Drive a periodic tick through the guest-programmed IOAPIC0 RTE
         // for GSI2: read its vector/dest and inject via KVM_SIGNAL_MSI ~1kHz, matching the in-kernel
-        // PIT's rate. Only active under split; otherwise the in-kernel PIT+IOAPIC0 handle it.
-        if self.split_irqchip && std::env::var("EASYEMU_IOAPIC0").is_ok() {
+        // PIT's rate. This is our userspace stand-in for qemu's userspace i8254 in split mode.
+        if self.split_irqchip {
             if self.split_last_tick.elapsed().as_micros() >= 1000 {
                 self.split_last_tick = std::time::Instant::now();
                 // IRQ0 is routed to GSI 2 in our MADT (ISO override).

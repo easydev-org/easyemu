@@ -691,3 +691,13 @@ MTRR/TSC=0/LAPIC 配置/TSC-deadline vs periodic/时钟源/nohz/highres/split/PI
 **剩余判断**:PID1 之后首批子进程无法被正常调度/完成(fork-child 卡),疑与**调度器周期性 tick 在 ~1.2s 后停发**
 或在 child 早期执行的某 syscall(如 getrandom/futex)得不到唤醒有关;这是 Linux appliance 与 BSD(rc/init 同样在
 首批 fork 后卡)共有的最后障碍。Windows/macOS/BlissOS 在此之后。
+
+### 决定性对照(续):qemu 必须用 split-irqchip;full 也停
+- qemu `-M microvm,kernel-irqchip=on`(full in-kernel irqchip) 与 easyemu 一样**停在 `clk:`**;
+  qemu 默认的 **split-irqchip**(`default_kernel_irqchip_split=true` + userspace IOAPIC/PIT/PIC)才能到 login。
+  → 结论:**full-irqchip 路径在本嵌套 KVM 下本身就坏**;split 是唯一可行路径,但要**完整**的 userspace 设备模型。
+- easyemu split 已启用 `KVM_CAP_SPLIT_IRQCHIP`(24 行)、跳过 create_irq_chip、模拟 IOAPIC0 MMIO;
+  默认 GSI2 定时器经 IOAPIC0 RTE→MSI 注入,已把 stall 从 343 行推进到 **352 行**(接近 qemu 但未到)。
+- 缺:完整的 userspace **i8254 PIT + i8259 PIC + IOAPIC0 全 RTE 投递 + EOI(电平 deassert)**。
+  qemu 的 microvm 在 split 下拥有这可工作的整套;我们目前只做了 IOAPIC0 MMIO 存储 + GSI2 注入。
+- 已验证无回归:102 测试通过;Arch i3 microvm(默认 full 模式)仍到登录。
