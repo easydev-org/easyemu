@@ -309,6 +309,7 @@ impl VirtioNetMmio {
                 }
             }
             if !frame.is_empty() {
+                crate::metrics::global().net_tx_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
                     tracing::debug!(len = frame.len(), ethertype = format!("{:#x}", et), "NET TX frame");
@@ -486,8 +487,8 @@ impl VirtioNetMmio {
         // stalled after the first few packets. `drain_limited` leaves the surplus buffers in the ring.
         let limit = self.rx_pending.len();
         let _ = ring.drain_limited(mem, limit, |_head, chain| {
-            if self.rx_pending.is_empty() { return None; }
-            let frame = self.rx_pending.pop_front().unwrap();
+            let Some(frame) = self.rx_pending.pop_front() else { return None; };
+            crate::metrics::global().net_rx_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Write the virtio-net header (all zero for a plain frame) then the frame into the
             // writable descriptors.
             let mut hdr = [0u8; NET_HDR_LEN];

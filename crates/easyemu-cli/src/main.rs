@@ -205,6 +205,21 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
             Err(e) => tracing::warn!(err = %e, listen = %sh.listen, "share bind failed"),
         }
     }
+    // Standalone metrics/status endpoint. Reuses the share server (which serves /metrics, /status,
+    // /healthz regardless of the directory), pointed at the work_dir.
+    if let Some(m) = &config.metrics {
+        match easyemu_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir)) {
+            Ok(addr) => tracing::info!(metrics = %addr, "metrics endpoint listening (/metrics, /status)"),
+            Err(e) => tracing::warn!(err = %e, listen = %m.listen, "metrics bind failed"),
+        }
+    }
+    // Optional periodic metrics snapshot to the log (for a log-scraping supervisor).
+    if let Some(secs) = config.metrics_interval_secs.filter(|s| *s > 0) {
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(secs));
+            tracing::info!(status = %easyemu_vmm::metrics::global().render_status().trim_end(), "metrics");
+        });
+    }
     // Readiness: all listeners are bound and the VMM is about to enter the run loop. A supervisor
     // (systemd Type=notify, k8s readiness) can watch for this line; SIGTERM from here on stops cleanly.
     tracing::info!("ready");

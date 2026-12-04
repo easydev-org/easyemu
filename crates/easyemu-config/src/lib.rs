@@ -63,6 +63,12 @@ pub struct Net {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Metrics {
+    /// Where the metrics/status HTTP endpoint listens (e.g. `127.0.0.1:9100`).
+    pub listen: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Share {
     /// Where the HTTP share listens (e.g. `172.30.0.1:8080`, the bridge address the guest routes to).
     pub listen: String,
@@ -167,6 +173,16 @@ pub struct MachineConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub share: Option<Share>,
 
+    /// Optional standalone metrics/status HTTP endpoint (`/metrics`, `/status`). Served on the same
+    /// listener code as `share`; set this when you want metrics without a file share.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics: Option<Metrics>,
+
+    /// Emit metrics to the log every N seconds (0/absent = off). Cheap periodic snapshot for a
+    /// supervisor that reads logs rather than scraping HTTP.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metrics_interval_secs: Option<u64>,
+
     /// Optional NoCloud cloud-init seed directory (containing `meta-data`, `user-data`,
     /// `network-config`). When set, the files are injected into the root disk's overlay under
     /// `/var/lib/cloud/seed/nocloud/`, so the image's own cloud-init generates netplan — matching how
@@ -260,6 +276,8 @@ mod tests {
             net: None,
             display: None,
             share: None,
+            metrics: None,
+            metrics_interval_secs: None,
             cloud_seed: None,
             work_dir: "/work".into(),
             serial_log: Some("/work/console.log".into()),
@@ -287,6 +305,8 @@ mod tests {
             net: None,
             display: None,
             share: None,
+            metrics: None,
+            metrics_interval_secs: None,
             cloud_seed: None,
             work_dir: "/work".into(),
             serial_log: None,

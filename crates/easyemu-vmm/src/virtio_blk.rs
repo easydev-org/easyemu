@@ -370,6 +370,7 @@ impl VirtioBlkMmio {
 
     /// Serve one descriptor chain: header / data / status, per the virtio-blk request layout.
     fn handle_chain(&mut self, mem: &GuestMemoryMmap, chain: &[virtio_ring::Desc]) -> u32 {
+        crate::metrics::global().blk_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if chain.len() < 2 {
             return 0;
         }

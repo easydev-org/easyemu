@@ -75,6 +75,16 @@ fn serve(mut s: TcpStream, root: &Path) -> std::io::Result<()> {
     if method == "GET" && (target == "/healthz" || target == "/healthz/") {
         return respond(&mut s, 200, "text/plain", b"ok\n");
     }
+    // Process metrics/status, served on the same listener (a supervisor scrapes /metrics). These come
+    // from the lock-free counters the vCPU-exit path bumps; rendering is the only cost.
+    if method == "GET" && target == "/metrics" {
+        let body = crate::metrics::global().render_prometheus();
+        return respond(&mut s, 200, "text/plain; version=0.0.4", body.as_bytes());
+    }
+    if method == "GET" && target == "/status" {
+        let body = crate::metrics::global().render_status();
+        return respond(&mut s, 200, "text/plain", body.as_bytes());
+    }
 
     // Everything else lives under /shared/.
     let name = match target.strip_prefix("/shared/") {

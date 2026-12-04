@@ -43,6 +43,7 @@ pub mod vnc;
 pub mod virtio_net;
 pub mod tap;
 pub mod bus;
+pub mod metrics;
 pub mod share;
 pub mod guest_agent;
 
@@ -1902,6 +1903,17 @@ impl MicroVm {
             }
             let ex = run_result?;
             let is_internal_err = matches!(&ex, VcpuExit::InternalError);
+            // Always-on exit accounting (one relaxed atomic bump; negligible on the exit path).
+            metrics::global().record_exit(match &ex {
+                VcpuExit::IoIn(..) => metrics::ExitKind::IoIn,
+                VcpuExit::IoOut(..) => metrics::ExitKind::IoOut,
+                VcpuExit::MmioRead(..) => metrics::ExitKind::MmioRead,
+                VcpuExit::MmioWrite(..) => metrics::ExitKind::MmioWrite,
+                VcpuExit::Hlt => metrics::ExitKind::Hlt,
+                VcpuExit::Shutdown => metrics::ExitKind::Shutdown,
+                VcpuExit::Intr => metrics::ExitKind::Intr,
+                _ => metrics::ExitKind::Other,
+            });
             let kind = if profile {
                 Some(match &ex {
                     VcpuExit::IoOut(..) => 0, VcpuExit::IoIn(..) => 1,
