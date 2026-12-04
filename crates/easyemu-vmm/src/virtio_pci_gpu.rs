@@ -51,7 +51,7 @@ impl VirtioPciGpu {
         // queue_reset@0x3a.
         // MEASURED: reporting num_queues at 0x10 (instead of 0x12) made Linux read 0 at 0x12 -> 0 queues
         // -> "failed to find virt queues" (-22), and OVMF's VirtioGpuDxe likewise.
-        let q = self.core.queues[(self.queue_select as usize).min(1)];
+        let q = &self.core.queues[(self.queue_select as usize).min(1)];
         let mut img = [0u8; 0x40];
         img[0x00..0x04].copy_from_slice(&self.core.device_features_sel.to_le_bytes());
         img[0x04..0x08].copy_from_slice(&self.core.device_features(self.core.device_features_sel).to_le_bytes());
@@ -100,11 +100,11 @@ impl VirtioPciGpu {
             0x16 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
             0x18 => {
                 let n = Self::u16_at(data);
-                self.core.queues[qi].num = (n as u32).min(QUEUE_MAX);
+                self.core.queues[qi].set_num((n as u32).min(QUEUE_MAX));
             }
             0x1c => {
                 let en = Self::u16_at(data) != 0;
-                if en { self.core.queues[qi].ready = true; } else { self.core.queues[qi] = Queue::default(); }
+                self.core.queues[qi].set_ready(en);
             }
             0x20 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
             0x24 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }

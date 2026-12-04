@@ -19,6 +19,8 @@
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
+use crate::virtio_ring;
+
 // virtio-mmio register offsets (same layout as the other devices).
 const MAGIC: u64 = 0x000;
 const VERSION: u64 = 0x004;
@@ -89,7 +91,7 @@ pub const DEFAULT_H: u32 = 768;
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTQ_DESC_F_INDIRECT: u16 = 4;
-pub const QUEUE_MAX: u32 = 256;
+pub const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 
 #[derive(Clone, Copy)]
 struct Desc {
@@ -99,15 +101,13 @@ struct Desc {
     next: u16,
 }
 
-#[derive(Default, Clone, Copy)]
-pub struct Queue {
-    pub num: u32,
-    pub ready: bool,
-    pub desc: u64,
-    pub avail: u64,
-    pub used: u64,
-    pub last_avail: u16,
+impl From<virtio_ring::Desc> for Desc {
+    fn from(d: virtio_ring::Desc) -> Self {
+        Desc { addr: d.addr, len: d.len, flags: d.flags, next: d.next }
+    }
 }
+
+pub type Queue = virtio_ring::Ring;
 
 /// A guest 2D resource: dimension/format + the backing guest pages + the materialized pixels.
 struct Resource2D {
@@ -169,7 +169,7 @@ impl GpuCore {
             driver_features: 0,
             driver_features_sel: 0,
             queue_sel: 0,
-            queues: [Queue::default(); 2],
+            queues: [Queue::new(), Queue::new()],
             interrupt_status: 0,
             status: 0,
             config_generation: 0,
@@ -241,7 +241,7 @@ impl GpuCore {
     pub fn set_status(&mut self, val: u32) {
         self.status = val;
         if val == 0 {
-            self.queues = [Queue::default(); 2];
+            self.queues = [Queue::new(), Queue::new()];
         }
     }
 
@@ -266,90 +266,22 @@ impl GpuCore {
         }
     }
 
-    fn read_desc(&self, mem: &GuestMemoryMmap, base: u64, idx: u16) -> Desc {
-        let a = base + (idx as u64) * 16;
-        let mut b = [0u8; 16];
-        mem.read_slice(&mut b, GuestAddress(a)).ok();
-        Desc {
-            addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-            len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-            flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
-            next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
-        }
-    }
-
-    fn collect_chain(&self, mem: &GuestMemoryMmap, q: &Queue, head: u16) -> Vec<Desc> {
-        let mut chain = Vec::new();
-        let mut idx = head;
-        let mut guard = 0;
-        loop {
-            guard += 1;
-            if guard > 512 { break; }
-            let d = self.read_desc(mem, q.desc, idx);
-            if d.flags & VIRTQ_DESC_F_INDIRECT != 0 {
-                let count = (d.len / 16) as u16;
-                for i in 0..count {
-                    if chain.len() >= 512 { break; }
-                    let mut b = [0u8; 16];
-                    if mem.read_slice(&mut b, GuestAddress(d.addr + (i as u64) * 16)).is_err() { break; }
-                    chain.push(Desc {
-                        addr: u64::from_le_bytes(b[0..8].try_into().unwrap()),
-                        len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
-                        flags: u16::from_le_bytes(b[12..14].try_into().unwrap()),
-                        next: u16::from_le_bytes(b[14..16].try_into().unwrap()),
-                    });
-                }
-                break;
-            }
-            chain.push(d);
-            if d.flags & VIRTQ_DESC_F_NEXT == 0 { break; }
-            idx = d.next;
-        }
-        chain
-    }
-
-    fn post_used(&self, mem: &GuestMemoryMmap, q: &Queue, head: u16, len: u32) {
-        let mut uidx_b = [0u8; 2];
-        mem.read_slice(&mut uidx_b, GuestAddress(q.used + 2)).ok();
-        let used_idx = u16::from_le_bytes(uidx_b);
-        let entry = q.used + 4 + (used_idx as u64 % q.num as u64) * 8;
-        let _ = mem.write_obj(head as u32, GuestAddress(entry));
-        let _ = mem.write_obj(len, GuestAddress(entry + 4));
-        let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(q.used + 2));
-    }
-
     fn process_cursor(&mut self, mem: &GuestMemoryMmap) {
-        let q = self.queues[1];
-        if !q.ready || q.num == 0 { return; }
-        let mut idx_b = [0u8; 2];
-        mem.read_slice(&mut idx_b, GuestAddress(q.avail + 2)).ok();
-        let avail_idx = u16::from_le_bytes(idx_b);
-        while self.queues[1].last_avail != avail_idx {
-            let slot = (self.queues[1].last_avail % q.num as u16) as u64;
-            let mut hb = [0u8; 2];
-            mem.read_slice(&mut hb, GuestAddress(q.avail + 4 + slot * 2)).ok();
-            let head = u16::from_le_bytes(hb);
-            self.post_used(mem, &q, head, 0);
-            self.queues[1].last_avail = self.queues[1].last_avail.wrapping_add(1);
-        }
+        if self.queues[1].num == 0 { return; }
+        let mut ring = std::mem::take(&mut self.queues[1]);
+        let _ = ring.drain(mem, |_head, _chain| Some(0));
+        self.queues[1] = ring;
         self.raise_interrupt();
     }
 
     fn process_control(&mut self, mem: &GuestMemoryMmap) {
-        let q = self.queues[0];
         if std::env::var("EASYEMU_GPUDBG").is_ok() {
-            tracing::info!(ready = q.ready, num = q.num, avail = format!("{:#x}", q.avail), last = q.last_avail, "gpu ctrl entry");
+            tracing::info!(ready = self.queues[0].ready, num = self.queues[0].num, "gpu ctrl entry");
         }
-        if !q.ready || q.num == 0 { return; }
-        let mut idx_b = [0u8; 2];
-        mem.read_slice(&mut idx_b, GuestAddress(q.avail + 2)).ok();
-        let avail_idx = u16::from_le_bytes(idx_b);
-        while self.queues[0].last_avail != avail_idx {
-            let slot = (self.queues[0].last_avail % q.num as u16) as u64;
-            let mut hb = [0u8; 2];
-            mem.read_slice(&mut hb, GuestAddress(q.avail + 4 + slot * 2)).ok();
-            let head = u16::from_le_bytes(hb);
-            let chain = self.collect_chain(mem, &q, head);
+        if self.queues[0].num == 0 { return; }
+        let mut ring = std::mem::take(&mut self.queues[0]);
+        let _ = ring.drain(mem, |_head, chain| {
+            let chain: Vec<Desc> = chain.iter().map(|d| Desc::from(*d)).collect();
             let mut used_len = 0u32;
             if let Some(resp) = self.handle_cmd(mem, &chain) {
                 if let Some(w) = chain.iter().find(|d| d.flags & VIRTQ_DESC_F_WRITE != 0) {
@@ -358,9 +290,9 @@ impl GpuCore {
                     used_len = n as u32;
                 }
             }
-            self.post_used(mem, &q, head, used_len);
-            self.queues[0].last_avail = self.queues[0].last_avail.wrapping_add(1);
-        }
+            Some(used_len)
+        });
+        self.queues[0] = ring;
         self.raise_interrupt();
     }
 
@@ -606,13 +538,9 @@ impl VirtioGpuMmio {
             DRIVER_FEATURES => self.core.set_driver_features(self.core.driver_features_sel, val),
             DRIVER_FEATURES_SEL => self.core.driver_features_sel = val,
             QUEUE_SEL => self.core.queue_sel = val,
-            QUEUE_NUM => self.core.queues[q].num = val,
+            QUEUE_NUM => self.core.queues[q].set_num(val),
             QUEUE_READY => {
-                if val == 0 {
-                    self.core.queues[q] = Queue::default();
-                } else {
-                    self.core.queues[q].ready = true;
-                }
+                self.core.queues[q].set_ready(val != 0);
             }
             QUEUE_DESC_LOW => { let d = &mut self.core.queues[q].desc; *d = (*d & !0xffff_ffff) | val as u64; }
             QUEUE_DESC_HIGH => { let d = &mut self.core.queues[q].desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); }
