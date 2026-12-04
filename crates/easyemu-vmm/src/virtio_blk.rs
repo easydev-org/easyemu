@@ -128,7 +128,7 @@ type Queue = virtio_ring::Ring;
 
 /// A virtio-blk device behind a virtio-mmio transport at one guest-physical region.
 pub struct VirtioBlkMmio {
-    disk: File,
+    disk: Box<dyn crate::disk::Disk>,
     capacity_sectors: u64,
     device_features_sel: u32,
     driver_features: u64,
@@ -150,8 +150,8 @@ pub struct VirtioBlkMmio {
 }
 
 impl VirtioBlkMmio {
-    pub fn new(disk: File, gsi: u32) -> std::io::Result<Self> {
-        let len = disk.metadata()?.len();
+    pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {
+        let len = disk.len();
         Ok(VirtioBlkMmio {
             disk,
             capacity_sectors: len / SECTOR,
@@ -340,13 +340,7 @@ impl VirtioBlkMmio {
     /// so any failure (unsupported fs, unaligned range) is ignored - the sectors simply keep their old
     /// contents, which is always a legal outcome. This mirrors a trim on a real device.
     fn discard(&mut self, off: u64, len: u64) -> std::io::Result<()> {
-        use std::os::unix::io::AsRawFd;
-        let fd = self.disk.as_raw_fd();
-        // FALLOC_FL_KEEP_SIZE (0x01) | FALLOC_FL_PUNCH_HOLE (0x02)
-        let mode = 0x01 | 0x02;
-        // SAFETY: `fd` is a valid open disk fd; fallocate takes no user pointer; result is checked.
-        let rc = unsafe { libc::fallocate(fd, mode, off as libc::off_t, len as libc::off_t) };
-        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        self.disk.discard(off, len)
     }
 
     fn process(&mut self, mem: &GuestMemoryMmap) {
@@ -392,7 +386,7 @@ impl VirtioBlkMmio {
                 let mut off = sector * SECTOR;
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];
-                    if self.disk.read_exact_at(&mut buf, off).is_err() {
+                    if self.disk.read_at(&mut buf, off).is_err() {
                         status = 1; // IOERR
                         break;
                     }
@@ -405,7 +399,7 @@ impl VirtioBlkMmio {
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];
                     let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
-                    if self.disk.write_all_at(&buf, off).is_err() {
+                    if self.disk.write_at(&buf, off).is_err() {
                         status = 1;
                         break;
                     }
@@ -413,7 +407,7 @@ impl VirtioBlkMmio {
                 }
             }
             VIRTIO_BLK_T_FLUSH => {
-                let _ = self.disk.sync_data();
+                let _ = self.disk.sync();
             }
             VIRTIO_BLK_T_DISCARD => {
                 // Discard ranges: each data descriptor may carry one or more
@@ -475,7 +469,7 @@ mod tests {
             std::process::id()
         )))
         .unwrap();
-        VirtioBlkMmio::new(f, 12).unwrap()
+        VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap()
     }
 
     fn mem() -> GuestMemoryMmap {
@@ -567,7 +561,7 @@ mod tests {
         let path = std::env::temp_dir().join(format!("easyemu-vblk-cfg-{}.img", std::process::id()));
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(4096).unwrap(); // 8 sectors
-        let d = VirtioBlkMmio::new(f, 12).unwrap();
+        let d = VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap();
         let cfg = d.config_bytes();
         // capacity at offset 0 = 8 sectors.
         assert_eq!(u64::from_le_bytes(cfg[0..8].try_into().unwrap()), 8);
@@ -628,7 +622,7 @@ mod tests {
             f.write_all(&[0xAB; 512]).unwrap();         // sector 1 (the one we read)
         }
         let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        let mut d = VirtioBlkMmio::new(f, 12).unwrap();
+        let mut d = VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap();
         let m = mem();
 
         // Layout in guest memory:

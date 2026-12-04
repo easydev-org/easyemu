@@ -45,6 +45,7 @@ pub mod tap;
 pub mod bus;
 pub mod multiboot;
 pub mod snapshot;
+pub mod disk;
 pub mod metrics;
 pub mod virtio_balloon;
 pub mod share;
@@ -487,7 +488,7 @@ if true {
 /// we make a per-boot copy-on-write copy in `work_dir` and open that. We try a reflink (FICLONE) first
 /// (cheap, copy-on-write at the filesystem level) and fall back to a plain copy. MEASURED: the pc path
 /// previously opened the source read+write directly, so repeated boots dirtied/shrunk the base image.
-fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::fs::File> {
+fn open_disk_file(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::fs::File> {
     if !overlay {
         return std::fs::OpenOptions::new().read(true).write(true).open(path);
     }
@@ -583,6 +584,27 @@ fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<
     }
     d.sync_all()?;
     Ok(())
+}
+
+/// Open a disk as a `Disk` backend: qcow2 by magic (needs no overlay copy — its own COW is the
+/// overlay), otherwise a raw file (optionally reflinked/sparse-copied for `overlay`).
+fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<Box<dyn crate::disk::Disk>> {
+    // Sniff the first 4 bytes: qcow2 starts with "QFI\xfb" (0x51 0x46 0x49 0xfb).
+    let mut magic = [0u8; 4];
+    if let Ok(mut f) = std::fs::File::open(path) {
+        use std::io::Read;
+        let _ = f.read_exact(&mut magic);
+    }
+    if magic == [0x51, 0x46, 0x49, 0xfb] {
+        if overlay {
+            // A qcow2 is already copy-on-write; a reflink/copy overlay would multiply it. Use it directly.
+            tracing::info!(path = %path, "qcow2 disk (overlay handled by the format)");
+        }
+        let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        return Ok(Box::new(crate::disk::Qcow2Disk::open(f)?));
+    }
+    let f = open_disk_file(path, overlay, work_dir)?;
+    Ok(Box::new(crate::disk::RawDisk::new(f)?))
 }
 
 impl MicroVm {
@@ -758,7 +780,7 @@ impl MicroVm {
             let mut br = pci::PciBridge::new();
             if let Some(d) = config.disks.first() {
                 tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            let file = open_disk(&d.path, d.overlay, &config.work_dir)
+            let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
                     .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
                 let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
@@ -1088,7 +1110,7 @@ impl MicroVm {
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            let file = open_disk(&d.path, d.overlay, &config.work_dir)
+            let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
                 .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
@@ -1211,7 +1233,7 @@ impl MicroVm {
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            let file = open_disk(&d.path, d.overlay, &config.work_dir)
+            let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
             br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
                 .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
