@@ -208,7 +208,7 @@ pub struct MicroVm {
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
     virtio_msi_latch: [bool; 3],
-    serial: Option<std::fs::File>,
+    serial: Option<uart8250::SharedSink>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
     /// virtio-net over a second virtio-mmio transport, if config.net is set.
@@ -695,7 +695,8 @@ impl MicroVm {
         let serial = config
             .serial_log
             .as_ref()
-            .and_then(|p| std::fs::File::create(p).ok());
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
 
         // COM1 RX: if a serial_in path is given, a background thread tails it into a queue the IoIn
         // handler drains. This is how a person (or a test) types into the guest console.
@@ -723,9 +724,10 @@ impl MicroVm {
             }
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
+        let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
-            kernel_format, entry_rip, uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
+            kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
     }
 
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -866,17 +868,18 @@ impl MicroVm {
         fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
         fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
         fwc.add_file("etc/table-loader", lacpi.loader.clone());
-        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
+        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
 
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
+        let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, display_fb: pc_display_fb,
             pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
-            uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
+            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
     }
 
     /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
@@ -975,17 +978,18 @@ impl MicroVm {
         }
         mem.write_obj(params, GuestAddress(ZERO_PAGE_START)).map_err(|e| VmmError::Memory(e.to_string()))?;
 
-        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok());
+        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
         let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
         tracing::info!(mem_mib = config.memory_mib, ecam = PC_ECAM_ADDR,
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
+        let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
             cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
-            uart: uart8250::Uart8250::new(), vcpus: config.vcpus.max(1) })
+            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -1554,12 +1558,14 @@ impl MicroVm {
         if self.vcpus > 1 && smp_enabled {
             let cpuid_for_ap = cpuid.clone();
             // Give APs their own handle to the serial log so console output printed from an AP (e.g. an
-            // AP-side panic or early printk) is captured instead of silently dropped.
-            let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|f| {
+            // AP-side panic or early printk) is captured instead of silently dropped. `serial` is now a
+            // shared Arc<Mutex<File>>; dup its raw fd into an independent File for the AP thread.
+            let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|arc| {
                 use std::os::unix::io::AsRawFd;
                 if std::env::var("EASYEMU_AP_SERFILE").is_ok() {
                     return std::fs::OpenOptions::new().create(true).append(true).open("/tmp/ap-serial.log").ok();
                 }
+                let f = arc.lock().ok()?;
                 let fd = unsafe { libc::dup(f.as_raw_fd()) };
                 if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
             });
@@ -1808,9 +1814,11 @@ impl MicroVm {
                 VcpuExit::IoOut(addr, data) => {
                     // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
                     if addr == 0x402 {
-                        if let Some(f) = self.serial.as_mut() {
-                            let _ = f.write_all(data);
-                            let _ = f.flush();
+                        if let Some(arc) = self.serial.as_ref() {
+                            if let Ok(mut f) = arc.lock() {
+                                let _ = f.write_all(data);
+                                let _ = f.flush();
+                            }
                         }
                         continue;
                     }
@@ -1917,18 +1925,13 @@ impl MicroVm {
                             continue;
                         }
                     }
-                    // Route COM1 (0x3F8..0x3FF) through the full 16550A model. A write to THR is the
-                    // console output; every other register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so
-                    // a driver that reads it back sees a consistent chip.
+                    // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
+                    // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
+                    // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
+                    // sees a consistent chip.
                     if let Some(off) = uart8250::port_offset(addr) {
                         for &b in data {
-                            let is_thr = self.uart.write(off, b);
-                            if is_thr {
-                                if let Some(f) = self.serial.as_mut() {
-                                    let _ = f.write_all(&[b]);
-                                    let _ = f.flush();
-                                }
-                            }
+                            self.uart.write(off, b);
                         }
                     } else {
                         // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
@@ -2058,13 +2061,16 @@ impl MicroVm {
                     // returns 0xFF ("nothing there") - the honest value of an absent device - and we
                     // warn (throttled) so a model gap is observable instead of a silent stall.
                     if let Some(off) = uart8250::port_offset(addr) {
-                        let input_ready = !self.serial_rx.lock().unwrap().is_empty();
-                        let r = self.uart.read(off, input_ready);
-                        let v = if r.is_rbr {
-                            self.serial_rx.lock().unwrap().pop_front().unwrap_or(0)
-                        } else {
-                            r.value
+                        // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
+                        // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
+                        let incoming: Vec<u8> = {
+                            let mut q = self.serial_rx.lock().unwrap();
+                            if q.is_empty() { Vec::new() } else { q.drain(..).collect() }
                         };
+                        if !incoming.is_empty() {
+                            self.uart.enqueue_input(&incoming);
+                        }
+                        let v = self.uart.read(off);
                         for b in data.iter_mut() {
                             *b = v;
                         }

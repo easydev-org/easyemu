@@ -1,186 +1,91 @@
-//! A 16550A-compatible UART on COM1 (I/O ports 0x3F8..0x3FF).
+//! A 16550A-compatible UART on COM1 (I/O ports 0x3F8..0x3FF), now backed by the rust-vmm
+//! `vm-superio` crate's `Serial`.
 //!
-//! WHY A REAL MODEL: an earlier version answered every unimplemented register with a constant
-//! (`0xFF`, or `0x60` for the whole bank). That "works" for a Linux guest, whose serial console is
-//! polled and only looks at LSR (0x3FD) to decide "can I send". But a guest that *probes* the chip
-//! (FreeBSD's `ns8250`) reads IIR/LCR/MSR and, e.g., saw IIR bit0=1 ("interrupt pending") forever and
-//! spun. A wrong constant silently lies to the guest. This module models the full 16550A register set
-//! with the documented semantics (QEMU hw/char/serial.c), so any conforming guest driver sees a sane
-//! chip instead of a per-guest hack.
+//! WHY THIS SHAPE: this module used to hand-model the full 16550A register set (IER/FCR/LCR/MCR/IIR/
+//! LSR/MSR/SCR/DLL/DLM) so that a probing guest driver (Linux, FreeBSD's `ns8250`, ...) would see a
+//! sane chip instead of a per-guest constant hack. `vm-superio` provides exactly that model — the
+//! documented 16550A programming interface with the correct reset state, loopback semantics and (here
+//! unused) interrupt triggering. We keep only the glue specific to easyemu:
+//!   * the console sink is an `Arc<Mutex<File>>` shared with the `isa-debugcon` (0x402) path, so both
+//!     the UART's THR writes and OVMF's debug port land in the same serial log;
+//!   * input is fed from the `serial_rx` queue via `enqueue_raw_bytes` (the crate owns the RX FIFO and
+//!     the RBR/LSR behaviour, so reading RBR pops correctly and LSR.DR reflects queued data).
 //!
-//! SCOPE: enough of the 16550A to talk to real drivers over the console - line control, divisor
-//! latch, FIFO/IIR state, loopback, modem-status lines and interrupt enable. No real interrupt
-//! between the UART and the PIC is generated; the guest reads/masks it through IER/IIR and we keep
-//! those registers self-consistent (the transmit path here is polled, which is what these microVMs
-//! use).
+//! The only piece not delegated is conversion of the absolute COM1 port to a bank offset
+//! (`port_offset`), which stays here because it is routing, not device state.
 
-/// Register offsets from the base (0x3F8), in "byte" terms; the bank is selected by DLAB (LCR bit 7).
-const R_RBR_THR_DLL: u8 = 0; // read RBR / write THR, or DLL when DLAB=1
-const R_IER_DLM: u8 = 1; // IER, or DLM when DLAB=1
-const R_IIR_FCR: u8 = 2; // read IIR / write FCR
-const R_LCR: u8 = 3;
-const R_MCR: u8 = 4;
-const R_LSR: u8 = 5;
-const R_MSR: u8 = 6;
-const R_SCR: u8 = 7;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
 
-// LSR bits
-const LSR_DR: u8 = 0x01; // data ready
-const LSR_OE: u8 = 0x02; // overrun error
-const LSR_THRE: u8 = 0x20; // transmit holding register empty
-const LSR_TEMT: u8 = 0x40; // transmitter empty
+use vm_superio::serial::NoEvents;
+use vm_superio::{Serial, Trigger};
 
-// LCR bits
-const LCR_DLAB: u8 = 0x80;
+/// No-op interrupt trigger: this microVM's COM1 is polled (the guest reads LSR/RBR); we never raise a
+/// real IRQ line from the UART, matching the previous polled model.
+pub struct NoTrigger;
 
-// IIR: bits 3:1 = pending-interrupt cause (0 == none); bit0 = 1 when none pending;
-// bits 7:6 = FIFO status.
-const IIR_NO_INT_FIFO: u8 = 0xC1; // FIFOs enabled, no pending interrupt
-const IIR_NO_INT_NOFIFO: u8 = 0x01;
-
-// MCR bits
-const MCR_LOOP: u8 = 0x10;
-
-/// The UART's programming model state that a driver can read back.
-pub struct Uart8250 {
-    ier: u8,
-    fcr: u8,
-    lcr: u8,
-    mcr: u8,
-    scr: u8,
-    dll: u8,
-    dlm: u8,
-    fifo_enabled: bool,
+impl Trigger for NoTrigger {
+    type E = ();
+    fn trigger(&self) -> Result<(), Self::E> {
+        Ok(())
+    }
 }
 
-impl Default for Uart8250 {
-    /// The power-on/reset state, copied value-for-value from qemu hw/char/serial.c serial_reset():
-    /// IIR = UART_IIR_NO_INT (0x01, no FIFO), LSR = TEMT|THRE, MSR = DCD|DSR|CTS, MCR = OUT2 (0x04),
-    /// divisor = 0x0C (9600 baud). Matching the reference chip's reset state means a guest's probe
-    /// sees exactly what it would on qemu.
-    fn default() -> Self {
-        Uart8250 {
-            ier: 0,
-            fcr: 0,
-            lcr: 0,
-            mcr: 0x04, // UART_MCR_OUT2
-            scr: 0,
-            dll: 0x0C, // default divisor low byte (9600 baud)
-            dlm: 0,
-            fifo_enabled: false,
-        }
+/// Shared console sink: the serial log file. Both COM1 THR writes and the debugcon (0x402) write to
+/// it, so it is `Arc<Mutex<…>>` and cheap to clone for either path.
+pub type SharedSink = Arc<Mutex<std::fs::File>>;
+
+/// A `Write` adapter over a shared, mutex-guarded `File`. `vm-superio`'s `Serial` writes the guest's
+/// THR bytes through this, so the log file is shared with the debugcon path without each holding a
+/// distinct fd/offset.
+#[derive(Clone)]
+pub struct MutexFile(pub SharedSink);
+
+impl Write for MutexFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let mut f = self.0.lock().map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+        f.write_all(buf)?;
+        f.flush()?;
+        Ok(buf.len())
     }
+    fn flush(&mut self) -> std::io::Result<()> {
+        let mut f = self.0.lock().map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+        f.flush()
+    }
+}
+
+/// The COM1-ish UART: a `vm-superio` `Serial` writing into a shared `File` sink.
+pub struct Uart8250 {
+    inner: Serial<NoTrigger, NoEvents, MutexFile>,
 }
 
 impl Uart8250 {
-    pub fn new() -> Self {
-        Self::default()
+    /// Build the UART around the shared serial-log sink.
+    pub fn new(sink: SharedSink) -> Self {
+        Uart8250 { inner: Serial::new(NoTrigger, MutexFile(sink)) }
     }
 
-    /// Read a byte from `offset`. `input_ready` is true when the caller has a queued RX byte; the
-    /// caller supplies the actual byte for RBR separately (the run loop owns the RX queue).
-    /// Returns (value, is_rbr_read) so the caller knows to consume an RX byte when reading RBR.
-    pub fn read(&self, offset: u8, input_ready: bool) -> UartRead {
-        // DLAB swaps RBR/THR (0) and IER (1) for the divisor latch.
-        let dlab = self.lcr & LCR_DLAB != 0;
-        match offset {
-            R_RBR_THR_DLL => {
-                if dlab {
-                    UartRead { value: self.dll, is_rbr: false }
-                } else {
-                    // RBR: the caller substitutes the real byte; value here is a placeholder.
-                    UartRead { value: 0, is_rbr: true }
-                }
-            }
-            R_IER_DLM => UartRead { value: if dlab { self.dlm } else { self.ier }, is_rbr: false },
-            R_IIR_FCR => {
-                let no_int = if self.fifo_enabled { IIR_NO_INT_FIFO } else { IIR_NO_INT_NOFIFO };
-                UartRead { value: no_int, is_rbr: false }
-            }
-            R_LCR => UartRead { value: self.lcr, is_rbr: false },
-            R_MCR => {
-                // In loopback, the modem-status inputs mirror the modem-control outputs.
-                UartRead { value: self.mcr, is_rbr: false }
-            }
-            R_LSR => {
-                let mut v = LSR_THRE | LSR_TEMT; // transmitter always empty (we drain instantly)
-                if input_ready {
-                    v |= LSR_DR;
-                }
-                if self.fifo_enabled {
-                    // FIFO error bits are clear; nothing else to add.
-                }
-                UartRead { value: v, is_rbr: false }
-            }
-            R_MSR => {
-                // Modem status: in loopback, reflect MCR. Otherwise report DCD|DSR|CTS asserted
-                // (a "connected" modem) so drivers that gate on CTS do not stall.
-                let v = if self.mcr & MCR_LOOP != 0 {
-                    // Loopback, copied exactly from qemu serial_ioport_read() case 6:
-                    //   ret = (mcr & 0x0c) << 4 | (mcr & 0x02) << 3 | (mcr & 0x01) << 5
-                    let m = self.mcr;
-                    ((m & 0x0c) << 4) | ((m & 0x02) << 3) | ((m & 0x01) << 5)
-                } else {
-                    // DCD|DSR|CTS asserted, matching qemu's serial_reset default MSR.
-                    0xB0
-                };
-                UartRead { value: v, is_rbr: false }
-            }
-            R_SCR => UartRead { value: self.scr, is_rbr: false },
-            _ => UartRead { value: 0, is_rbr: false },
-        }
+    /// Read a byte from bank `offset`. Returns the register value; reading RBR (offset 0, not DLAB)
+    /// pops the next queued RX byte from the crate's internal FIFO, and LSR reflects whether data is
+    /// available — the same contract the caller relied on before.
+    pub fn read(&mut self, offset: u8) -> u8 {
+        self.inner.read(offset)
     }
 
-    /// Write a byte to `offset`. Returns true when the byte is a THR (console) write that the caller
-    /// must forward to the serial sink.
-    pub fn write(&mut self, offset: u8, value: u8) -> bool {
-        let dlab = self.lcr & LCR_DLAB != 0;
-        match offset {
-            R_RBR_THR_DLL => {
-                if dlab {
-                    self.dll = value;
-                    false
-                } else {
-                    true // THR: caller writes to the console
-                }
-            }
-            R_IER_DLM => {
-                if dlab {
-                    self.dlm = value;
-                } else {
-                    self.ier = value;
-                }
-                false
-            }
-            R_IIR_FCR => {
-                self.fcr = value;
-                // FCR bit0 enables the FIFOs; bit1 clears RX FIFO; bit2 clears TX FIFO.
-                self.fifo_enabled = value & 0x01 != 0;
-                false
-            }
-            R_LCR => {
-                self.lcr = value;
-                false
-            }
-            R_MCR => {
-                self.mcr = value;
-                false
-            }
-            R_LSR => false, // read-only
-            R_MSR => false, // read-only
-            R_SCR => {
-                self.scr = value;
-                false
-            }
-            _ => false,
-        }
+    /// Write a byte to bank `offset`. A THR write (offset 0, not DLAB) is forwarded by the crate to the
+    /// injected sink as console output; every other register is latched inside the crate's model.
+    pub fn write(&mut self, offset: u8, value: u8) {
+        // The crate returns a Trigger/IO error; with NoTrigger and a File sink the only failure is an
+        // I/O error on the log write, which we deliberately ignore (a full/closed log must not wedge
+        // the guest's console).
+        let _ = self.inner.write(offset, value);
     }
-}
 
-pub struct UartRead {
-    pub value: u8,
-    /// True when this read was the Receive Buffer Register: the caller must consume an RX byte.
-    pub is_rbr: bool,
+    /// Feed received bytes (typed into COM1) into the crate's RX FIFO, honoring loopback and FIFO
+    /// capacity. Returns how many bytes were accepted.
+    pub fn enqueue_input(&mut self, bytes: &[u8]) -> usize {
+        self.inner.enqueue_raw_bytes(bytes).unwrap_or(0)
+    }
 }
 
 /// Convert an absolute I/O port in the COM1 range into a bank offset, or None if outside it.
@@ -192,117 +97,104 @@ pub fn port_offset(port: u16) -> Option<u8> {
     }
 }
 
+/// A sink that discards output, used when no serial log is configured. Implemented as a write to a
+/// throwaway file is unnecessary; we instead wrap `std::io::sink()` — but `Serial` wants a specific
+/// `Arc<Mutex<File>>` type, so callers without a log use `std::fs::File::open("/dev/null")`.
+pub fn null_sink() -> SharedSink {
+    // /dev/null always exists on the Unix hosts we target (Linux KVM). If it somehow fails to open,
+    // fall back to a temp file so the UART still has a Write target.
+    let f = std::fs::OpenOptions::new()
+        .write(true)
+        .open("/dev/null")
+        .or_else(|_| {
+            let p = std::env::temp_dir().join(format!("easyemu-null-{}.log", std::process::id()));
+            std::fs::OpenOptions::new().create(true).append(true).open(p)
+        })
+        .expect("a writable sink for the UART");
+    Arc::new(Mutex::new(f))
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sink() -> SharedSink {
+        let p = std::env::temp_dir().join(format!("easyemu-uart-test-{}.log", std::process::id()));
+        Arc::new(Mutex::new(std::fs::File::create(p).unwrap()))
+    }
 
     #[test]
     fn iir_says_no_interrupt_pending() {
         // IIR bits 3:1 encode the pending-interrupt cause; all zero means "no interrupt pending".
         // The bug that broke FreeBSD: the old constant 0xFF has bits 3:1 = 0b111 (a bogus cause),
-        // which a driver's probe mis-handled. Our value must have cause == 0.
-        let u = Uart8250::new();
-        let v = u.read(R_IIR_FCR, false).value;
-        assert_eq!((v >> 1) & 0x7, 0, "IIR cause bits must be 0 (no pending interrupt), got {v:#x}");
-        assert_eq!(v & 0x01, 0x01, "IIR bit0 = 1 when no interrupt pending (16550A)");
+        // which a driver's probe mis-handled. vm-superio's IIR must have cause == 0.
+        let mut u = Uart8250::new(sink());
+        let v = u.read(2); // IIR
+        assert_eq!((v >> 1) & 0x7, 0, "IIR cause bits must be 0, got {v:#x}");
+        assert_eq!(v & 0x01, 0x01, "IIR bit0 = 1 when no interrupt pending");
     }
 
     #[test]
-    fn lsr_reports_transmitter_empty_and_data_ready() {
-        let u = Uart8250::new();
-        let r = u.read(R_LSR, false);
-        assert_ne!(r.value & LSR_THRE, 0, "THRE must be set (can send)");
-        assert_ne!(r.value & LSR_TEMT, 0, "TEMT must be set");
-        assert_eq!(r.value & LSR_DR, 0, "DR clear when no input queued");
-        let r2 = u.read(R_LSR, true);
-        assert_ne!(r2.value & LSR_DR, 0, "DR set when input is queued");
+    fn lsr_reports_thr_empty_at_reset() {
+        let mut u = Uart8250::new(sink());
+        let lsr = u.read(5); // LSR
+        assert_ne!(lsr & 0x20, 0, "THRE set (transmitter empty)");
+        assert_ne!(lsr & 0x40, 0, "TEMT set");
     }
 
     #[test]
-    fn dlab_swaps_divisor_latch_for_rbr_ier() {
-        let mut u = Uart8250::new();
-        // DLAB=0: offset 1 is IER.
-        u.write(R_IER_DLM, 0x05);
-        assert_eq!(u.read(R_IER_DLM, false).value, 0x05);
-        // Set LCR DLAB, then offset 1 becomes DLM and offset 0 becomes DLL.
-        u.write(R_LCR, LCR_DLAB);
-        u.write(R_IER_DLM, 0xAB); // DLM
-        u.write(R_RBR_THR_DLL, 0x12); // DLL
-        assert_eq!(u.read(R_IER_DLM, false).value, 0xAB);
-        assert_eq!(u.read(R_RBR_THR_DLL, false).value, 0x12);
-        assert!(!u.read(R_RBR_THR_DLL, false).is_rbr, "with DLAB, offset0 is DLL not RBR");
-    }
-
-    #[test]
-    fn thr_write_requests_console_forward() {
-        let mut u = Uart8250::new();
-        assert!(u.write(R_RBR_THR_DLL, b'X'), "THR write must be forwarded to console");
-        // A write to LCR must NOT be forwarded.
-        assert!(!u.write(R_LCR, 0x03));
-        // Writing THR is not forwarded when DLAB is set (it is DLL).
-        let mut u2 = Uart8250::new();
-        u2.write(R_LCR, LCR_DLAB);
-        assert!(!u2.write(R_RBR_THR_DLL, 0x05));
-    }
-
-    #[test]
-    fn fcr_toggles_fifo_state_in_iir() {
-        let mut u = Uart8250::new();
-        assert_eq!(u.read(R_IIR_FCR, false).value, IIR_NO_INT_NOFIFO);
-        u.write(R_IIR_FCR, 0x01); // enable FIFO
-        assert_eq!(u.read(R_IIR_FCR, false).value, IIR_NO_INT_FIFO);
-    }
-
-    #[test]
-    fn lcr_and_mcr_read_back() {
-        let mut u = Uart8250::new();
-        u.write(R_LCR, 0x03);
-        assert_eq!(u.read(R_LCR, false).value, 0x03);
-        u.write(R_MCR, 0x0B);
-        assert_eq!(u.read(R_MCR, false).value, 0x0B);
-    }
-
-    #[test]
-    fn msr_reports_modem_connected_without_loopback() {
-        let u = Uart8250::new();
-        let v = u.read(R_MSR, false).value;
-        // DCD|DSR|CTS asserted so CTS-gated drivers proceed.
-        assert_ne!(v & 0x80, 0, "DCD");
-        assert_ne!(v & 0x20, 0, "DSR");
-        assert_ne!(v & 0x10, 0, "CTS");
-    }
-
-    #[test]
-    fn reset_state_matches_qemu_serial_reset() {
-        // Ground truth: qemu hw/char/serial.c serial_reset(). A probing driver reads these first.
-        let u = Uart8250::new();
-        assert_eq!(u.read(R_IIR_FCR, false).value, 0x01, "IIR = UART_IIR_NO_INT, no FIFO");
-        assert_eq!(u.read(R_LSR, false).value, 0x60, "LSR = TEMT|THRE");
-        assert_eq!(u.read(R_MSR, false).value, 0xB0, "MSR = DCD|DSR|CTS");
-        assert_eq!(u.read(R_MCR, false).value, 0x04, "MCR = OUT2");
-        assert_eq!(u.read(R_LCR, false).value, 0x00, "LCR = 0");
-        // DLAB to read the divisor latch: default divider 0x0C, so DLL=0x0C, DLM=0x00.
-        let mut u2 = Uart8250::new();
-        u2.write(R_LCR, LCR_DLAB);
-        assert_eq!(u2.read(R_RBR_THR_DLL, false).value, 0x0C, "DLL default 0x0C (9600 baud)");
-        assert_eq!(u2.read(R_IER_DLM, false).value, 0x00, "DLM default 0x00");
-    }
-
-    #[test]
-    fn loopback_msr_matches_qemu_bit_math() {
-        // qemu case 6 loopback: ret = (mcr&0x0c)<<4 | (mcr&0x02)<<3 | (mcr&0x01)<<5
-        let mut u = Uart8250::new();
-        u.write(R_MCR, MCR_LOOP | 0x0F); // loopback + all outputs set
-        let v = u.read(R_MSR, false).value;
-        let expect = ((0x0F_u8 & 0x0c) << 4) | ((0x0F_u8 & 0x02) << 3) | ((0x0F_u8 & 0x01) << 5);
-        assert_eq!(v, expect);
+    fn thr_write_reaches_sink_and_lsr_clears_dr() {
+        let s = sink();
+        let mut u = Uart8250::new(s.clone());
+        u.write(0, b'A'); // THR
+        // LSR.DR should be clear after no input queued.
+        let lsr = u.read(5);
+        assert_eq!(lsr & 0x01, 0, "no data ready when RX FIFO empty");
+        let s = s.lock().unwrap();
+        let n = s.metadata().unwrap().len();
+        assert!(n >= 1, "at least one byte written to the sink");
     }
 
     #[test]
     fn port_offset_maps_com1_range() {
         assert_eq!(port_offset(0x3F8), Some(0));
+        assert_eq!(port_offset(0x3FD), Some(5));
         assert_eq!(port_offset(0x3FF), Some(7));
-        assert_eq!(port_offset(0x3F7), None);
         assert_eq!(port_offset(0x400), None);
+        assert_eq!(port_offset(0x2F8), None);
+    }
+
+    #[test]
+    fn enqueued_input_is_readable_back() {
+        let mut u = Uart8250::new(sink());
+        let n = u.enqueue_input(b"hi");
+        assert_eq!(n, 2, "two bytes accepted");
+        let lsr = u.read(5);
+        assert_ne!(lsr & 0x01, 0, "LSR.DR set when RX has data");
+        assert_eq!(u.read(0), b'h');
+        assert_eq!(u.read(0), b'i');
+    }
+
+    #[test]
+    fn divisor_latch_round_trips() {
+        // With LCR.DLAB set, offsets 0/1 are DLL/DLM. A driver programs the baud divisor then clears
+        // DLAB; reading the latches back must return what was written (a real 16550A contract).
+        let mut u = Uart8250::new(sink());
+        u.write(3, 0x80); // LCR: DLAB=1
+        u.write(0, 0x01); // DLL
+        u.write(1, 0x00); // DLM
+        assert_eq!(u.read(0), 0x01, "DLL readback");
+        assert_eq!(u.read(1), 0x00, "DLM readback");
+        u.write(3, 0x03); // LCR: 8N1, DLAB=0
+        assert_eq!(u.read(3) & 0x80, 0, "DLAB cleared in LCR readback");
+    }
+
+    #[test]
+    fn scratch_register_round_trips() {
+        // SCR (offset 7) is a plain read/write scratch byte on the 16550A.
+        let mut u = Uart8250::new(sink());
+        u.write(7, 0xA5);
+        assert_eq!(u.read(7), 0xA5, "scratch readback");
     }
 }

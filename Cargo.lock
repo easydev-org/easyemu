@@ -79,6 +79,7 @@ dependencies = [
  "tracing",
  "virtio-queue",
  "vm-memory",
+ "vm-superio",
  "vmm-sys-util",
 ]
 
@@ -471,6 +472,12 @@ dependencies = [
  "thiserror",
  "winapi",
 ]
+
+[[package]]
+name = "vm-superio"
+version = "0.8.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "503041e3dca68fbd5425c04e4c2ad63c57a31da5b6eb13aaafbcaaf2b9cdc74f"
 
 [[package]]
 name = "vmm-sys-util"

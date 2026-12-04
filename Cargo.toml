@@ -28,3 +28,5 @@ linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
 acpi_tables = "0.2"
 virtio-queue = "0.18"
 vmm-sys-util = "0.15"
+# Legacy device emulation (16550A UART). rust-vmm.
+vm-superio = "0.8"
