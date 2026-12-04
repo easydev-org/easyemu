@@ -208,6 +208,9 @@ pub struct MicroVm {
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
     virtio_msi_latch: [bool; 3],
+    /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
+    /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
+    virtio_irq_base: u32,
     serial: Option<uart8250::SharedSink>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -441,6 +444,17 @@ impl MicroVm {
         };
         unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
 
+        // = IRQ TOPOLOGY / ACPI MODE (matches qemu hw/i386/microvm.c) ======================
+        // With ioapic2 (ACPI-on) virtio-mmio IRQs are on GSIs 24..47; WITHOUT ioapic2 (acpi=off — the
+        // layout the Firecracker/MICROVM guest kernels are built for) they stay on virtio_irq_base = 5,
+        // and qemu auto-appends "virtio_mmio.device=512@0x..:irq" per transport to the cmdline.
+        // EASYEMU_ACPI=0 selects acpi=off; ACPI on (default) uses ioapic2/GSI24+.
+        let acpi_off = std::env::var("EASYEMU_ACPI").ok().as_deref() == Some("0");
+        let virtio_irq_base: u32 = if acpi_off { 5 } else { VIRTIO_IRQ_BASE };
+        let blk_gsi = virtio_irq_base;
+        let net_gsi = virtio_irq_base + 1;
+        let gpu_gsi = virtio_irq_base + 2;
+
         // 1. DETECT THE KERNEL FORMAT AND LOAD IT ============================================
         // Linux publishes a bzImage (MZ header) entered per the 64-bit Linux boot protocol. NetBSD and
         // FreeBSD publish an ELF kernel with a PVH note (XEN_ELFNOTE_PHYS32_ENTRY) entered per the PVH
@@ -530,10 +544,10 @@ impl MicroVm {
         if let Some(d) = config.disks.first() {
             let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            blk = Some(VirtioBlkMmio::new(file, VIRTIO_GSI)
+            blk = Some(VirtioBlkMmio::new(file, blk_gsi)
                 .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?);
             mmio_devs.push(acpi::MmioDev {
-                uid: 0, addr: VIRTIO_MMIO_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_GSI,
+                uid: 0, addr: VIRTIO_MMIO_ADDR, len: VIRTIO_MMIO_LEN, gsi: blk_gsi,
             });
         }
         // = PCI host bridge (q35 prerequisite) ============================================
@@ -564,16 +578,16 @@ impl MicroVm {
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
         if config.display.is_some() {
-            gpu_dev = Some(VirtioGpuMmio::new(VIRTIO_GPU_GSI));
+            gpu_dev = Some(VirtioGpuMmio::new(gpu_gsi));
             mmio_devs.push(acpi::MmioDev {
-                uid: 2, addr: VIRTIO_GPU_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_GPU_GSI,
+                uid: 2, addr: VIRTIO_GPU_ADDR, len: VIRTIO_MMIO_LEN, gsi: gpu_gsi,
             });
         }
         let mut net: Option<VirtioNetMmio> = None;
         if config.net.is_some() {
-            net = Some(VirtioNetMmio::new(VIRTIO_NET_GSI));
+            net = Some(VirtioNetMmio::new(net_gsi));
             mmio_devs.push(acpi::MmioDev {
-                uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: VIRTIO_NET_GSI,
+                uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: net_gsi,
             });
         }
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
@@ -593,7 +607,29 @@ impl MicroVm {
         }
 
         // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
-        let cmdline = config.cmdline.clone().unwrap_or_default();
+        let cmdline = {
+            let base = config.cmdline.clone().unwrap_or_default();
+            if acpi_off {
+                // qemu microvm_fix_kernel_cmdline: append a virtio_mmio.device hint per attached
+                // transport so an acpi=off guest (Linux/FreeBSD/NetBSD Firecracker configs) discovers
+                // the devices without ACPI. Layout: base+i*512, IRQ = virtio_irq_base + i.
+                let mut c = base;
+                for (i, present) in [(0u32, !mmio_devs.is_empty() && config.disks.first().is_some()),
+                                     (1u32, net.is_some()),
+                                     (2u32, gpu_dev.is_some())] {
+                    if present {
+                        c.push_str(&format!(
+                            " virtio_mmio.device=512@0x{:x}:{}",
+                            VIRTIO_MMIO_BASE + (i as u64) * VIRTIO_MMIO_LEN,
+                            virtio_irq_base + i,
+                        ));
+                    }
+                }
+                c
+            } else {
+                base
+            }
+        };
         let entry_rip = match kernel_format {
             // create() (the microvm constructor) never produces Uefi; that is create_pc().
             KernelFormat::Uefi => unreachable!("microvm constructor produced Uefi format"),
@@ -725,7 +761,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base, serial, blk, net, gpu: gpu_dev, display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
     }
@@ -875,7 +911,7 @@ impl MicroVm {
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -985,7 +1021,7 @@ impl MicroVm {
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 3], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1393,23 +1429,26 @@ impl MicroVm {
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 });
             }
-            // virtio completion on its GSI. NOTE: microvm virtio now lives on GSI 24+ (IOAPIC2) and is
-            // delivered via KVM_SIGNAL_MSI (drive_irq_lines), not irqfd — KVM's in-kernel irqchip has no
-            // route for GSI >= 24, so registering an irqfd there would fail. Only register when the GSI
-            // is within IOAPIC0's range (GSI < 24).
-            if VIRTIO_GSI < 24 {
-                if let Some(vfd) = mk(VIRTIO_GSI) {
+            // virtio completion on its GSI. In the acpi=off layout virtio sits on GSI 5..7 (within
+            // in-kernel IOAPIC0) and uses irqfd; in the ACPI/ioapic2 layout it is on GSI 24+ and is
+            // delivered via KVM_SIGNAL_MSI (drive_irq_lines) instead. Only register an irqfd when the
+            // GSI is within IOAPIC0's range (GSI < 24).
+            let blk_gsi = self.virtio_irq_base;
+            let net_gsi = self.virtio_irq_base + 1;
+            let gpu_gsi = self.virtio_irq_base + 2;
+            if blk_gsi < 24 {
+                if let Some(vfd) = mk(blk_gsi) {
                     self.blk_irqfd = Some(vfd);
                 }
             }
             // virtio-net completion on its own GSI (only when a NIC is configured).
-            if self.net.is_some() && VIRTIO_NET_GSI < 24 {
-                if let Some(vfd) = mk(VIRTIO_NET_GSI) {
+            if self.net.is_some() && net_gsi < 24 {
+                if let Some(vfd) = mk(net_gsi) {
                     self.net_irqfd = Some(vfd);
                 }
             }
-            if self.gpu.is_some() && VIRTIO_GPU_GSI < 24 {
-                if let Some(vfd) = mk(VIRTIO_GPU_GSI) {
+            if self.gpu.is_some() && gpu_gsi < 24 {
+                if let Some(vfd) = mk(gpu_gsi) {
                     self.gpu_irqfd = Some(vfd);
                 }
             }
@@ -2340,39 +2379,67 @@ impl MicroVm {
                 }
             }
         }
-        // microvm: virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel irqchip can't route
-        // those, so translate the device's level assert into an MSI via the guest-programmed IOAPIC2 RTE
-        // and inject with KVM_SIGNAL_MSI. Level semantics: inject once per 0->1 edge; the guest acks by
-        // reading ISR (deassert), which clears the latch so the next assert fires again.
-        if self.blk.is_some() {
-            let devs: [(usize, u32, bool, bool); 3] = [
-                (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                    self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                (1, VIRTIO_NET_GSI, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
-                    self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
-                (2, VIRTIO_GPU_GSI, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
-                    self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
-            ];
-            // Clear the deassert flags (take) on the actual devices.
-            if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
-            if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
-            if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
-            for (i, gsi, pending, deassert) in devs {
-                if deassert { self.virtio_msi_latch[i] = false; }
-                if pending && !deassert && !self.virtio_msi_latch[i] {
-                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(gsi, true) {
-                        let msi = kvm_bindings::kvm_msi {
-                            address_lo: (addr & 0xffff_ffff) as u32,
-                            address_hi: (addr >> 32) as u32,
-                            data,
-                            flags: 0, devid: 0, pad: [0; 12],
-                        };
-                        let _ = self.vm.signal_msi(msi);
-                        self.virtio_msi_latch[i] = true;
+        // microvm + ioapic2 (ACPI-on): virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel
+        // irqchip can't route those, so translate the device's level assert into an MSI via the
+        // guest-programmed IOAPIC2 RTE and inject with KVM_SIGNAL_MSI.
+        if self.virtio_irq_base >= 24 {
+            if self.blk.is_some() {
+                let devs: [(usize, u32, bool, bool); 3] = [
+                    (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
+                    (1, VIRTIO_NET_GSI, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
+                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
+                    (2, VIRTIO_GPU_GSI, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
+                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
+                ];
+                if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
+                if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
+                if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
+                for (i, gsi, pending, deassert) in devs {
+                    if deassert { self.virtio_msi_latch[i] = false; }
+                    if pending && !deassert && !self.virtio_msi_latch[i] {
+                        if let Some((addr, data)) = self.ioapic2.msi_for_gsi(gsi, true) {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: (addr & 0xffff_ffff) as u32,
+                                address_hi: (addr >> 32) as u32,
+                                data,
+                                flags: 0, devid: 0, pad: [0; 12],
+                            };
+                            let _ = self.vm.signal_msi(msi);
+                            self.virtio_msi_latch[i] = true;
+                        }
                     }
                 }
+                return;
             }
-            return;
+        } else {
+            // acpi=off layout: virtio on GSI 5..7 (in-kernel IOAPIC0). Drive each level line via
+            // KVM_IRQ_LINE; the guest's IOAPIC0 RTE (programmed from the MP table routing) picks it up.
+            let blk = self.blk.as_mut();
+            if let Some(b) = blk {
+                if std::mem::take(&mut b.deassert) {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base, false);
+                } else if b.irq_pending {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base, true);
+                }
+            }
+            if let Some(net) = self.net.as_mut() {
+                if std::mem::take(&mut net.deassert) {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 1, false);
+                } else if net.irq_pending {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 1, true);
+                }
+            }
+            if let Some(gpu) = self.gpu.as_mut() {
+                if std::mem::take(&mut gpu.core.deassert) {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 2, false);
+                } else if gpu.core.irq_pending {
+                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 2, true);
+                }
+            }
+            if self.blk.is_some() {
+                return;
+            }
         }
         if let Some(net) = self.net.as_mut() {
             if std::mem::take(&mut net.deassert) {
