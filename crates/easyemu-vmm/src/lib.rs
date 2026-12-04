@@ -359,11 +359,15 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
     // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
     // (the userspace IOAPIC would service GSIs 0-23 instead).
     if std::env::var("EASYEMU_SPLIT").is_err() {
-        const PIC_MASTER: u32 = 0; const PIC_SLAVE: u32 = 1; const IOAPIC: u32 = 2;
+        const IOAPIC: u32 = 2;
         let mut routes: Vec<(u32,u32,u32)> = Vec::new();
-        for i in 0..8u32 { if i != 2 { routes.push((i, PIC_MASTER, i)); } }
-        for i in 8..16u32 { routes.push((i, PIC_SLAVE, i - 8)); }
-        for i in 0..24u32 { if i == 0 { routes.push((i, IOAPIC, 2)); } else if i != 2 { routes.push((i, IOAPIC, i)); } }
+        // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
+        // IRQ0 timer to via the MADT ISO override (IRQ0->GSI2). The previous version skipped GSI2
+        // (`i != 2`) and added GSI0 twice (PIC + IOAPIC) — a malformed table that left the guest's
+        // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
+        // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
+        // routes are needed here (no separate PIC pin routes for the same GSI).
+        for i in 0..24u32 { routes.push((i, IOAPIC, i)); }
         let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
         for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
             slot.gsi = gsi;

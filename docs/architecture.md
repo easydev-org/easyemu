@@ -742,3 +742,16 @@ halted vCPU 的 LAPIC 一次性/TSC-deadline 定时器唤醒**,疑似与**嵌套
 boot-state)均已对齐并无回归(102 测试、Arch 到登录)。debian-appliance/FreeBSD-rc/NetBSD-init 仍停在
 userspace 首批 fork 之后;剩下的差异**无法从 userspace 观测或配置**,需 KVM 内核侧(apic/hrtimer 路径)插桩,
 或逐 ioctl 二进制对照 KVM_RUN 期间的 IRQ 注入时序。这是本会话能达到的最远、最诚实的边界。
+
+### 真实 bug 修复:GSI2 无路由
+旧 GSI routing 表:GSI0-15 重复(PIC+IOAPIC),且 **GSI2 被显式跳过**(`i != 2`)。而客机按 MADT 的
+IRQ0->GSI2 override 把定时器放 GSI2 → GSI2 **没有任何路由**,8254/PIT 的 tick 无法到达客机。
+已修正为 GSI 0..23 全部映射到 IOAPIC pin i(现代 x2APIC 客机自己编 IOAPIC,只需 IOAPIC 路由)。
+(注:debian-appliance 客机用 LAPIC tsc-deadline 非 PIT,故此修复不改变它的 stall;但对 PIT/legacy 客机必要且正确。)
+
+### wchan 探针(新增证据)
+- easyemu vCPU 线程:`wchan=kvm_vcpu_block`(标准 HLT 阻塞);另有 tick/rx 线程 `hrtimer_nanosleep`。
+- qemu vCPU 线程:**同样 `wchan=kvm_vcpu_block`**;qemu 另有主线程在 `do_poll`(事件循环)。
+- 关键:stall 后客机仍以 ~0.4Hz 醒来做 virtio I/O(journald)— **定时器在工作**(journald 的 timerfd 能唤醒)。
+  故"LAPIC 定时器完全不投递"的假设错误;PID1 是阻塞在**非定时器等待**(futex/子进程),子进程 fork 后卡住。
+- 无 CAP_SYS_ADMIN,无法挂 tracefs → 无法用 KVM tracepoint;`/proc/<tid>/stack` 也被拒。
