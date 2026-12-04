@@ -806,16 +806,39 @@ KVM 定时器"判断,本质是这个 **IRQ 位掩码写错**导致的 ttyS0 故�
 根因是同一个:DSDT COM1 的 IRQ 描述符把 IRQ 号当位掩码写(4→IRQ2 级联),ttyS0 起不来 → serial-getty/
 sysinit 阻塞。改成 IRQ4 后三 OS 的串口 getty 全部正常,block 全解。
 
-### virtio-input(mmio)键鼠 + VNC 输入转发(本轮实现,B 方案)
+### virtio-input(mmio)键鼠 + VNC 输入转发(已完成,端到端验证通过)
 microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输无关,走 virtio-mmio 即可(非 PC 专属)。
-本轮实现(VMM 侧完整,环境变量 `EASYEMU_INPUT=1` + 有 display 时启用):
+环境变量 `EASYEMU_INPUT=1` + 有 display 时启用。
 - 新模块 `virtio_input.rs`:标准 virtio-input 设备(MMIO transport, device_id 18),键盘 + tablet 两种;
   事件队列为只读事件队列(客机投空 buffer,设备仅在**有事件时**填充并 post used;空 buffer 保持 pending,
   用自管 `last_avail` 游标,不能用 drain 一次性消费)。
-- config space 正确实现 `virtio_input_config`(select/subsel 写、ID_NAME/SERIAL、EV_BITS/ABS_BITS/KEY_BITS 位图)。
 - 两个输入设备占 virtio-mmio slot 3/4,GSI = virtio_irq_base+3/+4,进 ACPI DSDT(LNRO0005 uid 3/4)。
 - VNC:`vnc::spawn_with_input` 把 RFB KeyEvent/PointerEvent 翻译成 Linux input 事件(X11 keysym→keycode;
-  绝对坐标→ABS_X/ABS_Y 0..32767;button1)。共享队列由 run loop 的 drive_irq_lines 排入设备并触发 GSI。
-- 验证:默认(不带 input)桌面照常到 login;`EASYEMU_INPUT=1` 也能到 login,且 VNC 发键鼠事件时 VMM 不崩。
-- **唯一前置**:客机内核需 `CONFIG_VIRTIO_INPUT=y`(当前三个内核均未开,`virtio_input` 符号=0)——需在内核
-  构建环境(`linux-appliance.config` 加该选项)重编 `microvm-bzImage`,换上后键鼠即生效。VMM 侧已就绪。
+  绝对坐标→ABS_X/ABS_Y 0..32767;button 只报状态变化)。共享队列由 run loop 的 drive_irq_lines 排入设备并触发 GSI。
+
+**四个决定性根因(均为实测定位并修复,不是猜):**
+1. **config space 完全写错**:驱动用 `EV_BITS` + `subsel=EV_*` 询问每种事件类型的 code 位图,用
+   `ABS_INFO` + `subsel=ABS_*` 询问每个轴的 absinfo。原先用固定类型位图回答 EV_BITS,还臆造了
+   KEY_BITS/REL_BITS/ABS_BITS 选择子 → Xorg 报 `min == max on ABS_X` / `kernel axis range too extreme`。
+   现:EV_BITS(subsel) 返回该类型 code 位图;ABS_INFO 返回 `{min=0,max=0x7fff,fuzz,flat,res}`;ID_DEVIDS 为 8 字节结构。
+2. **tablet 声明了全部 0xff 键**:其中含 BTN_TOOL_PEN → libinput 误判为**手写笔平板**并以
+   `missing tablet capabilities: resolution` 拒绝。现指针只声明 qemu virtio-tablet 那组按键
+   (LEFT/RIGHT/MIDDLE/GEAR_UP/DOWN/SIDE/EXTRA/TOUCH),键盘仍声明全部键;并去掉 INPUT_PROP_DIRECT(qemu 不设 prop 位)。
+3. **两个 virtqueue**:virtio-input 有 events(0)+status(1)。原先共用一个 Ring,驱动配置 queue 1 时把
+   queue 0 的描述符/QueueReady 清掉 → 永远收不到事件。现所有队列寄存器写仅当 `queue_sel==0` 生效,
+   QueueNotify 只在写入值(**被通知的队列号**)==0 时 flush。
+4. **IRQ 投递 + 唤醒**:GSI>=24(ACPI-on)要走 guest 编程的 IOAPIC2 RTE 以 MSI 注入(像 blk/net/gpu),
+   KVM_IRQ_LINE 无法路由;且空闲桌面 vCPU 停在 KVM_RUN(HLT),run loop 不会 drain VNC 队列 →
+   加 SIGUSR1 唤醒 BSP(KVM_RUN 返回 EINTR,现在一律 `continue` 去 drive irqs)。
+
+**端到端验证(实测):**
+- 客机内核已加 `CONFIG_INPUT=y CONFIG_INPUT_EVDEV=y CONFIG_VIRTIO_INPUT=y`(见 sd-microvm `.github/kernel.py`),
+  本地重编 7.3.7 `microvm-bzImage`。
+- `EASYEMU_INPUT=1` 启动 i3 桌面:`input: easyemu-keyboard as .../input0`、`easyemu-tablet as .../input1`,
+  **libinput/Xorg 零报错**;不带 INPUT 时无输入设备(无回归)。
+- VNC 发 `abc`+点击 → 客机 `/dev/input/event0` 收到 `EV_KEY 30/31/32` 按下+抬起,`event1` 收到
+  `EV_ABS ABS_X=16399 ABS_Y=16404`、`BTN_LEFT` 按下+抬起。
+- 点击不同窗口 → i3 焦点切换(两次截图差异 22160 像素,焦点窗口高亮变化),VNC 鼠标真实驱动 guest X。
+- **keymap 修正**:Linux 键码是 QWERTY 硬件顺序**非线性**(a=30,b=48,c=46,…,z=44;原先用
+  `30+(c-'a')` 会把 a 以外的字母全打错)。改成显式表;实测 VNC 输入 `hello` → KEY 35/18/38/38/24 正确。
+  另补 Super/Meta(0xffeb/0xffec→KEY_LEFTMETA/RIGHTMETA)与 F1–F12,桌面窗口管理器可用。

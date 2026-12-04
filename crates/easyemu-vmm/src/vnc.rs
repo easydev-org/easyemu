@@ -194,11 +194,20 @@ fn send_framebuffer(s: &mut TcpStream, fb: &SharedFb) -> std::io::Result<()> {
 /// Map an X11 keysym (from an RFB KeyEvent) to a Linux input keycode (input-event-codes.h). Covers
 /// printable US ASCII and the common control/arrow keys — enough for a usable desktop.
 fn keysym_to_keycode(keysym: u32) -> Option<u16> {
-    // Printable ASCII: keysym == ASCII code maps to KEY_* following the US layout.
+    // = LINUX KEY CODES ARE QWERTY HARDWARE ORDER, NOT ALPHABETICAL ====
+    // The letter keycodes are NOT sequential: a=30,b=48,c=46,...,z=44 (the historical AT scancode
+    // assignment). Assuming 30+(c-'a') scrambles every letter past 'a'. Use an explicit table.
     let code = match keysym {
-        // letters (lowercase keysyms) -> KEY_A..KEY_Z = 30..50
-        0x61..=0x7a => 30 + (keysym - 0x61) as u16,
-        // digits 1..9,0 -> KEY_1..KEY_0 = 2..11
+        0x61 => 30, 0x62 => 48, 0x63 => 46, 0x64 => 32, 0x65 => 18, 0x66 => 33, 0x67 => 34,
+        0x68 => 35, 0x69 => 23, 0x6a => 36, 0x6b => 37, 0x6c => 38, 0x6d => 50, 0x6e => 49,
+        0x6f => 24, 0x70 => 25, 0x71 => 16, 0x72 => 19, 0x73 => 31, 0x74 => 20, 0x75 => 22,
+        0x76 => 47, 0x77 => 17, 0x78 => 45, 0x79 => 21, 0x7a => 44,
+        // uppercase keysyms arrive only if the client sends them; map to the same physical key.
+        0x41 => 30, 0x42 => 48, 0x43 => 46, 0x44 => 32, 0x45 => 18, 0x46 => 33, 0x47 => 34,
+        0x48 => 35, 0x49 => 23, 0x4a => 36, 0x4b => 37, 0x4c => 38, 0x4d => 50, 0x4e => 49,
+        0x4f => 24, 0x50 => 25, 0x51 => 16, 0x52 => 19, 0x53 => 31, 0x54 => 20, 0x55 => 22,
+        0x56 => 47, 0x57 => 17, 0x58 => 45, 0x59 => 21, 0x5a => 44,
+        // digits 1..9,0 -> KEY_1..KEY_0 = 2..11 (these ARE sequential)
         0x31..=0x39 => 2 + (keysym - 0x31) as u16,
         0x30 => 11,
         // punctuation (US layout)
@@ -226,6 +235,15 @@ fn keysym_to_keycode(keysym: u32) -> Option<u16> {
         0xffe9 => 56, // Alt_L
         0xffea => 100,// Alt_R
         0xffe5 => 58, // Caps_Lock
+        // Super/Meta (window-manager modifier on almost every Linux desktop). RFB sends Super_L as
+        // the "Super_L" keysym; map it to KEY_LEFTMETA. i3/sway/GNOME keybindings are Super-based.
+        0xffeb => 125, // Super_L -> KEY_LEFTMETA
+        0xffec => 126, // Super_R -> KEY_RIGHTMETA
+        0xffe7 => 125, // Meta_L (some clients use this)
+        0xffe8 => 126, // Meta_R
+        // Function keys F1..F12 -> KEY_F1(59)..KEY_F10(68), F11(87), F12(88)
+        0xffbe => 59, 0xffbf => 60, 0xffc0 => 61, 0xffc1 => 62, 0xffc2 => 63, 0xffc3 => 64,
+        0xffc4 => 65, 0xffc5 => 66, 0xffc6 => 67, 0xffc7 => 68, 0xffc8 => 87, 0xffc9 => 88,
         // arrows (keypad-style cursor keys)
         0xff51 => 105, // Left
         0xff52 => 103, // Up
@@ -239,4 +257,34 @@ fn keysym_to_keycode(keysym: u32) -> Option<u16> {
         _ => return None,
     };
     Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::keysym_to_keycode;
+
+    #[test]
+    fn maps_letters_digits_and_modifiers() {
+        assert_eq!(keysym_to_keycode(0x61), Some(30)); // a -> KEY_A
+        assert_eq!(keysym_to_keycode(0x7a), Some(44)); // z -> KEY_Z
+        assert_eq!(keysym_to_keycode(0x62), Some(48)); // b -> KEY_B (not 31!)
+        assert_eq!(keysym_to_keycode(0x31), Some(2));  // 1 -> KEY_1
+        assert_eq!(keysym_to_keycode(0x30), Some(11)); // 0 -> KEY_0
+        assert_eq!(keysym_to_keycode(0xffe1), Some(42)); // Shift_L
+        assert_eq!(keysym_to_keycode(0xffe3), Some(29)); // Control_L
+    }
+
+    #[test]
+    fn maps_super_and_function_keys_for_desktop_wm() {
+        // Super is the WM modifier on i3/sway/GNOME; without it no window action is possible.
+        assert_eq!(keysym_to_keycode(0xffeb), Some(125)); // Super_L -> KEY_LEFTMETA
+        assert_eq!(keysym_to_keycode(0xffec), Some(126)); // Super_R -> KEY_RIGHTMETA
+        assert_eq!(keysym_to_keycode(0xffbe), Some(59));  // F1
+        assert_eq!(keysym_to_keycode(0xffc9), Some(88));  // F12
+    }
+
+    #[test]
+    fn unknown_keysym_is_none() {
+        assert_eq!(keysym_to_keycode(0x0100_0000), None);
+    }
 }
