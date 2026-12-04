@@ -37,6 +37,8 @@ pub struct VmControl {
     pub running: Arc<AtomicBool>,
     pub started: std::time::SystemTime,
     pub vnc: Option<String>,
+    /// Guest RAM (host_base, len) so the daemon can snapshot it. None if unavailable.
+    pub ram: Option<(usize, u64)>,
 }
 
 /// The daemon: VM control + its bound HTTP address.
@@ -191,6 +193,48 @@ fn dispatch(ctl: &Arc<VmControl>, req: &serde_json::Value) -> String {
             ok("")
         }
         "agent" | "qga" => agent_cmd(ctl, req),
+        "pause" => { easyemu_vmm::pause_vm(); ok("") }
+        "resume" => { easyemu_vmm::resume_vm(); ok("") }
+        "restore" => {
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/easyemu.snap");
+            let Some((host, len)) = ctl.ram.clone() else { return err("no RAM region to restore"); };
+            easyemu_vmm::pause_vm();
+            easyemu_vmm::snapshot::request_load(path, (host, len));
+            let mut waited = 0;
+            loop {
+                if let Some(r) = easyemu_vmm::snapshot::take_result() {
+                    easyemu_vmm::resume_vm();
+                    return match r {
+                        Ok(()) => ok(",\"restored\":true"),
+                        Err(e) => err(&format!("restore: {e}")),
+                    };
+                }
+                if waited >= 10000 { easyemu_vmm::resume_vm(); return err("restore timed out"); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                waited += 10;
+            }
+        }
+        "snapshot" => {
+            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/easyemu.snap");
+            let Some((host, len)) = ctl.ram.clone() else { return err("no RAM region to snapshot"); };
+            // Pause so the run loop leaves KVM_RUN; it then services request_save on its own thread
+            // (which owns the vcpu). Poll for the result, then resume.
+            easyemu_vmm::pause_vm();
+            easyemu_vmm::snapshot::request_save(path, (host, len));
+            let mut waited = 0;
+            loop {
+                if let Some(r) = easyemu_vmm::snapshot::take_result() {
+                    easyemu_vmm::resume_vm();
+                    return match r {
+                        Ok(()) => ok(&format!(",\"snapshot\":{}", json_str(path))),
+                        Err(e) => err(&format!("snapshot: {e}")),
+                    };
+                }
+                if waited >= 10000 { easyemu_vmm::resume_vm(); return err("snapshot timed out"); }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                waited += 10;
+            }
+        }
         "balloon" => {
             // We can't reach into the running MicroVm from here (it's owned by the run thread), so this
             // is a no-op acknowledgement unless a channel is wired. Report not-supported for now.

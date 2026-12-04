@@ -44,6 +44,7 @@ pub mod virtio_net;
 pub mod tap;
 pub mod bus;
 pub mod multiboot;
+pub mod snapshot;
 pub mod metrics;
 pub mod virtio_balloon;
 pub mod share;
@@ -151,6 +152,10 @@ static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Set by `pause_vm()`; the run loop stops entering KVM_RUN and spin-holds (sleeping) until cleared.
+/// Snapshot, and the daemon's pause, use this: the vCPU must be OUTSIDE KVM_RUN so its full state can be
+/// read/restored consistently.
+static PAUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Parse a `xx:xx:xx:xx:xx:xx` MAC string. Returns None on bad shape/non-hex.
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
@@ -1487,6 +1492,15 @@ impl MicroVm {
     /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
     pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> { self.display_fb.clone() }
 
+    /// The contiguous guest-RAM mapping as `(host_base, len)` — what `snapshot::save`/`load` need.
+    /// `host_base` is 0 if the address is unavailable.
+    pub fn ram_region(&self) -> (usize, u64) {
+        // Guest phys 0 maps to the start of the single memory region, whose host address we read.
+        let host = self.memory.get_host_address(GuestAddress(0)).map(|p| p as usize).unwrap_or(0);
+        let len = self.memory.last_addr().0.saturating_add(1);
+        (host, len)
+    }
+
     /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
     /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
     /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
@@ -2016,6 +2030,15 @@ impl MicroVm {
             if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
                 tracing::info!("shutdown requested (SIGTERM/SIGINT); stopping VM cleanly");
                 return Ok(());
+            }
+            // PAUSE: hold here (OUTSIDE KVM_RUN) so the full vCPU state is stable and readable. The
+            // state setter for `PAUSED_BY` is written by pause_vm(); we simply spin-sleep until resumed.
+            while PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
+                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
+                // Service a pending snapshot op HERE: this thread owns `vcpu`, and we are outside
+                // KVM_RUN, so its full state is stable for KVM_GET_*/SET_*.
+                snapshot::service(&vcpu);
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
             self.drive_irq_lines();
             if tracing::enabled!(tracing::Level::DEBUG) {
@@ -3104,8 +3127,31 @@ pub fn request_stop() {
     }
 }
 
+/// Pause the running VM: the run loop stops re-entering KVM_RUN and holds until `resume_vm()`. The
+/// vCPU is kicked out of KVM_RUN (SIGUSR1) so the pause takes effect promptly. Used by snapshot and the
+/// daemon's pause; the caller should poll `is_paused()` (or sleep briefly) before reading vCPU state.
+pub fn pause_vm() {
+    PAUSED.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
+        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+    }
+}
+
+/// Resume after `pause_vm()`.
+pub fn resume_vm() {
+    PAUSED.store(false, std::sync::atomic::Ordering::SeqCst);
+}
+
+/// Whether the VM is currently paused (the run loop is holding outside KVM_RUN).
+pub fn is_paused() -> bool {
+    PAUSED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 pub fn install_signal_handlers() {
     SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
+    PAUSED.store(false, std::sync::atomic::Ordering::SeqCst);
     // SAFETY: `sa` is a zeroed, fully-initialized sigaction for SIGTERM/SIGINT; sigaction reads it for
     // the duration of the call only. The handler is async-signal-safe (atomic store + pthread_kill).
     unsafe {

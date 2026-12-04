@@ -85,6 +85,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // Capture the control handles BEFORE the VM moves to the run thread.
     let input = vm.input_queue();
     let fb = vm.display_fb();
+    let (ram_host, ram_len) = vm.ram_region();
     let vnc = config.display.as_ref().map(|d| d.vnc.clone());
     // Guest agent address: the guest's bridge IP is unknown to us generically; the share/net config
     // points at the host bridge. We expose the agent only if the caller set net + the guest IP is
@@ -99,6 +100,7 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
         running: running.clone(),
         started: std::time::SystemTime::now(),
         vnc: vnc.clone(),
+        ram: if ram_host != 0 { Some((ram_host, ram_len)) } else { None },
     });
 
     // Start the display/share/metrics listeners (so the daemon's screenshot has a framebuffer and the
