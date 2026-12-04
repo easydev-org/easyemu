@@ -17,6 +17,25 @@ serves a `virtio-mmio` block device, synthesizes its own ACPI (RSDP/XSDT/FADT/MA
 and an Intel MP table for the non-ACPI BSD kernels, and presents a fixed **Skylake-Client-v4** CPU
 model with a single-vCPU topology.
 
+## Machine configuration
+
+The machine shape is described entirely in the TOML config — there are no `EASYEMU_*` environment
+variables. See `examples/net-tap.toml` for a complete file. The knobs:
+
+| key | default | meaning |
+|---|---|---|
+| `acpi` | `true` | build ACPI (RSDP/XSDT/FADT/MADT/DSDT); `false` = acpi=off MP-table layout for BSD kernels |
+| `mptable` | `true` | also emit a legacy Intel MP table |
+| `pit` | `true` | in-kernel 8254 PIT (TSC calibration on the in-kernel irqchip) |
+| `irqchip` | `"kernel"` | `"kernel"` (in-kernel PIC/IOAPIC/PIT) or `"split"` (userspace PIC/IOAPIC, qemu microvm default) |
+| `smp` | `false` | bring up secondary vCPUs (APIC INIT/SIPI) |
+| `pci` | `false` | PCIe host bridge (ECAM/MCFG) |
+| `nvme` / `ahci` | `false` | NVMe / SATA controllers (imply `pci = true`) |
+| `input` | `false` | virtio-input keyboard+tablet over virtio-mmio (guest needs `CONFIG_VIRTIO_INPUT`) |
+| `pvh_rbx_bias` | `0` | PVH `%rbx` start_info bias (FreeBSD `0x80000000`, NetBSD `0`) |
+
+`[net]` / `[share]` / `[display]` describe the TAP, host HTTP share and VNC; see `docs/network.md`.
+
 Measured boot depth (this checkout):
 
 | Guest | Kernel format | Reaches |

@@ -118,16 +118,18 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
 
 fn print_usage() {
     println!(
-        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml\n  easyemu agent --host <guest-ip> exec|get|put|health ...\n"
+        "easyemu — a KVM microvm/pc daemon\n\nUSAGE:\n  easyemu run --config machine.toml [--no-boot]\n  easyemu agent --host <guest-ip> exec|get|put|health ...\n"
     );
 }
 
 fn run(args: Vec<String>) -> anyhow::Result<()> {
     let mut config_path: Option<String> = None;
+    let mut no_boot = false;
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config_path = it.next(),
+            "--no-boot" => no_boot = true,
             other => anyhow::bail!("unknown flag {other:?}"),
         }
     }
@@ -152,10 +154,10 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
     };
     tracing::info!("guest created; running until it halts (serial -> {:?})", config.serial_log);
-    if std::env::var("EASYEMU_NO_BOOT").is_ok() {
-        // Diagnostic: hold the fully-built VMM idle without running the vCPU, so its own memory
-        // footprint can be measured with the guest RAM still untouched (lazy mmap). Sleeps forever.
-        tracing::info!("EASYEMU_NO_BOOT: VM built, vCPU not started; idling for footprint measurement");
+    if no_boot {
+        // Hold the fully-built VMM idle without running the vCPU, so its own memory footprint can be
+        // measured with the guest RAM still untouched (lazy mmap). Sleeps forever.
+        tracing::info!("--no-boot: VM built, vCPU not started; idling for footprint measurement");
         loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
     }
     if let Some(disp) = &config.display {

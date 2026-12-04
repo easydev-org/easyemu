@@ -137,7 +137,7 @@ impl IoApic2 {
         let vec = rte.vector();
         if vec == 0 { return None; }
         // Fixed-delivery to the destination LAPIC: MSI address = 0xFEE00000 | (dest << 12).
-        let dest = if std::env::var("EASYEMU_IRQ_PIN_BSP").is_ok() { 0 } else { rte.dest() };
+        let dest = rte.dest();
         let addr = 0xFEE0_0000u64 | ((dest as u64) << 12);
         // Level-triggered RTEs set bit 15 (trigger mode) in lo; we don't model level re-assert here
         // beyond the poll loop's deassert handling, so the data is just the vector.

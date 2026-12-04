@@ -87,6 +87,17 @@ fn default_height() -> u32 {
     768
 }
 
+/// Which interrupt-controller model the machine builds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Irqchip {
+    /// KVM's in-kernel PIC/IOAPIC/PIT (the default).
+    #[default]
+    Kernel,
+    /// KVM_CAP_SPLIT_IRQCHIP: in-kernel LAPIC, userspace PIC/IOAPIC/PIT (qemu's microvm default).
+    Split,
+}
+
 /// The whole machine description.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineConfig {
@@ -95,6 +106,42 @@ pub struct MachineConfig {
     pub memory_mib: u32,
     #[serde(default = "default_vcpus")]
     pub vcpus: u8,
+
+    // --- machine shape (these used to be EASYEMU_* env vars; now config) ------------
+    /// Build ACPI tables (RSDP/XSDT/FADT/MADT/DSDT) and describe devices in the DSDT. Off = the
+    /// acpi=off layout (MP table + virtio on GSI 5.., for BSD/MICROVM kernels). Default true.
+    #[serde(default = "default_true")]
+    pub acpi: bool,
+    /// Emit a legacy Intel MP table (for non-ACPI BSD kernels). Default true (harmless to Linux).
+    #[serde(default = "default_true")]
+    pub mptable: bool,
+    /// Create the in-kernel 8254 PIT (required for TSC calibration on the in-kernel irqchip path).
+    #[serde(default = "default_true")]
+    pub pit: bool,
+    /// Interrupt-controller model. `kernel` (default) or `split`.
+    #[serde(default)]
+    pub irqchip: Irqchip,
+    /// Bring up secondary vCPUs (APIC INIT/SIPI). Default false = 1 active CPU even if vcpus>1.
+    #[serde(default)]
+    pub smp: bool,
+    /// Expose a PCIe host bridge (ECAM/MCFG) — needed by the q35/UEFI devices and virtio-pci.
+    #[serde(default)]
+    pub pci: bool,
+    /// Attach an NVMe controller (implies `pci`). Default false.
+    #[serde(default)]
+    pub nvme: bool,
+    /// Attach an AHCI (SATA) controller (implies `pci`). Default false.
+    #[serde(default)]
+    pub ahci: bool,
+    /// Expose virtio-input keyboard + tablet (over virtio-mmio) fed by the VNC backend. Default false
+    /// because the guest kernel needs CONFIG_VIRTIO_INPUT to bind them.
+    #[serde(default)]
+    pub input: bool,
+    /// PVH boot: bias added to the `%rbx` start_info pointer. FreeBSD's Xen-derived PVH stub reads the
+    /// start_info at `%rbx - 0x80000000` (so it needs 0x80000000); NetBSD's GENPVH stub uses the raw
+    /// physical address (0). Default 0.
+    #[serde(default)]
+    pub pvh_rbx_bias: u64,
 
     // --- microvm: direct boot -------------------------------------------------------
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -138,6 +185,9 @@ pub struct MachineConfig {
     pub serial_in: Option<String>,
 }
 
+fn default_true() -> bool {
+    true
+}
 fn default_memory() -> u32 {
     1536
 }
@@ -177,6 +227,9 @@ impl MachineConfig {
         if self.disks.is_empty() && self.machine == MachineKind::Pc {
             anyhow::bail!("the pc machine needs at least one disk");
         }
+        if (self.nvme || self.ahci) && !self.pci {
+            anyhow::bail!("nvme/ahci attach to the PCI bus; set `pci = true` as well");
+        }
         Ok(())
     }
 
@@ -197,6 +250,8 @@ mod tests {
             machine: MachineKind::Microvm,
             memory_mib: 1536,
             vcpus: 4,
+            acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, pvh_rbx_bias: 0,
             kernel: Some("/k".into()),
             initrd: None,
             cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
@@ -222,6 +277,8 @@ mod tests {
             machine: MachineKind::Pc,
             memory_mib: 2048,
             vcpus: 4,
+            acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, pvh_rbx_bias: 0,
             kernel: None,
             initrd: None,
             cmdline: None,

@@ -77,15 +77,15 @@ impl VirtioPciGpu {
         img[0x30..0x38].copy_from_slice(&q.used.to_le_bytes());
         let o = off as usize;
         for (k, b) in data.iter_mut().enumerate() { *b = img.get(o + k).copied().unwrap_or(0); }
-        if std::env::var("EASYEMU_VGDBG").is_ok() {
-            tracing::info!(off=format!("{:#x}",off), len=data.len(), "VGRD");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(off=format!("{:#x}",off), len=data.len(), "VGRD");
         }
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
-        if std::env::var("EASYEMU_VGDBG").is_ok() {
+        if tracing::enabled!(tracing::Level::DEBUG) {
             let v = data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32);
-            tracing::info!(off=format!("{:#x}",off), val=format!("{:#x}",v), len=data.len(), "VGWR");
+            tracing::debug!(off=format!("{:#x}",off), val=format!("{:#x}",v), len=data.len(), "VGWR");
         }
         let qi = (self.queue_select as usize).min(1);
         // Fields are at their true struct offsets; writes are usually word/dword aligned to them.
@@ -124,8 +124,8 @@ impl PciDevice for VirtioPciGpu {
     fn bars(&self) -> Vec<Bar> { vec![Bar::mem(BAR0_SIZE)] }
 
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
-        if std::env::var("EASYEMU_VGDBG").is_ok() {
-            tracing::info!(off = format!("{:#x}", offset), len = data.len(), "VRD RAW");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(off = format!("{:#x}", offset), len = data.len(), "VRD RAW");
         }
         match offset {
             o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => { self.read_common(o - COMMON_OFF, data); return; }
@@ -155,9 +155,9 @@ impl PciDevice for VirtioPciGpu {
     }
 
     fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
-        if std::env::var("EASYEMU_VGDBG").is_ok() {
+        if tracing::enabled!(tracing::Level::DEBUG) {
             let v = data.iter().rev().fold(0u64,|a,&b|(a<<8)|b as u64);
-            tracing::info!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "VWR RAW");
+            tracing::debug!(off = format!("{:#x}", offset), val = format!("{:#x}", v), len = data.len(), "VWR RAW");
         }
         match offset {
             o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => self.write_common(o - COMMON_OFF, data),

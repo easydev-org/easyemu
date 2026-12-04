@@ -275,8 +275,8 @@ impl GpuCore {
     }
 
     fn process_control(&mut self, mem: &GuestMemoryMmap) {
-        if std::env::var("EASYEMU_GPUDBG").is_ok() {
-            tracing::info!(ready = self.queues[0].ready, num = self.queues[0].num, "gpu ctrl entry");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(ready = self.queues[0].ready, num = self.queues[0].num, "gpu ctrl entry");
         }
         if self.queues[0].num == 0 { return; }
         let mut ring = std::mem::take(&mut self.queues[0]);
@@ -329,8 +329,8 @@ impl GpuCore {
             return None;
         }
         let typ = u32::from_le_bytes(cmd[0..4].try_into().unwrap());
-        if std::env::var("EASYEMU_GPUDBG").is_ok() {
-            tracing::info!(typ = format!("{:#x}", typ), len = cmd.len(), "gpu cmd");
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(typ = format!("{:#x}", typ), len = cmd.len(), "gpu cmd");
         }
         let mut resp = vec![0u8; 24];
         let ok_type: u32 = match typ {

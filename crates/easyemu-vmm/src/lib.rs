@@ -140,9 +140,6 @@ pub enum VmmError {
 
 /// A booted-or-bootable microvm.
 static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-/// Diagnostic: last time a vCPU exit completed (for EASYEMU_STALL watchdog).
-static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static AP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Parse a `xx:xx:xx:xx:xx:xx` MAC string. Returns None on bad shape/non-hex.
@@ -184,7 +181,6 @@ fn wake_bsp() {
         unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
     }
 }
-static VMFD: std::sync::OnceLock<i32> = std::sync::OnceLock::new();
 #[cfg(unix)]
 extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
 
@@ -296,6 +292,10 @@ pub struct MicroVm {
     uart: uart8250::Uart8250,
     /// Number of vCPUs to run (BSP + APs). APs are spawned as bare KVM_RUN threads.
     vcpus: u8,
+    /// Bring up secondary vCPUs (APIC INIT/SIPI). From `machine.smp`.
+    smp: bool,
+    /// PVH `%rbx` start_info bias (FreeBSD 0x80000000, NetBSD 0). From `machine.pvh_rbx_bias`.
+    pvh_rbx_bias: u64,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -335,16 +335,16 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
 /// constructors. MEASURED: the PIT is required (the kernel calibrates TSC against it) and GSI routing
 /// is required (without it IRQFD/IRQ_LINE go nowhere).
-fn setup_irqchip(vm: &kvm_ioctls::VmFd, max_vcpu_id: u64) -> Result<(), VmmError> {
+fn setup_irqchip(vm: &kvm_ioctls::VmFd, max_vcpu_id: u64, cfg: &MachineConfig) -> Result<(), VmmError> {
+    let use_split = cfg.irqchip == easyemu_config::Irqchip::Split;
 // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
 // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
 // and never reaches userspace - it needs a timer to calibrate the TSC.
-if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
+if true {
     // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
     // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
     // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
-    // (our in-kernel-irqchip path freezes at kernel_init_freeable). Gate behind EASYEMU_SPLIT.
-    let use_split = std::env::var("EASYEMU_SPLIT").is_ok();
+    // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
     if use_split {
         // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
         let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
@@ -383,13 +383,11 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
         // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
         // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
         // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-            && std::env::var("EASYEMU_NO_TSD").is_err()
-        {
+        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
             tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
             TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
-            tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available (or disabled via EASYEMU_NO_TSD)");
+            tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
         }
     }
     // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
@@ -398,9 +396,9 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
     {
         let _ = vm.get_clock();
     }
-    // PIT is optional; gate it so we can test with and without. With SPLIT_IRQCHIP the in-kernel PIT
-    // can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
-    if std::env::var("EASYEMU_PIT").ok().as_deref() != Some("0") && std::env::var("EASYEMU_SPLIT").is_err() {
+    // PIT is required on the in-kernel irqchip path (TSC calibration). With SPLIT_IRQCHIP the in-kernel
+    // PIT can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
+    if cfg.pit && !use_split {
         // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
         // during timer setup; without this flag that write becomes a VM exit we must handle,
         // and the timer calibration stalls. Firecracker sets exactly this.
@@ -412,7 +410,7 @@ if std::env::var("EASYEMU_IRQCHIP").ok().as_deref() != Some("0") {
     // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
     // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
     // (the userspace IOAPIC would service GSIs 0-23 instead).
-    if std::env::var("EASYEMU_SPLIT").is_err() {
+    if !use_split {
         const IOAPIC: u32 = 2;
         let mut routes: Vec<(u32,u32,u32)> = Vec::new();
         // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
@@ -500,7 +498,7 @@ impl MicroVm {
             max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
             "KVM caps");
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm, config.vcpus.max(1) as u64)?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0,
             guest_phys_addr: 0,
@@ -514,8 +512,9 @@ impl MicroVm {
         // With ioapic2 (ACPI-on) virtio-mmio IRQs are on GSIs 24..47; WITHOUT ioapic2 (acpi=off — the
         // layout the Firecracker/MICROVM guest kernels are built for) they stay on virtio_irq_base = 5,
         // and qemu auto-appends "virtio_mmio.device=512@0x..:irq" per transport to the cmdline.
-        // EASYEMU_ACPI=0 selects acpi=off; ACPI on (default) uses ioapic2/GSI24+.
-        let acpi_off = std::env::var("EASYEMU_ACPI").ok().as_deref() == Some("0");
+        // `machine.acpi = false` selects the acpi=off layout (MP table + virtio on GSI 5..); ACPI on
+        // (default) uses ioapic2/GSI24+.
+        let acpi_off = !config.acpi;
         let virtio_irq_base: u32 = if acpi_off { 5 } else { VIRTIO_IRQ_BASE };
         let blk_gsi = virtio_irq_base;
         let net_gsi = virtio_irq_base + 1;
@@ -617,10 +616,10 @@ impl MicroVm {
             });
         }
         // = PCI host bridge (q35 prerequisite) ============================================
-        // Enabled by EASYEMU_PCI (or the `pc` machine later). Exposes a modern virtio-pci-blk on bus 0,
-        // dev 2, fn 0, so a guest's PCI core enumerates a real function over legacy 0xCF8/0xCFC.
+        // Enabled by `machine.pci`. Exposes a modern virtio-pci-blk on bus 0, dev 2, fn 0, so a guest's
+        // PCI core enumerates a real function over legacy 0xCF8/0xCFC.
         let mut pci_bridge: Option<pci::PciBridge> = None;
-        if std::env::var("EASYEMU_PCI").is_ok() {
+        if config.pci {
             let mut br = pci::PciBridge::new();
             if let Some(d) = config.disks.first() {
                 let file = open_disk(&d.path, d.overlay, &config.work_dir)
@@ -629,13 +628,13 @@ impl MicroVm {
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
                 br.add(0, 2, 0, Box::new(dev));
             }
-            if std::env::var("EASYEMU_AHCI").is_ok() {
+            if config.ahci {
                 br.add(0, 3, 0, Box::new(ahci::Ahci::new(16)));
             }
-            if std::env::var("EASYEMU_NVME").is_ok() {
+            if config.nvme {
                 let file = std::fs::OpenOptions::new().read(true).write(true)
                     .open("/disks/nvme.raw")
-                    .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw: {e}")))?;
+                    .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}")))?;
                 let dev = nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
                 br.add(0, 4, 0, Box::new(dev));
             }
@@ -650,10 +649,10 @@ impl MicroVm {
             });
         }
         // Optional virtio-input (keyboard + tablet) as extra virtio-mmio slots, only when a display is
-        // configured AND EASYEMU_INPUT is set (the guest kernel needs CONFIG_VIRTIO_INPUT to bind them).
+        // configured AND `machine.input` is set (the guest kernel needs CONFIG_VIRTIO_INPUT to bind them).
         let mut input_kbd: Option<virtio_input::VirtioInput> = None;
         let mut input_tab: Option<virtio_input::VirtioInput> = None;
-        if config.display.is_some() && std::env::var("EASYEMU_INPUT").is_ok() {
+        if config.display.is_some() && config.input {
             let kbd = virtio_input::VirtioInput::new(virtio_input::InputKind::Keyboard, virtio_irq_base + 3);
             let tab = virtio_input::VirtioInput::new(virtio_input::InputKind::Tablet, virtio_irq_base + 4);
             mmio_devs.push(acpi::MmioDev { uid: 3, addr: VIRTIO_INPUT_KBD_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 3 });
@@ -699,7 +698,7 @@ impl MicroVm {
             });
         }
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
-        if std::env::var("EASYEMU_ACPI").ok().as_deref() != Some("0") {
+        if config.acpi {
             let ecam = if pci_bridge.is_some() {
                 Some(acpi::Ecam { base: PCI_ECAM_ADDR, bus_end: 0 })
             } else { None };
@@ -710,7 +709,7 @@ impl MicroVm {
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
         }
         // Legacy MP table for non-ACPI guests (NetBSD/FreeBSD MICROVM kernels). Harmless for Linux.
-        if std::env::var("EASYEMU_MPTABLE").ok().as_deref() != Some("0") {
+        if config.mptable {
             mptable::install(&mem, config.vcpus.max(1))?;
         }
 
@@ -814,7 +813,7 @@ impl MicroVm {
                 si.nr_modules = 0;
                 si.modlist_paddr = 0;
                 si.cmdline_paddr = if cmdline.is_empty() { 0 } else { PVH_CMDLINE_ADDR };
-                si.rsdp_paddr = if std::env::var("EASYEMU_ACPI").ok().as_deref() == Some("0") {
+                si.rsdp_paddr = if !config.acpi {
                     0
                 } else { acpi::RSDP_ADDR };
                 si.memmap_paddr = PVH_MEMMAP_ADDR;
@@ -828,17 +827,6 @@ impl MicroVm {
             }
         };
 
-        // = INTR3 PROBE (diagnostic): write an int3 (0xCC) at a guest PHYSICAL address given in
-        // EASYEMU_BP_PHYS, so a guest that never produces exits reveals whether it reached that code
-        // (a hit becomes #BP -> triple fault -> KVM_EXIT_SHUTDOWN).
-        if let Ok(v) = std::env::var("EASYEMU_BP_PHYS") {
-            if let Ok(addr) = u64::from_str_radix(v.trim_start_matches("0x"), 16) {
-                let mut orig = [0u8; 1];
-                let _ = mem.read_slice(&mut orig, GuestAddress(addr));
-                let _ = mem.write_obj(0xCCu8, GuestAddress(addr));
-                tracing::info!(addr = format!("{:#x}", addr), orig = orig[0], "int3 probe placed");
-            }
-        }
         let serial = config
             .serial_log
             .as_ref()
@@ -872,9 +860,9 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
-            kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
+            kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
     }
 
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -901,7 +889,7 @@ impl MicroVm {
             max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
             "KVM caps");
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm, config.vcpus.max(1) as u64)?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
 
         // slot 0: RAM
         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -1022,11 +1010,11 @@ impl MicroVm {
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
-            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
+            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
     }
 
     /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
@@ -1051,7 +1039,7 @@ impl MicroVm {
             max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
             "KVM caps");
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
-        setup_irqchip(&vm, config.vcpus.max(1) as u64)?;
+        setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
             slot: 0, guest_phys_addr: 0, memory_size: mem_size,
             userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64, flags: 0,
@@ -1133,11 +1121,11 @@ impl MicroVm {
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             input_kbd: None, input_tab: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: std::env::var("EASYEMU_SPLIT").is_ok(), split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 5], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
-            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1) })
+            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -1188,12 +1176,9 @@ impl MicroVm {
         // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
         // BIAS: FreeBSD's Xen-derived PVH stub (hammer_time_xen) reads the start_info at
         // `%rbx - 0x80000000` (KERNBASE virtual convention), so it needs %rbx = phys + 0x80000000.
-        // NetBSD's GENPVH stub uses the raw physical address. EASYEMU_PVH_RBX_BIAS selects
+        // NetBSD's GENPVH stub uses the raw physical address. `machine.pvh_rbx_bias` selects the bias
         // (0x80000000 for FreeBSD, 0 for NetBSD); default 0 (NetBSD/generic behaviour).
-        let bias: u64 = std::env::var("EASYEMU_PVH_RBX_BIAS")
-            .ok()
-            .and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok())
-            .unwrap_or(0);
+        let bias: u64 = self.pvh_rbx_bias;
         let regs = kvm_bindings::kvm_regs {
             rflags: 0x2,
             rbx: PVH_START_INFO_ADDR.wrapping_add(bias),
@@ -1203,14 +1188,6 @@ impl MicroVm {
         vcpu.set_regs(&regs)?;
         tracing::info!(entry = format!("{:#x}", entry), start_info = format!("{:#x}", PVH_START_INFO_ADDR),
             "PVH boot: 32-bit protected mode, %rbx=start_info (Firecracker parity)");
-        if std::env::var("EASYEMU_DUMP_SREGS").is_ok() {
-            if let Ok(sr) = vcpu.get_sregs() {
-                tracing::info!(cr0 = format!("{:#x}", sr.cr0), cr4 = format!("{:#x}", sr.cr4),
-                    cs = format!("sel={:#x} lim={:#x} type={:#x} db={} l={} g={}", sr.cs.selector, sr.cs.limit, sr.cs.type_, sr.cs.db, sr.cs.l, sr.cs.g),
-                    tr = format!("sel={:#x} lim={:#x} type={:#x} g={}", sr.tr.selector, sr.tr.limit, sr.tr.type_, sr.tr.g),
-                    "SREGS DUMP");
-            }
-        }
         Ok(())
     }
 
@@ -1368,7 +1345,6 @@ impl MicroVm {
     pub fn run(&mut self) -> Result<(), VmmError> {
         {
             use std::os::unix::io::AsRawFd;
-            let _ = VMFD.set(self.vm.as_raw_fd());
         }
         let mut vcpu = self.vm.create_vcpu(0)?;
         // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms
@@ -1399,13 +1375,10 @@ impl MicroVm {
         const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
         const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
         let entries = cpuid.as_mut_slice();
-        let raw_cpuid = std::env::var("EASYEMU_RAW_CPUID").is_ok();
         // Always present the hypervisor bit (leaf1 ECX bit31); KVM's supported cpuid already sets it
         // for -cpu host, but be explicit so kvm-clock never silently disables.
         for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
-        if !raw_cpuid {
-            apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32);
-        } // end !raw_cpuid
+        apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32);
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
@@ -1568,47 +1541,26 @@ impl MicroVm {
             // timer vector (0xec, from its LVT timer) to the BSP LAPIC via KVM_SIGNAL_MSI ~1kHz, so a
             // parked idle vCPU is woken to service the clock event. Without this, under split the guest
             // goes fully idle at systemd startup and never wakes (MEASURED: 295 -> 420 lines).
-            if std::env::var("EASYEMU_SPLIT").is_ok() && std::env::var("EASYEMU_SPLIT_TICK").is_ok() {
+            if self.split_irqchip {
                 use std::os::fd::{AsRawFd, FromRawFd};
                 let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
                 if vmfd >= 0 {
                     std::thread::spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_micros(std::env::var("EASYEMU_TICKUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64)));
-                        let msi = kvm_bindings::kvm_msi {
-                            address_lo: 0xFEE0_0000, address_hi: 0, data: std::env::var("EASYEMU_TICKVEC").ok().and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"),16).ok()).map(|x| x as u32).unwrap_or(0xec),
-                            flags: 0, devid: 0, pad: [0; 12],
-                        };
-                        // KVM_SIGNAL_MSI = _IOW(0xAE, 0xa5, struct kvm_msi[32 bytes]) = 0x4020aea5.
-                        let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
-                        // Also wake the AP (dest LAPIC 1) so a task parked there can run its timer.
-                        if std::env::var("EASYEMU_TICK_BOTH").is_ok() {
-                            let msi2 = kvm_bindings::kvm_msi {
-                                address_lo: 0xFEE0_1000, address_hi: 0, data: msi.data,
+                        std::thread::sleep(std::time::Duration::from_micros(1000));
+                        // Inject the guest's LAPIC timer vector (0xec) to BSP and AP (dest 0 and 1).
+                        for dest in [0u32, 1u32] {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: 0xFEE0_0000 | (dest << 12), address_hi: 0, data: 0xec,
                                 flags: 0, devid: 0, pad: [0; 12],
                             };
-                            let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi2 as *const _) };
+                            let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
                         }
-                    });
-                }
-            }
-            // EXPERIMENT: unconditional periodic wake (any irqchip mode) to test whether the halted
-            // vCPU simply needs *any* interrupt to make forward progress (i.e. its own timer never
-            // fires). Injects vector EASYEMU_WAKEVEC (default 0xfb reschedule IPI) ~1kHz.
-            if std::env::var("EASYEMU_WAKE").is_ok() {
-                use std::os::fd::AsRawFd;
-                let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
-                if vmfd >= 0 {
-                    std::thread::spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_micros(std::env::var("EASYEMU_TICKUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64)));
-                        let v = std::env::var("EASYEMU_WAKEVEC").ok().and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"),16).ok()).unwrap_or(0xfb) as u32;
-                        let msi = kvm_bindings::kvm_msi { address_lo: 0xFEE0_0000, address_hi: 0, data: v, flags: 0, devid: 0, pad: [0; 12] };
-                        let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
                     });
                 }
             }
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                 std::thread::spawn(move || {
-                    if !uefi_tick && std::env::var("EASYEMU_TICK_NOWAIT").is_err() {
+                    if !uefi_tick {
                         loop {
                             if let Ok(t) = std::fs::read_to_string(&cpath) {
                                 if t.contains("Coldplug") || t.contains("Reached target") { break; }
@@ -1619,7 +1571,7 @@ impl MicroVm {
                     let _ = &cpath;
                     loop {
                         let _ = tickfd.write(1);
-                        std::thread::sleep(std::time::Duration::from_micros(std::env::var("EASYEMU_TICKUS").ok().and_then(|v| v.parse().ok()).unwrap_or(1000u64)));
+                        std::thread::sleep(std::time::Duration::from_micros(1000));
                     }
                 });
             }
@@ -1660,123 +1612,6 @@ impl MicroVm {
                 }
             }
         }
-        // = LAPIC WATCHDOG (diagnostic) =====================================================
-        // After 3s of wall clock, read the guest's real in-kernel LAPIC state from a dup'd vCPU fd
-        // to decide whether the guest ever armed the LAPIC timer (LVT_TIMER), what the TPR/ISR are,
-        // and whether the current timer count is running. This distinguishes "guest never programmed
-        // a timer" from "guest programmed it but KVM does not deliver".
-        if std::env::var("EASYEMU_LAPIC_WATCH").is_ok() {
-            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-            let raw = vcpu.as_raw_fd();
-            let dupfd = unsafe { libc::dup(raw) };
-            if dupfd >= 0 {
-                std::thread::spawn(move || {
-                    let fd = unsafe { OwnedFd::from_raw_fd(dupfd) };
-                    // Sample the guest LAPIC every 500ms so we can see whether the one-shot timer is
-                    // actually decrementing or frozen, and whether the vCPU is HALTED (MP_STATE).
-                    const KVM_GET_LAPIC: libc::c_ulong = 0x8400_ae8e;
-                    const KVM_GET_MP_STATE: libc::c_ulong = 0x8000_ae98;
-                    for i in 0..10 {
-                        std::thread::sleep(std::time::Duration::from_millis(500));
-                        let mut regs = [0u8; 1024];
-                        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_LAPIC, regs.as_mut_ptr()) };
-                        if rc < 0 { tracing::warn!("LAPIC_GET failed"); return; }
-                        let rd = |off: usize| u32::from_le_bytes([regs[off], regs[off+1], regs[off+2], regs[off+3]]);
-                        let mut mp: u32 = 0;
-                        let mprc = unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_MP_STATE, &mut mp as *mut u32) };
-                        tracing::info!(
-                            i, mp_ok = mprc == 0, mp_state = mp,
-                            tpr = format!("{:#x}", rd(0x80)),
-                            isr = format!("{:#x}", rd(0x100)),
-                            irr = format!("{:#x}", rd(0x200)),
-                            lvt_timer = format!("{:#x}", rd(0x320)),
-                            tmict = format!("{:#x}", rd(0x380)),
-                            tmcct = format!("{:#x}", rd(0x390)),
-                            tdcr = format!("{:#x}", rd(0x3e0)),
-                            "LAPIC WATCHDOG"
-                        );
-                    }
-                });
-            }
-        }
-        // = RIP WATCHDOG (diagnostic): sample the guest RIP/CR0/EFER of a vCPU that never exits, so a
-        // guest spinning inside KVM_RUN can still be located. ==================================
-        if std::env::var("EASYEMU_RIP_WATCH").is_ok() {
-            use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-            let raw = vcpu.as_raw_fd();
-            let dupfd = unsafe { libc::dup(raw) };
-            if dupfd >= 0 {
-                tracing::info!("RIP WATCHDOG armed (dup ok)");
-                std::thread::spawn(move || {
-                    let fd = unsafe { OwnedFd::from_raw_fd(dupfd) };
-                    for i in 0..8 {
-                        std::thread::sleep(std::time::Duration::from_millis(700));
-                        let mut r = [0u64; 18]; // kvm_regs is 17 u64s; over-allocate
-                        const KVM_GET_REGS: libc::c_ulong = 0x8090_ae81;
-                        let rc = unsafe { libc::ioctl(fd.as_raw_fd(), KVM_GET_REGS, r.as_mut_ptr()) };
-                        if rc < 0 { tracing::warn!("GET_REGS failed"); return; }
-                        // struct kvm_regs { rax,rbx,rcx,rdx,rsi,rdi,rsp,rbp,r8..r15,rip,rflags }
-                        let rip = r[16];
-                        tracing::info!(i, rip = format!("{:#x}", rip), rsp = format!("{:#x}", r[6]),
-                            rax = format!("{:#x}", r[0]), rbx = format!("{:#x}", r[1]),
-                            rcx = format!("{:#x}", r[2]), rdx = format!("{:#x}", r[3]),
-                            r12 = format!("{:#x}", r[12]), "RIP WATCHDOG");
-                    }
-                });
-            }
-        }
-        // = SINGLE-STEP TRACE (diagnostic): step the first N instructions and log RIPs so an
-        // infinite guest loop (which never produces an exit) can be located. Env-gated.
-        let mut step_mode = std::env::var("EASYEMU_STEP").is_ok();
-        let mut step_count: u64 = 0;
-        if step_mode {
-            let dbg = kvm_bindings::kvm_guest_debug {
-                control: kvm_bindings::KVM_GUESTDBG_ENABLE | kvm_bindings::KVM_GUESTDBG_SINGLESTEP,
-                ..Default::default()
-            };
-            let _ = vcpu.set_guest_debug(&dbg);
-            tracing::info!("single-step trace ON");
-        }
-        // = HARDWARE EXEC BREAKPOINT (diagnostic): DR0 = a guest VIRTUAL address; a hit returns a
-        // Debug exit with RIP = that address, proving reachability even when the guest never exits
-        // otherwise. EASYEMU_HWBP=<hex vaddr>.
-        if let Ok(v) = std::env::var("EASYEMU_HWBP") {
-            if let Ok(addr) = u64::from_str_radix(v.trim_start_matches("0x"), 16) {
-                let mut dbg = kvm_bindings::kvm_guest_debug {
-                    control: kvm_bindings::KVM_GUESTDBG_ENABLE | kvm_bindings::KVM_GUESTDBG_USE_HW_BP,
-                    ..Default::default()
-                };
-                // DR0 = breakpoint address; DR7: L0 (bit0=1 enable local), RW0=00 (exec), LEN0=00.
-                dbg.arch.debugreg[0] = addr;
-                dbg.arch.debugreg[7] = 0x1;
-                match vcpu.set_guest_debug(&dbg) {
-                    Ok(()) => tracing::info!(addr = format!("{:#x}", addr), "HW breakpoint set"),
-                    Err(e) => tracing::warn!("HWBP set failed: {e}"),
-                }
-            }
-        }
-        // = GPA PEEK (diagnostic): a background thread reads guest physical memory after a delay and
-        // logs it. Works even when the guest never exits (the memory Arc is shared with the VMM).
-        if let Ok(spec) = std::env::var("EASYEMU_PEEK") {
-            // spec = "addr:len[:ms]" hex addr, decimal len, optional delay ms (default 3000)
-            let parts: Vec<&str> = spec.split(':').collect();
-            if parts.len() >= 2 {
-                let addr = u64::from_str_radix(parts[0].trim_start_matches("0x"), 16).unwrap_or(0);
-                let len: usize = parts[1].parse().unwrap_or(16);
-                let delay: u64 = parts.get(2).and_then(|x| x.parse().ok()).unwrap_or(3000);
-                let mem = self.memory.clone();
-                std::thread::spawn(move || {
-                    std::thread::sleep(std::time::Duration::from_millis(delay));
-                    let mut buf = vec![0u8; len];
-                    match mem.read_slice(&mut buf, GuestAddress(addr)) {
-                        Ok(()) => tracing::info!(addr = format!("{:#x}", addr),
-                            bytes = %buf.iter().map(|b| format!("{:02x}", b)).collect::<Vec<_>>().join(" "),
-                            "GPA PEEK"),
-                        Err(e) => tracing::warn!("peek failed: {e}"),
-                    }
-                });
-            }
-        }
         // = AP vCPUs (SMP) — OPT-IN (EASYEMU_SMP=1) ===========================================
         // run() historically created/ran only vCPU 0, so >1 vCPU produced "CPU1 failed to report
         // alive state". The AP bring-up below now DOES create the AP vCPUs and gets them through
@@ -1786,16 +1621,7 @@ impl MicroVm {
         // not delivered (qemu sidesteps this with split-irqchip / a userspace LAPIC). Because that is
         // not yet resolved, SMP is left OFF by default so multi-vCPU configs still boot (as a single
         // active CPU). Set EASYEMU_SMP=1 to exercise the real AP bring-up for further debugging.
-        let smp_enabled = std::env::var("EASYEMU_SMP").is_ok();
-        if std::env::var("EASYEMU_STALL").is_ok() {
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = sigusr1_noop as usize;
-                sa.sa_flags = 0;
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-            }
-        }
+        let smp_enabled = self.smp;
         if self.vcpus > 1 && smp_enabled {
             let cpuid_for_ap = cpuid.clone();
             // Give APs their own handle to the serial log so console output printed from an AP (e.g. an
@@ -1803,7 +1629,7 @@ impl MicroVm {
             // shared Arc<Mutex<File>>; dup its raw fd into an independent File for the AP thread.
             let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|arc| {
                 use std::os::unix::io::AsRawFd;
-                if std::env::var("EASYEMU_AP_SERFILE").is_ok() {
+                if false {
                     return std::fs::OpenOptions::new().create(true).append(true).open("/tmp/ap-serial.log").ok();
                 }
                 let f = arc.lock().ok()?;
@@ -1862,7 +1688,7 @@ impl MicroVm {
                     // settings ... corrected configuration" and then STALLED at ~0.2s — the corrected
                     // MTRR reprogram on SMP needs every CPU to agree. Setting the same MTRRdefType (and
                     // related boot MSRs) on the APs removes the inconsistency.
-                    if std::env::var("EASYEMU_AP_NO_MTRR").is_err() {
+                    if true {
                     use kvm_bindings::{kvm_msr_entry, Msrs};
                     let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
                     let msr_entries = [
@@ -1905,19 +1731,18 @@ impl MicroVm {
                 let smem_ap = self.memory.clone();
                 std::thread::spawn(move || {
                     let mut cnt = [0u64; 8];
-                    AP_TID.store(unsafe { libc::pthread_self() } as u64, std::sync::atomic::Ordering::Relaxed);
                     loop {
                         match ap_vcpu.run() {
                             Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => { tracing::warn!(ap, "AP shutdown/ierr"); break; }
                             Ok(VcpuExit::MmioRead(_, data)) => { cnt[2]+=1; for b in data.iter_mut() { *b = 0; } }
                             Ok(VcpuExit::MmioWrite(..)) => { cnt[3]+=1; }
-                            Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1; if std::env::var("EASYEMU_APDBG").is_ok() && cnt[1] < 20 { tracing::info!(ap, port=format!("{:#x}",port), "AP IoIn"); } 
+                            Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1; if tracing::enabled!(tracing::Level::DEBUG) && cnt[1] < 20 { tracing::info!(ap, port=format!("{:#x}",port), "AP IoIn"); } 
                                 // Serial LSR (0x3fd): report THR-empty (0x20) + data-ready so the guest's
                                 // serial output path makes progress; other ports read 0xff.
                                 if port == 0x3fd { for b in data.iter_mut() { *b = 0x60; } } else { for b in data.iter_mut() { *b = 0xff; } }
                             }
-                            Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1; if std::env::var("EASYEMU_APDBG").is_ok() && cnt[0] < 20 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut"); }
-                                if std::env::var("EASYEMU_APDBG").is_ok() && cnt[0] > 7800 && cnt[0] < 7804 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut late"); }
+                            Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1; if tracing::enabled!(tracing::Level::DEBUG) && cnt[0] < 20 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut"); }
+                                if tracing::enabled!(tracing::Level::DEBUG) && cnt[0] > 7800 && cnt[0] < 7804 { tracing::info!(ap, port=format!("{:#x}",port), val=?d, "AP IoOut late"); }
                                 if port == 0x3f8 { if let Some(f) = ap_ser.as_mut() { use std::io::Write; let _ = f.write_all(d); let _ = f.flush(); } }
                             }
                             Ok(VcpuExit::Hlt) => { cnt[4]+=1; }
@@ -1951,7 +1776,7 @@ impl MicroVm {
                             }
                         }
                         static REPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        if std::env::var("EASYEMU_APDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if n % 2000 == 0 {
                                 let (rip, iflag) = ap_vcpu.get_regs().ok().map(|r| (r.rip, r.rflags & 0x200 != 0)).unwrap_or((0,false));
@@ -1963,47 +1788,6 @@ impl MicroVm {
                 });
                 tracing::info!(ap, "AP vCPU thread started");
             }
-        }
-        // = EXIT PROFILER (diagnostic) ========================================================
-        let profile = std::env::var("EASYEMU_PROFILE").is_ok();
-        // Diagnostic STALL watchdog: install SIGUSR1 handler; if no exit for >8s, signal BSP+AP so their
-        // KVM_RUN returns EINTR and each can dump its stack in-thread (external GET_REGS blocks).
-        if std::env::var("EASYEMU_STALL").is_ok() {
-            unsafe {
-                let mut sa: libc::sigaction = std::mem::zeroed();
-                sa.sa_sigaction = sigusr1_noop as usize;
-                sa.sa_flags = 0;
-                libc::sigemptyset(&mut sa.sa_mask);
-                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
-            }
-            let tid = unsafe { libc::pthread_self() };
-            let ms_now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-            LAST_EXIT_MS.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
-            std::thread::spawn(move || {
-                let mut fired = false;
-                loop {
-                    std::thread::sleep(std::time::Duration::from_millis(500));
-                    let last = LAST_EXIT_MS.load(std::sync::atomic::Ordering::Relaxed);
-                    if !fired && ms_now().saturating_sub(last) > 8000 {
-                        fired = true;
-                        tracing::info!("STALL detected (>8s no exit); signalling BSP+AP");
-                        unsafe { libc::pthread_kill(tid, libc::SIGUSR1); }
-                        let atid = AP_TID.load(std::sync::atomic::Ordering::Relaxed);
-                        if atid != 0 { unsafe { libc::pthread_kill(atid as libc::pthread_t, libc::SIGUSR1); } }
-                    }
-                    // EXPERIMENT: if EASYEMU_WAKE1 is set, periodically inject a reschedule IPI (vector
-                    // 0xfb) to CPU1's LAPIC, to test whether the AP responds to any cross-CPU interrupt.
-                    if std::env::var("EASYEMU_WAKE1").is_ok() {
-                        if let Some(vmfd) = VMFD.get() {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: 0xFEE0_1000, address_hi: 0, data: 0xfb,
-                                flags: 0, devid: 0, pad: [0; 12],
-                            };
-                            let _ = unsafe { libc::ioctl(*vmfd, 0x4020_aea5u64, &msi as *const _) };
-                        }
-                    }
-                }
-            });
         }
         // = INPUT WAKE PATH =========================================================================
         // The vCPU parks in KVM_RUN on HLT when the guest is idle (a desktop sitting at the login
@@ -2034,6 +1818,8 @@ impl MicroVm {
                 }
             });
         }
+        // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
+        let profile = tracing::enabled!(tracing::Level::DEBUG);
         let mut cnt = [0u64; 8];
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
@@ -2046,11 +1832,7 @@ impl MicroVm {
             // interrupt storm (~100k ISR reads, 99.9% isr=0, for a few hundred real notifications), and
             // guests crashed at random kernel addresses. Drive here so the deassert lands first.
             self.drive_irq_lines();
-            if std::env::var("EASYEMU_STALL").is_ok() {
-                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
-                LAST_EXIT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
-            }
-            if std::env::var("EASYEMU_STATEDBG").is_ok() {
+            if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n % 4000 == 0 {
@@ -2070,17 +1852,6 @@ impl MicroVm {
             // drive_irq_lines() and then re-enters KVM_RUN.
             if let Err(e) = &run_result {
                 if e.errno() == libc::EINTR {
-                    if std::env::var("EASYEMU_STALL").is_ok() {
-                        if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
-                            let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
-                            tracing::info!(rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
-                                cr4=format!("{:#x}",sr.cr4), efer=format!("{:#x}",sr.efer),
-                                cr0=format!("{:#x}",sr.cr0), cr3=format!("{:#x}",sr.cr3),
-                                rflags=format!("{:#x}",r.rflags),
-                                blk_pending=self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                                stack=%stack, "BSP STALL STACK");
-                        }
-                    }
                     continue;
                 }
             }
@@ -2095,7 +1866,7 @@ impl MicroVm {
                 })
             } else { None };
             match ex {
-                VcpuExit::IoOut(_a, _d) if std::env::var("EASYEMU_IOLOG").is_ok() => {
+                VcpuExit::IoOut(_a, _d) if tracing::enabled!(tracing::Level::DEBUG) => {
                     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
                         tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
@@ -2112,7 +1883,7 @@ impl MicroVm {
                         }
                         continue;
                     }
-                    if std::env::var("EASYEMU_PMDBG").is_ok() && (0x600..=0x60f).contains(&addr) {
+                    if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
                         tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
                     }
                     // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
@@ -2138,7 +1909,7 @@ impl MicroVm {
                     // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
                     if addr == 0xB2 {
                         if let Some(&b) = data.first() { self.acpi_pm.smi_command(b); }
-                        if std::env::var("EASYEMU_PMDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(val = ?data, "SMI_CMD 0xB2");
                         }
                         continue;
@@ -2159,7 +1930,7 @@ impl MicroVm {
                         let mut v = 0u16;
                         for (i, &b) in data.iter().take(2).enumerate() { v |= (b as u16) << (8 * i); }
                         self.fw_cfg.as_mut().unwrap().write_selector(v);
-                        if std::env::var("EASYEMU_FWCFG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
                         }
                         continue;
@@ -2170,7 +1941,7 @@ impl MicroVm {
                     if self.fw_cfg.is_some()
                         && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
                     {
-                        if std::env::var("EASYEMU_FWCFG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "fw_cfg DMA WR");
                         }
                         if data.len() >= 8 && addr == fw_cfg::DMA_PORT {
@@ -2181,11 +1952,11 @@ impl MicroVm {
                             fa.dma_transfer(&self.memory);
                         } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
                             let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if std::env::var("EASYEMU_FWCFG").is_ok() { tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)"); }
+                            if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)"); }
                             self.fw_cfg.as_mut().unwrap().set_dma_high(v);
                         } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
                             let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if std::env::var("EASYEMU_FWCFG").is_ok() { tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)"); }
+                            if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)"); }
                             let fa = self.fw_cfg.as_mut().unwrap();
                             fa.set_dma_low(v);
                             fa.dma_transfer(&self.memory);
@@ -2196,7 +1967,7 @@ impl MicroVm {
                     if let Some(br) = self.pci.as_mut() {
                         if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
                             br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                            if tracing::enabled!(tracing::Level::DEBUG) {
                                 tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
                             }
                             continue;
@@ -2220,7 +1991,7 @@ impl MicroVm {
                     // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
                     // sees a consistent chip.
                     if let Some(off) = uart8250::port_offset(addr) {
-                        if std::env::var("EASYEMU_UART_POLL").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
                             // driver that would use IRQs onto pure polling (IER always reads 0).
                             if off == 0 {
@@ -2239,7 +2010,7 @@ impl MicroVm {
                         warn_unmodeled_io("out", addr);
                     }
                 }
-                VcpuExit::IoIn(addr, data) if std::env::var("EASYEMU_IOLOG").is_ok() => {
+                VcpuExit::IoIn(addr, data) if tracing::enabled!(tracing::Level::DEBUG) => {
                     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
                         tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
@@ -2253,7 +2024,7 @@ impl MicroVm {
                     for b in data.iter_mut() { *b = v; }
                 }
                 VcpuExit::IoIn(addr, data) => {
-                    if std::env::var("EASYEMU_HOTIO").is_ok() {
+                    if tracing::enabled!(tracing::Level::DEBUG) {
                         static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                         let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         if n % 400000 == 0 {
@@ -2261,7 +2032,7 @@ impl MicroVm {
                         }
                     }
                     // = ACPI PM block (0x600-0x60f) debug =================================
-                    if std::env::var("EASYEMU_PMDBG").is_ok() && (0x600..=0x60f).contains(&addr) {
+                    if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
                         tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
                     }
                     // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
@@ -2301,7 +2072,7 @@ impl MicroVm {
                         // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
                         // port twice and needs the two reads to differ. Return a free-running counter
                         // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
-                        if addr == 0x0 && std::env::var("EASYEMU_DMA_COUNTER").is_ok() {
+                        if addr == 0x0 && tracing::enabled!(tracing::Level::DEBUG) {
                             static CTR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
                             let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             for b in data.iter_mut() { *b = v; }
@@ -2320,7 +2091,7 @@ impl MicroVm {
                     // = fw_cfg data port (0x511): next byte of the selected item ============
                     if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
                         for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
-                        if std::env::var("EASYEMU_FWCFG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             let (k, off) = { let f = self.fw_cfg.as_ref().unwrap(); (f.cur_key(), f.cur_offset()) };
                             tracing::info!(key = format!("{:#x}", k), off, len = data.len(), "fw_cfg data RD");
                         }
@@ -2348,7 +2119,7 @@ impl MicroVm {
                             let lane = (addr - pci::CONFIG_DATA) as u8;
                             let coff = reg.wrapping_add(lane);
                             let v = if en { br.read_config(bus, dev, func, coff, data.len()) } else { 0xFFFF_FFFF };
-                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                            if tracing::enabled!(tracing::Level::DEBUG) {
                                 tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", coff),
                                     val = format!("{:#x}", v), "CFC RD");
                             }
@@ -2361,7 +2132,7 @@ impl MicroVm {
                     // returns 0xFF ("nothing there") - the honest value of an absent device - and we
                     // warn (throttled) so a model gap is observable instead of a silent stall.
                     if let Some(off) = uart8250::port_offset(addr) {
-                        if std::env::var("EASYEMU_UART_POLL").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
                             // IIR(2)=no-int; else 0.
                             let rxbyte = self.serial_rx.lock().unwrap().pop_front();
@@ -2415,7 +2186,7 @@ impl MicroVm {
                             // class code wrong -> the driver returned UNSUPPORTED and never bound.
                             let reg = (o & 0xfff) as u8;
                             let v = br.read_config(bus, dev, func, reg, data.len());
-                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                            if tracing::enabled!(tracing::Level::DEBUG) {
                                 tracing::info!(b = bus, d = dev, f = func,
                                     off = format!("{:#x}", reg), val = format!("{:#x}", v), "ECAM RD");
                             }
@@ -2423,7 +2194,7 @@ impl MicroVm {
                         } else { for b in data.iter_mut() { *b = 0xff; } }
                         continue;
                     }
-                    if std::env::var("EASYEMU_MMIO_ALL").is_ok() {
+                    if tracing::enabled!(tracing::Level::DEBUG) {
                         tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
                     }
                     // = PCI MMIO BAR read =================================================
@@ -2432,7 +2203,7 @@ impl MicroVm {
                         if let Some(pb) = self.pci.as_mut() {
                             pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
                         }
-                        if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(bar, off = format!("{:#x}", off), len = data.len(), "BAR RD");
                         }
                         continue;
@@ -2452,10 +2223,8 @@ impl MicroVm {
                     // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
                     // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
                     if self.split_irqchip && self.ioapic0.owns_addr(addr) {
-                        if std::env::var("EASYEMU_IOAPIC0").is_ok() {
-                            self.ioapic0.read(addr, &mut data[..]);
-                            continue;
-                        }
+                        self.ioapic0.read(addr, &mut data[..]);
+                        continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
@@ -2470,7 +2239,7 @@ impl MicroVm {
                         self.input_tab.as_ref().unwrap().read(tab_off, data);
                     } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
                         self.net.as_ref().unwrap().read(net_off, data);
-                        if std::env::var("EASYEMU_NETDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(off = format!("{:#x}", net_off),
                                 val = format!("{:#x}", data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32)), "NET RD");
                         }
@@ -2497,7 +2266,7 @@ impl MicroVm {
                             let reg = (o & 0xfff) as u8;
                             let mut v = [0u8; 4];
                             for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
-                            if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                            if tracing::enabled!(tracing::Level::DEBUG) {
                                 tracing::info!(d = dev, off = format!("{:#x}", reg),
                                     val = format!("{:#x}", u32::from_le_bytes(v)), "ECAM WR");
                             }
@@ -2511,7 +2280,7 @@ impl MicroVm {
                         if let Some(pb) = self.pci.as_mut() {
                             pb.slots[si].dev_obj.mmio_write(bar, off, data, &self.memory);
                         }
-                        if std::env::var("EASYEMU_PCIDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
                         }
                         // A BAR write can complete a device command and raise an MSI (e.g. NVMe
@@ -2540,7 +2309,7 @@ impl MicroVm {
                     // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
                     if self.split_irqchip && self.ioapic0.owns_addr(addr) {
                         self.ioapic0.write(addr, data);
-                        if std::env::var("EASYEMU_IOAPICDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             let v = data.iter().take(4).enumerate().fold(0u32, |a,(i,b)| a|((*b as u32)<<(8*i)));
                             tracing::info!(addr=format!("{:#x}",addr), val=format!("{:#x}",v), sel=self.ioapic0.sel(), "IOAPIC0 WR");
                         }
@@ -2552,7 +2321,7 @@ impl MicroVm {
                     let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
                     let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
                     if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                        if std::env::var("EASYEMU_GPUDBG").is_ok() {
+                        if tracing::enabled!(tracing::Level::DEBUG) {
                             let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
                             tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
                         }
@@ -2588,20 +2357,8 @@ impl MicroVm {
                     return Ok(());
                 }
                 VcpuExit::Debug(_) => {
-                    if step_mode {
-                        if let Ok(r) = vcpu.get_regs() {
-                            tracing::info!(step = step_count, rip = format!("{:#x}", r.rip),
-                                rsp = format!("{:#x}", r.rsp), rax = format!("{:#x}", r.rax),
-                                rbx = format!("{:#x}", r.rbx), "STEP");
-                        }
-                        step_count += 1;
-                        if step_count >= 400 {
-                            let dbg = kvm_bindings::kvm_guest_debug { control: 0, ..Default::default() };
-                            let _ = vcpu.set_guest_debug(&dbg);
-                            step_mode = false;
-                            tracing::info!("single-step trace OFF");
-                        }
-                    }
+                    // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
+                    // this exit should not occur; if it does, just continue.
                 }
                 VcpuExit::IrqWindowOpen => {
                     tracing::debug!("irq window open");
@@ -2634,7 +2391,7 @@ impl MicroVm {
                 cnt[idx] += 1;
                 if last_report.elapsed().as_secs() >= 1 {
                     if let Ok(s) = vcpu.get_mp_state() { mpstate = format!("{:?}", s.mp_state); }
-                    tracing::info!(
+                    tracing::debug!(
                         ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3],
                         hlt=cnt[4], shutdown=cnt[5], intr=cnt[6], other=cnt[7],
                         mp = %mpstate, "EXIT PROFILE"
@@ -2738,7 +2495,7 @@ impl MicroVm {
         // for GSI2: read its vector/dest and inject via KVM_SIGNAL_MSI ~1kHz, matching the in-kernel
         // PIT's rate. This is our userspace stand-in for qemu's userspace i8254 in split mode.
         if self.split_irqchip {
-            if std::env::var("EASYEMU_IOAPIC0_DBG").is_ok() {
+            if tracing::enabled!(tracing::Level::DEBUG) {
                 static LAST: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
                 let g = self.ioapic0.programmed_gsis();
                 if let Ok(mut l) = LAST.lock() {
@@ -2949,10 +2706,6 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                     & !(if tsc_deadline { 0 } else { 1 << 24 });
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
                 if tsc_deadline { e.ecx |= 1 << 24; }
-                // EXPERIMENT: force xAPIC (MMIO LAPIC) instead of x2APIC for SMP guests. In nested KVM,
-                // x2APIC IPI/timer delivery to secondary vCPUs can be unreliable; xAPIC (ICR MMIO) is the
-                // more universally-emulated path. Gate on env so default stays x2APIC.
-                if ncpus > 1 && std::env::var("EASYEMU_XAPIC").is_ok() { e.ecx &= !(1 << 21); }
                 // EDX: Skylake-Client set, AND'd with KVM's.
                 e.edx &= 0x078b_fbff;
             }

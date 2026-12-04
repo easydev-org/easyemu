@@ -309,9 +309,9 @@ impl VirtioNetMmio {
                 }
             }
             if !frame.is_empty() {
-                if std::env::var("EASYEMU_NETDBG").is_ok() {
+                if tracing::enabled!(tracing::Level::DEBUG) {
                     let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
-                    tracing::info!(len = frame.len(), ethertype = format!("{:#x}", et), "NET TX frame");
+                    tracing::debug!(len = frame.len(), ethertype = format!("{:#x}", et), "NET TX frame");
                 }
                 if let Some(tap) = self.tap.as_ref() {
                     // REAL TAP: the host bridge is the wire. Send the frame out; the reader thread
@@ -320,8 +320,8 @@ impl VirtioNetMmio {
                     match tap.write_frame(&frame) {
                         Ok(true) => {}
                         Ok(false) => {
-                            if std::env::var("EASYEMU_NETDBG").is_ok() {
-                                tracing::info!(len = frame.len(), "NET TX dropped (tap EAGAIN)");
+                            if tracing::enabled!(tracing::Level::DEBUG) {
+                                tracing::debug!(len = frame.len(), "NET TX dropped (tap EAGAIN)");
                             }
                         }
                         Err(e) => tracing::warn!(err = %e, "NET tap write failed"),
@@ -329,8 +329,8 @@ impl VirtioNetMmio {
                 } else if let Some(reply) = self.respond(&frame) {
                     // LOOPBACK (no tap): answer DHCP/ARP in-process so a privileges-free guest still
                     // brings its interface up (slirp-like; no real connectivity).
-                    if std::env::var("EASYEMU_NETDBG").is_ok() {
-                        tracing::info!(len = reply.len(), "NET reply queued");
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::debug!(len = reply.len(), "NET reply queued");
                     }
                     self.rx_pending.push_back(reply);
                 }
@@ -369,8 +369,8 @@ impl VirtioNetMmio {
         let sha = &arp[8..14];        // sender hardware (guest MAC)
         let spa = [arp[14], arp[15], arp[16], arp[17]]; // sender protocol (guest's configured IP)
         let tpa = [arp[24], arp[25], arp[26], arp[27]]; // target protocol (who it's asking about)
-        if std::env::var("EASYEMU_NETDBG").is_ok() {
-            tracing::info!(
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(
                 spa = format!("{}.{}.{}.{}", spa[0], spa[1], spa[2], spa[3]),
                 tpa = format!("{}.{}.{}.{}", tpa[0], tpa[1], tpa[2], tpa[3]),
                 "NET ARP"

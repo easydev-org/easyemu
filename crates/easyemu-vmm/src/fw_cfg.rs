@@ -162,16 +162,16 @@ impl FwCfg {
         let mut control = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let mut length = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
         let address = u64::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
-        if std::env::var("EASYEMU_FWCFG").is_ok() {
-            tracing::info!(dma_addr = format!("{:#x}", dma_addr), control = format!("{:#x}", control),
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(dma_addr = format!("{:#x}", dma_addr), control = format!("{:#x}", control),
                 length, address = format!("{:#x}", address), "fw_cfg DMA DESC");
         }
 
         if control & DMA_CTL_SELECT != 0 {
             self.write_selector((control >> 16) as u16);
         }
-        if std::env::var("EASYEMU_FWCFG").is_ok() {
-            tracing::info!(key = format!("{:#x}", self.cur_key), len = length,
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            tracing::debug!(key = format!("{:#x}", self.cur_key), len = length,
                 ctl = format!("{:#x}", control), "fw_cfg DMA");
         }
         let is_read = control & DMA_CTL_READ != 0;
