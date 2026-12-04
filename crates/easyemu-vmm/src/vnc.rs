@@ -77,6 +77,9 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
     s.write_all(name)?;
 
     // --- Client message loop ---
+    // Track the previously reported pointer button mask so a motion event (which arrives with the
+    // SAME mask as the last one) does not synthesise spurious press/release for BTN_LEFT.
+    let mut prev_buttons: u8 = 0;
     loop {
         let mut mtype = [0u8; 1];
         if s.read_exact(&mut mtype).is_err() { return Ok(()); }
@@ -133,8 +136,17 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
                 let mut q = input.lock().unwrap();
                 q.push_back(InputEvent::abs(0x00, ax)); // ABS_X
                 q.push_back(InputEvent::abs(0x01, ay)); // ABS_Y
-                // Button 1 (BTN_LEFT = 0x110) state.
-                q.push_back(InputEvent::key(0x110, button_mask & 1 != 0));
+                // Emit only button STATE CHANGES. RFB bit0=left, bit1=middle, bit2=right; Linux
+                // BTN_LEFT=0x110, BTN_MIDDLE=0x112, BTN_RIGHT=0x111. A pure motion event carries the
+                // same mask as before, so nothing is emitted and the guest does not see phantom clicks.
+                for (bit, code) in [(1u8, 0x110u16), (2u8, 0x112u16), (4u8, 0x111u16)] {
+                    let now = button_mask & bit != 0;
+                    let was = prev_buttons & bit != 0;
+                    if now != was {
+                        q.push_back(InputEvent::key(code, now));
+                    }
+                }
+                prev_buttons = button_mask;
                 q.push_back(InputEvent::syn());
             }
             6 => {

@@ -305,24 +305,45 @@ impl VirtioInput {
             // Collect the writable descriptors of this chain.
             let chain = self.collect_chain(mem, head);
             if chain.is_empty() { self.last_avail = self.last_avail.wrapping_add(1); continue; }
-            // Fill buffers with as many events (8 bytes each) as fit, then SYN_REPORT.
+            // Fill buffers with as many events (8 bytes each) as fit. `written` is the TOTAL over the
+            // chain (reported in the used entry); each descriptor's own write offset starts at 0, so a
+            // multi-descriptor chain is filled correctly (the old code added the cumulative total to
+            // every descriptor's base, corrupting all but the first).
             let mut written: u32 = 0;
             let mut wrote_events = false;
+            let mut last_was_syn = true;
+            // The descriptor we most recently wrote into, and how many bytes we put in it. Needed to
+            // place an appended SYN_REPORT correctly in a multi-descriptor chain.
+            let mut last_desc: Option<(u64, u32, u32)> = None; // (addr, bytes_written_in_desc, cap_bytes)
             'fill: for d in &chain {
-                let cap = (d.len / 8) as usize;
-                for _ in 0..cap {
+                // `cap` is the descriptor's capacity in BYTES (rounded down to whole 8-byte events),
+                // and `off` is the byte offset we have written within THIS descriptor. Both are bytes
+                // so the multi-descriptor arithmetic stays consistent.
+                let cap = (d.len / 8) * 8;
+                let mut off = 0u32;
+                while off + 8 <= cap {
                     if self.pending.is_empty() { break 'fill; }
                     let ev = self.pending.pop_front().unwrap();
                     let rec = event_bytes(&ev);
-                    if mem.write_slice(&rec, GuestAddress(d.addr + written as u64)).is_err() { break 'fill; }
-                    written += 8; wrote_events = true;
+                    if mem.write_slice(&rec, GuestAddress(d.addr + off as u64)).is_err() { break 'fill; }
+                    off += 8; written += 8; wrote_events = true;
+                    last_was_syn = ev.type_ == 0x00 && ev.code == 0; // EV_SYN / SYN_REPORT
+                    last_desc = Some((d.addr, off, cap));
                 }
             }
             if wrote_events {
-                // Append a SYN_REPORT so the guest input core dispatches the batch.
-                let syn = event_bytes(&InputEvent::syn());
-                let _ = mem.write_slice(&syn, GuestAddress(chain[0].addr + written as u64));
-                written += 8;
+                // If the batch does not already end on a SYN_REPORT, append one so the guest input
+                // core dispatches it — but only if the last descriptor we wrote into has room, so we
+                // never overrun a guest buffer.
+                if !last_was_syn {
+                    if let Some((addr, off, cap)) = last_desc {
+                        if off < cap {
+                            let syn = event_bytes(&InputEvent::syn());
+                            let _ = mem.write_slice(&syn, GuestAddress(addr + off as u64));
+                            written += 8;
+                        }
+                    }
+                }
                 self.post_used(mem, head, written);
                 posted = true;
             }
@@ -372,4 +393,123 @@ fn event_bytes(e: &InputEvent) -> [u8; 8] {
     b[2..4].copy_from_slice(&e.code.to_le_bytes());
     b[4..8].copy_from_slice(&e.value.to_le_bytes());
     b
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vm_memory::Bytes;
+
+    const DESC: u64 = 0x1000; // descriptor table (16 bytes each)
+    const AVAIL: u64 = 0x4000; // avail ring
+    const USED: u64 = 0x5000;  // used ring
+    const BUF: u64 = 0x8000;   // guest event buffer
+
+    /// A GuestMemory with a driver-programmed split ring and `heads` buffers of `buflen` bytes each,
+    /// chained via 2 descriptors when `two_desc` is set (to exercise multi-desc fill offsets).
+    fn setup(dev: &mut VirtioInput, heads: &[u16], buflen: u32, two_desc: bool) -> GuestMemoryMmap {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20000)]).unwrap();
+        dev.ring.num = 8;
+        dev.ring.ready = true;
+        dev.ring.desc = DESC;
+        dev.ring.avail = AVAIL;
+        dev.ring.used = USED;
+
+        // descriptor 0 -> BUF[0..], optionally split: desc0 -> first half, desc1 -> second half.
+        let half = buflen / 2;
+        let write_desc = |idx: u64, addr: u64, len: u32, next: Option<u16>| {
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&addr.to_le_bytes());
+            b[8..12].copy_from_slice(&len.to_le_bytes());
+            let flags: u16 = if next.is_some() { 0x1 /* NEXT */ } else { 0x2 /* WRITE */ };
+            b[12..14].copy_from_slice(&flags.to_le_bytes());
+            b[14..16].copy_from_slice(&next.unwrap_or(0).to_le_bytes());
+            mem.write_slice(&b, GuestAddress(DESC + idx * 16)).unwrap();
+        };
+        if two_desc {
+            write_desc(0, BUF, half, Some(1));
+            write_desc(1, BUF + half as u64, buflen - half, None);
+        } else {
+            // flags: WRITE only
+            let mut b = [0u8; 16];
+            b[0..8].copy_from_slice(&BUF.to_le_bytes());
+            b[8..12].copy_from_slice(&buflen.to_le_bytes());
+            b[12..14].copy_from_slice(&0x2u16.to_le_bytes());
+            mem.write_slice(&b, GuestAddress(DESC)).unwrap();
+        }
+
+        // avail ring: flags(2) idx(2) ring[](2 each). Post `heads.len()` buffers (all head index 0).
+        let mut idx = [0u8; 2];
+        idx.copy_from_slice(&(heads.len() as u16).to_le_bytes());
+        mem.write_slice(&idx, GuestAddress(AVAIL + 2)).unwrap();
+        for (i, h) in heads.iter().enumerate() {
+            mem.write_slice(&h.to_le_bytes(), GuestAddress(AVAIL + 4 + (i as u64) * 2)).unwrap();
+        }
+        // used ring idx = 0
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2)).unwrap();
+        mem
+    }
+
+    fn read_event(mem: &GuestMemoryMmap, off: u64) -> InputEvent {
+        let mut b = [0u8; 8];
+        mem.read_slice(&mut b, GuestAddress(BUF + off)).unwrap();
+        InputEvent {
+            type_: u16::from_le_bytes([b[0], b[1]]),
+            code: u16::from_le_bytes([b[2], b[3]]),
+            value: u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        }
+    }
+
+    fn used_idx(mem: &GuestMemoryMmap) -> u16 {
+        let mut b = [0u8; 2];
+        mem.read_slice(&mut b, GuestAddress(USED + 2)).unwrap();
+        u16::from_le_bytes(b)
+    }
+
+    #[test]
+    fn empty_buffers_are_not_consumed_without_events() {
+        let mut dev = VirtioInput::new(InputKind::Keyboard, 27);
+        let mem = setup(&mut dev, &[0, 0, 0], 64, false);
+        // No pending events: flush must do nothing and NOT advance the avail cursor.
+        assert!(!dev.flush_events(&mem));
+        assert_eq!(used_idx(&mem), 0);
+        assert_eq!(dev.last_avail, 0);
+        // Now push a key; exactly ONE buffer is filled, one used entry posted, one avail consumed.
+        dev.pending.push_back(InputEvent::key(30, true));
+        dev.pending.push_back(InputEvent::syn());
+        assert!(dev.flush_events(&mem));
+        assert_eq!(used_idx(&mem), 1);
+        assert_eq!(dev.last_avail, 1);
+        assert_eq!(read_event(&mem, 0).type_, EV_KEY);
+        assert_eq!(read_event(&mem, 0).code, 30);
+        assert_eq!(read_event(&mem, 8).type_, EV_SYN);
+    }
+
+    #[test]
+    fn multi_descriptor_chain_fills_at_correct_offsets() {
+        let mut dev = VirtioInput::new(InputKind::Keyboard, 27);
+        let mem = setup(&mut dev, &[0], 32, true); // two descriptors of 16 bytes = 2 events each
+        // Push 4 events (fills both halves) — offset math must place events 2,3 in the SECOND desc.
+        dev.pending.push_back(InputEvent::key(30, true));
+        dev.pending.push_back(InputEvent::syn());
+        dev.pending.push_back(InputEvent::key(30, false));
+        dev.pending.push_back(InputEvent::syn());
+        assert!(dev.flush_events(&mem));
+        // Event 0/1 in desc0 (BUF+0, BUF+8), events 2/3 in desc1 (BUF+16, BUF+24).
+        assert_eq!(read_event(&mem, 0).code, 30);
+        assert_eq!(read_event(&mem, 0).value, 1);
+        assert_eq!(read_event(&mem, 16).code, 30);
+        assert_eq!(read_event(&mem, 16).value, 0);
+        assert_eq!(read_event(&mem, 24).type_, EV_SYN);
+    }
+
+    #[test]
+    fn appended_syn_only_when_batch_does_not_end_on_syn() {
+        let mut dev = VirtioInput::new(InputKind::Keyboard, 27);
+        let mem = setup(&mut dev, &[0], 64, false);
+        dev.pending.push_back(InputEvent::key(30, true)); // no SYN queued
+        assert!(dev.flush_events(&mem));
+        assert_eq!(read_event(&mem, 0).type_, EV_KEY);
+        assert_eq!(read_event(&mem, 8).type_, EV_SYN); // appended
+    }
 }
