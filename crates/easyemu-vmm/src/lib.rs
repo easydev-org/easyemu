@@ -609,7 +609,10 @@ impl MicroVm {
         // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
         let cmdline = {
             let base = config.cmdline.clone().unwrap_or_default();
-            if acpi_off {
+            // Only auto-inject when the caller did not already hand-write a virtio_mmio.device hint —
+            // otherwise we would append a second (conflicting) hint for the same address (qemu skips
+            // this too; a user-supplied hint is authoritative).
+            if acpi_off && !base.contains("virtio_mmio.device=") {
                 // qemu microvm_fix_kernel_cmdline: append a virtio_mmio.device hint per attached
                 // transport so an acpi=off guest (Linux/FreeBSD/NetBSD Firecracker configs) discovers
                 // the devices without ACPI. Layout: base+i*512, IRQ = virtio_irq_base + i.
