@@ -29,28 +29,21 @@ pub struct BuiltAcpi {
 }
 
 fn checksum(bytes: &mut [u8]) {
+    // Retained for the AML/embedded paths; the generic table header+checksum now goes through
+    // acpi_tables::sdt::Sdt (see `table`). This simple closure-of-sum is still used for the RSDP
+    // (which is not an Sdt) and for tests that poke raw table bytes.
     let sum: u8 = bytes.iter().fold(0u8, |a, b| a.wrapping_add(*b));
     let fix = (!sum).wrapping_add(1);
-    // the checksum byte is at offset 9 for every ACPI table header
     bytes[9] = fix;
 }
 
-/// A 36-byte ACPI table header followed by `body`, checksummed.
+/// A 36-byte ACPI table header followed by `body`, checksummed — built by the rust-vmm
+/// `acpi_tables` crate's `Sdt` (header layout, OEM fields, and checksum), then the raw body appended.
 fn table(sig: &[u8; 4], oem_id: &[u8; 6], oem_table: &[u8; 8], rev: u8, body: &[u8]) -> Vec<u8> {
-    let len = 36 + body.len();
-    let mut t = Vec::with_capacity(len);
-    t.extend_from_slice(sig);
-    t.extend_from_slice(&(len as u32).to_le_bytes());
-    t.push(rev);
-    t.push(0); // checksum placeholder
-    t.extend_from_slice(oem_id);
-    t.extend_from_slice(oem_table);
-    t.extend_from_slice(&1u32.to_le_bytes()); // oem revision
-    t.extend_from_slice(b"EASY"); // creator id
-    t.extend_from_slice(&1u32.to_le_bytes()); // creator revision
-    t.extend_from_slice(body);
-    checksum(&mut t);
-    t
+    use acpi_tables::sdt::Sdt;
+    let mut sdt = Sdt::new(*sig, 36, rev, *oem_id, *oem_table, 1);
+    sdt.append_slice(body);
+    sdt.as_slice().to_vec()
 }
 
 /// Build the tables. `mmio` are the virtio-mmio devices to expose.
@@ -1139,6 +1132,7 @@ mod extra_dsdt_tests {
         assert!(contains(b"_S5_"), "_S5 package (4-char padded name)");
     }
 }
+
 
 
 
