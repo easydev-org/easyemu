@@ -158,6 +158,14 @@ pub enum VmmError {
 /// A booted-or-bootable microvm.
 static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// vCPU thread ids for the stall watchdog (diagnostic).
+static AP_TIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
+/// Millisecond timestamp of the last vCPU exit, for the stall watchdog (diagnostic).
+static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn now_millis() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
 /// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
@@ -504,6 +512,33 @@ if true {
         }
         vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
         tracing::info!(count = routes.len(), "gsi routing installed");
+    } else {
+        // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
+        // each pointing at the BSP LAPIC — because the userspace IOAPIC raises a GSI by SIGNALING that
+        // route (KVM_SIGNAL_MSI), and the kernel needs the route to exist to deliver it to a LAPIC
+        // (kvm_arch_init_irq_routing "reserve MSI routes for signaling interrupts to the local apics").
+        // Without these, a userspace-IOAPIC-delivered interrupt (timer GSI2, serial GSI4, ...) has no
+        // route and is dropped, which is how the 2-vCPU boot wedges. We build MSI routes for GSI 0..23.
+        let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::new();
+        for gsi in 0..24u32 {
+            let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
+            e.gsi = gsi;
+            e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+            e.flags = 0;
+            // Fixed delivery, physical destination LAPIC 0 (BSP), vector 0 (the userspace IOAPIC sets the
+            // real vector via the MSI data it signals; the route just names the GSI->LAPIC mapping).
+            e.u.msi = kvm_bindings::kvm_irq_routing_msi {
+                address_lo: 0xFEE0_0000,
+                address_hi: 0,
+                data: 0,
+                ..Default::default()
+            };
+            entries.push(e);
+        }
+        let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
+        for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) { *slot = *ent; }
+        vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
+        tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
     }
 }
     Ok(())
@@ -1837,25 +1872,14 @@ impl MicroVm {
             // timer vector (0xec, from its LVT timer) to the BSP LAPIC via KVM_SIGNAL_MSI ~1kHz, so a
             // parked idle vCPU is woken to service the clock event. Without this, under split the guest
             // goes fully idle at systemd startup and never wakes (MEASURED: 295 -> 420 lines).
-            if self.split_irqchip {
-                use std::os::fd::{AsRawFd, FromRawFd};
-                // SAFETY: `self.vm` holds a valid fd; dup() returns a new fd or -1 and the result is checked.
-                let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
-                if vmfd >= 0 {
-                    std::thread::spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_micros(1000));
-                        // Inject the guest's LAPIC timer vector (0xec) to BSP and AP (dest 0 and 1).
-                        for dest in [0u32, 1u32] {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: 0xFEE0_0000 | (dest << 12), address_hi: 0, data: 0xec,
-                                flags: 0, devid: 0, pad: [0; 12],
-                            };
-                            // SAFETY: `msi` is a valid, initialized kvm_msi on the stack for the duration of the ioctl; vmfd is valid.
-                            let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64 as _, &msi as *const _) };
-                        }
-                    });
-                }
-            }
+            // split-irqchip keeps the LAPIC IN-KERNEL (only PIC/IOAPIC are userspace). So KVM itself
+            // arms each vCPU's LAPIC timer from MSR_IA32_TSCDEADLINE (the guest's clockevent) and delivers
+            // it on time — exactly as qemu's split mode does. The old 1kHz fake injection of vector 0xec
+            // to both CPUs was WRONG: it injected the timer vector even when the guest had NOT armed its
+            // timer, so every vCPU saw "Spurious LAPIC timer interrupt" and the AP's interrupt/APIC state
+            // was corrupted — a prime suspect for the 2-vCPU stall. We no longer inject a synthetic timer;
+            // the in-kernel LAPIC handles the real TSC-deadline. (If a guest chooses PIT/periodic instead,
+            // it programs IOAPIC0 GSI2, which the userspace IOAPIC tick below services.)
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                 std::thread::spawn(move || {
                     if !uefi_tick {
@@ -1927,8 +1951,10 @@ impl MicroVm {
             // shared Arc<Mutex<File>>; dup its raw fd into an independent File for the AP thread.
             let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|arc| {
                 use std::os::unix::io::AsRawFd;
-                if false {
-                    return std::fs::OpenOptions::new().create(true).append(true).open("/tmp/ap-serial.log").ok();
+                // AP_SERFILE: capture the AP's serial output to its own file so it can be read in
+                // isolation from the BSP's (diagnostic for the 2-vCPU stall).
+                if let Ok(path) = std::env::var("AP_SERFILE") {
+                    return std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
                 }
                 let f = arc.lock().ok()?;
                 // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
@@ -1936,7 +1962,10 @@ impl MicroVm {
                 // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
                 if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
             });
+            let ap_msr_indices: Vec<u32> = self._kvm.get_msr_index_list()
+                .map(|l| l.as_slice().to_vec()).unwrap_or_default();
             for ap in 1..self.vcpus {
+                let ap_msr_indices = ap_msr_indices.clone();
                 let mut ap_vcpu = match self.vm.create_vcpu(ap as u64) {
                     Ok(v) => v,
                     Err(e) => { tracing::warn!(ap, err = %e, "create AP vcpu failed"); break; }
@@ -1983,6 +2012,25 @@ impl MicroVm {
                     // the in-kernel LAPIC deliver IPIs/timer to the AP.
                     if let Ok(lapic) = ap_vcpu.get_lapic() {
                         let _ = ap_vcpu.set_lapic(&lapic);
+                    }
+                    // PER-AP MSR ROUND-TRIP (qemu parity): qemu does KVM_GET_MSR_INDEX_LIST +
+                    // GET/SET of EVERY supported MSR on EACH vCPU, not just the BSP. This forces KVM to
+                    // materialize every per-vCPU MSR — including the LAPIC TSC-deadline/timer MSRs — so
+                    // the AP's idle timer is actually armed. MEASURED: without it the AP's TSC-deadline is
+                    // written by the guest but KVM never fires it, so the AP stays halted forever (both
+                    // vCPUs park in the idle loop and PID1's async work never runs).
+                    // Per-AP full MSR round-trip (qemu parity), using the index list captured once before
+                    // spawning the AP threads (see `ap_msr_indices`).
+                    if !ap_msr_indices.is_empty() {
+                        use kvm_bindings::{kvm_msr_entry, Msrs};
+                        if let Ok(mut msrs) = Msrs::new(ap_msr_indices.len()) {
+                            for (slot, idx) in msrs.as_mut_slice().iter_mut().zip(ap_msr_indices.iter()) {
+                                *slot = kvm_msr_entry { index: *idx, reserved: 0, data: 0 };
+                            }
+                            let got = ap_vcpu.get_msrs(&mut msrs).unwrap_or(0);
+                            if got > 0 { let _ = ap_vcpu.set_msrs(&msrs); }
+                            tracing::info!(ap, n = ap_msr_indices.len(), got, "AP MSR round-trip");
+                        }
                     }
                     // Mirror the BSP's MTRR/MSR boot setup on each AP. MEASURED: with only the BSP
                     // configured, the kernel logged "mtrr: your CPUs had inconsistent MTRRdefType
@@ -2033,8 +2081,33 @@ impl MicroVm {
                 });
                 let smem_ap = self.memory.clone();
                 std::thread::spawn(move || {
+                    // SAFETY: pthread_self() takes no args.
+                    let ap_tid = unsafe { libc::pthread_self() } as u64;
+                    AP_TIDS.lock().unwrap().push(ap_tid);
                     let mut cnt = [0u64; 8];
+                    let stall_dbg = std::env::var("EASYEMU_STALL").is_ok();
+                    let mut last_dump = std::time::Instant::now();
                     loop {
+                        if stall_dbg && last_dump.elapsed().as_secs() >= 6 {
+                            last_dump = std::time::Instant::now();
+                            if let (Ok(r), Ok(sr)) = (ap_vcpu.get_regs(), ap_vcpu.get_sregs()) {
+                                let mp = ap_vcpu.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
+                                let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                                use kvm_bindings::{kvm_msr_entry, Msrs};
+                                let rd = |idx: u32| -> u64 {
+                                    Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:idx,reserved:0,data:0}; ap_vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                };
+                                let tscdl = rd(0x6e0); let tsc = rd(0x10);
+                                let lapic_timer = ap_vcpu.get_lapic().ok().map(|l| {
+                                    let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
+                                    (g(0x320), g(0x380), g(0x390)) // LVT timer, initial count, current count
+                                });
+                                tracing::warn!(ap, rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0), mp,
+                                    tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl),
+                                    tscdl_past=(tscdl!=0 && tscdl<=tsc), lapic=?lapic_timer, stack=%stack, "AP PERIODIC STACK");
+                            }
+                        }
+                        LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
                         match ap_vcpu.run() {
                             Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => { tracing::warn!(ap, "AP shutdown/ierr"); break; }
                             Ok(VcpuExit::MmioRead(_, data)) => { cnt[2]+=1; for b in data.iter_mut() { *b = 0; } }
@@ -2150,6 +2223,27 @@ impl MicroVm {
             // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
             let _ = &self.input_events;
         }
+        // STALL WATCHDOG (diagnostic): if EASYEMU_STALL is set, kick the BSP + all AP threads with
+        // SIGUSR1 when no vCPU exit has happened for ~8s, so each dumps its kernel stack in-thread.
+        if std::env::var("EASYEMU_STALL").is_ok() {
+            LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_secs(2));
+                let last = LAST_EXIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                if now_millis().saturating_sub(last) < 8000 { continue; }
+                let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                if t != 0 {
+                    // SAFETY: t is the BSP's pthread_t; pthread_kill only signals that thread.
+                    unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                }
+                for tid in AP_TIDS.lock().unwrap().iter().copied() {
+                    if tid != 0 {
+                        // SAFETY: tid came from an AP thread's pthread_self; signal only.
+                        unsafe { libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1); }
+                    }
+                }
+            });
+        }
         // EXIT PROFILE is a debug-only per-second exit-reason histogram (RUST_LOG=debug).
         let profile = tracing::enabled!(tracing::Level::DEBUG);
         let mut cnt = [0u64; 8];
@@ -2181,6 +2275,7 @@ impl MicroVm {
                 snapshot::service(&vcpu);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
+            LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
             self.drive_irq_lines();
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2202,6 +2297,23 @@ impl MicroVm {
             // drive_irq_lines() and then re-enters KVM_RUN.
             if let Err(e) = &run_result {
                 if e.errno() == libc::EINTR {
+                    if std::env::var("EASYEMU_STALL").is_ok() {
+                        if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
+                            let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                            use kvm_bindings::{kvm_msr_entry, Msrs};
+                            let rd = |idx: u32| -> u64 {
+                                Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:idx,reserved:0,data:0}; vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                            };
+                            let tscdl = rd(0x6e0); let tsc = rd(0x10);
+                            let lapic = vcpu.get_lapic().ok().map(|l| {
+                                let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
+                                (g(0x320), g(0x380), g(0x390))
+                            });
+                            tracing::warn!(rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0),
+                                tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl), tscdl_past=(tscdl!=0&&tscdl<=tsc),
+                                lapic=?lapic, stack=%stack, "BSP STALL STACK");
+                        }
+                    }
                     continue;
                 }
             }
@@ -3138,8 +3250,11 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
             0x1 => {
                 // EAX: stepping=3, model=0xE (extended), family=6, proc type=0.  -> 0x000506e3
                 e.eax = 0x0005_06e3;
-                // EBX: brand=0, CLFLUSH=8, logical processors=1, initial APIC id=0.
-                e.ebx = 0x0001_0800;
+                // EBX: brand=0, CLFLUSH=8, logical processors = ncpus (bits 23:16), initial APIC
+                // id = this vCPU (bits 31:24). MEASURED: hardcoding logical=1/APIC=0 while leaf 0xB
+                // reports ncpus CPUs makes the SMP kernel see an inconsistent topology and wedge
+                // during secondary bringup; the two leaves must agree.
+                e.ebx = 0x0000_0800 | ((ncpus.max(1) & 0xff) << 16) | ((apic_id & 0xff) << 24);
                 // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
                 let model_ecx: u32 = 0x7ffa_3203
                     & !(if tsc_deadline { 0 } else { 1 << 24 });
