@@ -30,3 +30,5 @@ virtio-queue = "0.18"
 vmm-sys-util = "0.15"
 # Legacy device emulation (16550A UART). rust-vmm.
 vm-superio = "0.8"
+# zerocopy: repr(C) ACPI subtable structs for the acpi_tables MADT builder.
+zerocopy = { version = "0.8", features = ["derive"] }

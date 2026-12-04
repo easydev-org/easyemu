@@ -15,6 +15,12 @@
 pub const RSDP_ADDR: u64 = 0x000E_0000;
 pub const TABLES_ADDR: u64 = 0x000E_1000;
 
+// The `aml_as_bytes!` macro expands to `impl Aml for $x { fn to_aml_bytes(&self, sink: &mut dyn
+// AmlSink) ... }` using bare trait names, so bring them into scope for our subtable structs.
+use acpi_tables::{Aml, AmlSink};
+// `IntoBytes::as_bytes` is what `aml_as_bytes!` calls on our zerocopy structs.
+use zerocopy::IntoBytes as _;
+
 /// A virtio-mmio device to describe in the DSDT.
 pub struct MmioDev {
     pub uid: u8,
@@ -46,6 +52,51 @@ fn table(sig: &[u8; 4], oem_id: &[u8; 6], oem_table: &[u8; 8], rev: u8, body: &[
     sdt.as_slice().to_vec()
 }
 
+// ---- MADT subtable structures (fed to acpi_tables' MADT::add_structure) ----------------------------
+//
+// acpi_tables 0.2 models the MADT header and a few structures, but not the x2APIC Processor Local
+// APIC (type 9) or Interrupt Source Override (type 2) that our x2APIC guests require. We define them
+// here as repr(C, packed) + zerocopy (IntoBytes/Immutable) so MADT::add_structure accepts them, and
+// implement `Aml` via the crate's `aml_as_bytes!` macro (the same mechanism its own tables use). This
+// lets the whole MADT go through the crate (header, checksum, structure list) instead of hand bytes.
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
+struct X2Apic {
+    r#type: u8,
+    length: u8,
+    reserved: u16,
+    x2apic_id: u32,
+    flags: u32,
+    acpi_uid: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
+struct IoApic {
+    r#type: u8,
+    length: u8,
+    io_apic_id: u8,
+    reserved: u8,
+    io_apic_addr: u32,
+    gsi_base: u32,
+}
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
+struct IsoOverride {
+    r#type: u8,
+    length: u8,
+    bus: u8,
+    source: u8,
+    gsi: u32,
+    flags: u16,
+}
+
+acpi_tables::aml_as_bytes!(X2Apic);
+acpi_tables::aml_as_bytes!(IoApic);
+acpi_tables::aml_as_bytes!(IsoOverride);
+
 /// Build the tables. `mmio` are the virtio-mmio devices to expose.
 /// MCFG (PCI ECAM) description, when the machine has a PCI host bridge.
 pub struct Ecam {
@@ -63,49 +114,42 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
-    // ---- MADT (APIC): header + [local APIC per cpu] + [IOAPIC] + [IRQ0 override] ----
-    let mut madt = Vec::new();
-    madt.extend_from_slice(&0xFEE0_0000u32.to_le_bytes()); // local APIC address
-    madt.extend_from_slice(&1u32.to_le_bytes()); // flags: PC-AT compat (8259 present)
+    // ---- MADT (APIC): built with acpi_tables' MADT; x2APIC (type 9) + IOAPIC (type 1) + IRQ0
+    //      override (type 2) are our own zerocopy subtable structs fed via add_structure. ----
+    let mut madt = acpi_tables::madt::MADT::new(
+        oem_id,
+        *b"EASYEMAD",
+        1,
+        acpi_tables::madt::LocalInterruptController::Address(0xFEE0_0000),
+    );
     for cpu in 0..ncpus {
-        // = TYPE 9: PROCESSOR LOCAL x2APIC (the modern structure) ==========================
-        // MEASURED: with only a type-0 (xAPIC) LAPIC entry while the guest runs in x2APIC mode, the
-        // guest's x2APIC LAPIC timer never fires and the boot parks in HLT at systemd coldplug. QEMU
-        // emits type 9 in x2apic mode (hw/i386/acpi-common.c). Type 9 is 16 bytes:
-        //   type(1) len(1) reserved(2) x2apic_id(4) flags(4) acpi_uid(4)
-        madt.push(9); // type 9
-        madt.push(16); // length
-        madt.extend_from_slice(&0u16.to_le_bytes()); // reserved
-        madt.extend_from_slice(&(cpu as u32).to_le_bytes()); // x2APIC ID
-        madt.extend_from_slice(&1u32.to_le_bytes()); // flags: enabled
-        madt.extend_from_slice(&(cpu as u32).to_le_bytes()); // ACPI processor UID
+        // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
+        // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
+        madt.add_structure(X2Apic { r#type: 9, length: 16, reserved: 0,
+            x2apic_id: cpu as u32, flags: 1, acpi_uid: cpu as u32 });
     }
-    // type 1: IOAPIC
-    madt.push(1);
-    madt.push(12);
-    madt.push(0); // IOAPIC id
-    madt.push(0); // reserved
-    madt.extend_from_slice(&0xFEC0_0000u32.to_le_bytes());
-    madt.extend_from_slice(&ioapic_gsi_base.to_le_bytes());
-    // type 1: second IOAPIC (ioapic2), matching qemu microvm's default. id 1 at 0xfed00000 with GSI base
-    // 24 (IO_APIC_SECONDARY_IRQBASE). Only emitted for the microvm shape (virtio-mmio present, no PCI
-    // host bridge): the virtio IRQs are routed there (GSIs 24+), emulated in userspace (module ioapic).
+    madt.add_structure(IoApic { r#type: 1, length: 12, io_apic_id: 0, reserved: 0,
+        io_apic_addr: 0xFEC0_0000, gsi_base: ioapic_gsi_base });
+    // Second IOAPIC (ioapic2) for the microvm shape (virtio-mmio present, no PCI host bridge):
+    // id 1 at 0xFED00000, GSI base 24 — matches qemu's IO_APIC_SECONDARY_IRQBASE default.
     if ecam.is_none() && !mmio.is_empty() {
-        madt.push(1);
-        madt.push(12);
-        madt.push(1); // IOAPIC id = 1
-        madt.push(0); // reserved
-        madt.extend_from_slice(&0xFED0_0000u32.to_le_bytes());
-        madt.extend_from_slice(&24u32.to_le_bytes()); // GSI base 24
+        madt.add_structure(IoApic { r#type: 1, length: 12, io_apic_id: 1, reserved: 0,
+            io_apic_addr: 0xFED0_0000, gsi_base: 24 });
     }
-    // type 2: interrupt source override IRQ0 -> GSI2
-    madt.push(2);
-    madt.push(10);
-    madt.push(0); // bus 0 (ISA)
-    madt.push(0); // source IRQ0
-    madt.extend_from_slice(&2u32.to_le_bytes()); // GSI 2
-    madt.extend_from_slice(&0u16.to_le_bytes()); // flags: conforming
-    let madt_tbl = table(b"APIC", &oem_id, b"EASYEMAD", 1, &madt);
+    // TYPE 2 interrupt source override: ISA IRQ0 -> GSI2 (the 8254 timer line).
+    madt.add_structure(IsoOverride { r#type: 2, length: 10, bus: 0, source: 0, gsi: 2, flags: 0 });
+    let mut madt_tbl: Vec<u8> = Vec::new();
+    madt.to_aml_bytes(&mut madt_tbl);
+    // The crate's MADT serializes a *complete* APIC table (its own 36-byte header + structures), so we
+    // use those bytes directly. Patch the PC-AT compatibility flag (table offset 40 = header 36 + local
+    // APIC addr 4) to 1 — the crate hardcodes 0 but our guests need the legacy-8259 bit (qemu sets it) —
+    // then recompute the table checksum (byte 9) so the table stays valid.
+    if madt_tbl.len() >= 44 {
+        madt_tbl[40..44].copy_from_slice(&1u32.to_le_bytes());
+        madt_tbl[9] = 0;
+        let sum: u8 = madt_tbl.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+        madt_tbl[9] = (!sum).wrapping_add(1);
+    }
 
     // ---- DSDT: the PCI host bridge + one Device per virtio-mmio ----
     let mut dsdt_body = Vec::new();

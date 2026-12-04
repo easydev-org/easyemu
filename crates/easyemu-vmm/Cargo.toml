@@ -20,3 +20,4 @@ acpi_tables = { workspace = true }
 virtio-queue = { workspace = true }
 vmm-sys-util = { workspace = true }
 vm-superio = { workspace = true }
+zerocopy = { workspace = true }
