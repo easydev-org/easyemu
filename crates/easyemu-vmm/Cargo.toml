@@ -18,5 +18,4 @@ linux-loader = { workspace = true }
 libc = "0.2"
 acpi_tables = { workspace = true }
 virtio-queue = { workspace = true }
-virtio-bindings = { workspace = true }
 vmm-sys-util = { workspace = true }

@@ -27,5 +27,4 @@ linux-loader = { version = "0.14", features = ["bzimage", "elf"] }
 # ACPI table/AML generation for virtio-mmio discovery (the shared kernel has no CMDLINE_DEVICES).
 acpi_tables = "0.2"
 virtio-queue = "0.18"
-virtio-bindings = "0.2"
 vmm-sys-util = "0.15"
