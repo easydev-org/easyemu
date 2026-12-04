@@ -360,8 +360,6 @@ pub struct MicroVm {
     vcpus: u8,
     /// Bring up secondary vCPUs (APIC INIT/SIPI). From `machine.smp`.
     smp: bool,
-    /// PVH `%rbx` start_info bias (FreeBSD 0x80000000, NetBSD 0). From `machine.pvh_rbx_bias`.
-    pvh_rbx_bias: u64,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -1056,7 +1054,7 @@ impl MicroVm {
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
-            kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
+            kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
     }
 
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -1211,7 +1209,7 @@ impl MicroVm {
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
-            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
+            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
     }
 
     /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
@@ -1324,7 +1322,7 @@ impl MicroVm {
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
-            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp, pvh_rbx_bias: config.pvh_rbx_bias })
+            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -1383,13 +1381,16 @@ impl MicroVm {
             }
         } else {
             // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
-            // BIAS: FreeBSD's Xen-derived PVH stub (hammer_time_xen) reads the start_info at
-            // `%rbx - 0x80000000` (KERNBASE virtual convention), so it needs %rbx = phys + 0x80000000.
-            // NetBSD's GENPVH stub uses the raw physical address. `machine.pvh_rbx_bias` selects the bias.
-            let bias: u64 = self.pvh_rbx_bias;
+            // %rbx is the RAW PHYSICAL address of hvm_start_info, exactly as qemu's pvh_main passes it
+            // and as the x86/HVM direct boot ABI specifies. FreeBSD's hammer_time_xen deliberately does
+            // `start_info = %rbx - 0x80000000` to form the KERNBASE virtual alias; the kernel's initial
+            // page tables map that alias back to the same physical page. Passing a pre-biased %rbx makes
+            // the kernel subtract twice, leaving a raw physical pointer used as virtual -> bogus memory
+            // map -> CR3 far outside RAM -> #PF (KVM_EXIT_INTERNAL_ERROR DELIVERY_EV). NetBSD reads the raw
+            // address directly. Both want the raw physical value, so there is no bias to apply.
             kvm_bindings::kvm_regs {
                 rflags: 0x2,
-                rbx: PVH_START_INFO_ADDR.wrapping_add(bias),
+                rbx: PVH_START_INFO_ADDR,
                 rip: entry,
                 ..Default::default()
             }

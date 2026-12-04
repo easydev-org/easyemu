@@ -150,12 +150,6 @@ pub struct MachineConfig {
     /// runtime via `MicroVm::hotplug_disk` (the guest's virtio-mmio driver binds when the device appears).
     #[serde(default)]
     pub hotplug: bool,
-    /// PVH boot: bias added to the `%rbx` start_info pointer. FreeBSD's Xen-derived PVH stub reads the
-    /// start_info at `%rbx - 0x80000000` (so it needs 0x80000000); NetBSD's GENPVH stub uses the raw
-    /// physical address (0). Default 0.
-    #[serde(default)]
-    pub pvh_rbx_bias: u64,
-
     // --- microvm: direct boot -------------------------------------------------------
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<String>,
@@ -274,7 +268,7 @@ mod tests {
             memory_mib: 1536,
             vcpus: 4,
             acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, hotplug: false, pvh_rbx_bias: 0,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, hotplug: false,
             kernel: Some("/k".into()),
             initrd: None,
             cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
@@ -303,7 +297,7 @@ mod tests {
             memory_mib: 2048,
             vcpus: 4,
             acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, hotplug: false, pvh_rbx_bias: 0,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, hotplug: false,
             kernel: None,
             initrd: None,
             cmdline: None,

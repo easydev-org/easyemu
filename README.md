@@ -32,7 +32,6 @@ variables. See `examples/net-tap.toml` for a complete file. The knobs:
 | `pci` | `false` | PCIe host bridge (ECAM/MCFG) |
 | `nvme` / `ahci` | `false` | NVMe / SATA controllers (imply `pci = true`) |
 | `input` | `false` | virtio-input keyboard+tablet over virtio-mmio (guest needs `CONFIG_VIRTIO_INPUT`) |
-| `pvh_rbx_bias` | `0` | PVH `%rbx` start_info bias (FreeBSD `0x80000000`, NetBSD `0`) |
 
 `[net]` / `[share]` / `[display]` describe the TAP, host HTTP share and VNC; see `docs/network.md`.
 
