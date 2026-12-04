@@ -43,6 +43,7 @@ pub mod vnc;
 pub mod virtio_net;
 pub mod tap;
 pub mod bus;
+pub mod multiboot;
 pub mod metrics;
 pub mod virtio_balloon;
 pub mod share;
@@ -243,6 +244,8 @@ fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -
 enum KernelFormat {
     BzImage,
     Pvh,
+    /// Multiboot v1 (Unikraft etc.): 32-bit protected mode, %eax=0x2BADB002, %ebx=&multiboot_info.
+    Multiboot,
     /// UEFI: the vCPU is entered at the x86 reset vector and runs OVMF (the `pc` machine). No kernel
     /// is loaded by easyemu - the firmware finds and boots the disk.
     Uefi,
@@ -633,7 +636,27 @@ impl MicroVm {
                 .map_err(|e| VmmError::Load(format!("seek {kernel}: {e}")))?;
         }
         let is_elf = magic == [0x7f, b'E', b'L', b'F'];
-        let (kernel_format, setup_header, pvh_entry) = if is_elf {
+        // An ELF may be a PVH kernel (NetBSD/FreeBSD) or a Multiboot kernel (Unikraft). Multiboot is
+        // detected by its header magic+checksum in the first 8 KiB; it is checked FIRST because
+        // linux-loader's Elf::load rejects a multiboot ELF32 (`InvalidProgramHeaderSize`).
+        let mb_header = if is_elf {
+            use std::io::{Read, Seek};
+            let mut all = Vec::new();
+            let _ = image.seek(std::io::SeekFrom::Start(0));
+            let _ = image.read_to_end(&mut all);
+            let _ = image.seek(std::io::SeekFrom::Start(0));
+            if multiboot::find_header(&all).is_ok() { Some(all) } else { None }
+        } else { None };
+
+        let (kernel_format, setup_header, pvh_entry) = if is_elf && mb_header.is_some() {
+            // MULTIBOOT: load PT_LOAD segments (ELF32/64) and build multiboot_info.
+            let all = mb_header.as_ref().unwrap();
+            let entry = multiboot::load(&mem, all, config.cmdline.as_deref().unwrap_or(""), mem_size)
+                .map_err(|e| VmmError::Load(format!("multiboot: {e}")))?;
+            tracing::info!(entry = format!("{:#x}", entry),
+                info = format!("{:#x}", multiboot::MB_INFO_ADDR), "loaded Multiboot kernel");
+            (KernelFormat::Multiboot, None, Some(entry))
+        } else if is_elf {
             // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
             // 32-bit entry point parsed from the ELF note.
             let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
@@ -886,6 +909,11 @@ impl MicroVm {
                         .map_err(|e| VmmError::Memory(e.to_string()))?;
                 }
                 KERNEL_LOAD_ADDR + 0x200
+            }
+            KernelFormat::Multiboot => {
+                // multiboot::load already loaded the segments and wrote multiboot_info + mmap +
+                // cmdline; the entry point is all this arm needs to return.
+                pvh_entry.ok_or_else(|| VmmError::Load("multiboot kernel has no entry point".into()))?
             }
             KernelFormat::Pvh => {
                 // Command line: zero-terminated ASCII, reachable below 1 MiB.
@@ -1242,7 +1270,7 @@ impl MicroVm {
     /// descriptor has limit 0xffff_ffff, a real TSS (limit 0x67), %rbx = hvm_start_info, and NO rsp
     /// (the guest sets up its own stack). This is the value-for-value PVH contract; the 32-bit stub in
     /// the kernel then switches itself to long mode.
-    fn setup_pvh_boot(&self, vcpu: &kvm_ioctls::VcpuFd, entry: u64) -> Result<(), VmmError> {
+    fn setup_pvh_boot(&self, vcpu: &kvm_ioctls::VcpuFd, entry: u64, multiboot: bool) -> Result<(), VmmError> {
         let gdt_table: [u64; 4] = [
             gdt_entry(0, 0, 0),                    // NULL
             gdt_entry(0xc09b, 0, 0xffff_ffff),     // CODE: 32-bit, g=1, db=1
@@ -1282,21 +1310,36 @@ impl MicroVm {
         sregs.efer &= !(EFER_LME | EFER_LMA);
         vcpu.set_sregs(&sregs)?;
 
-        // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
-        // BIAS: FreeBSD's Xen-derived PVH stub (hammer_time_xen) reads the start_info at
-        // `%rbx - 0x80000000` (KERNBASE virtual convention), so it needs %rbx = phys + 0x80000000.
-        // NetBSD's GENPVH stub uses the raw physical address. `machine.pvh_rbx_bias` selects the bias
-        // (0x80000000 for FreeBSD, 0 for NetBSD); default 0 (NetBSD/generic behaviour).
-        let bias: u64 = self.pvh_rbx_bias;
-        let regs = kvm_bindings::kvm_regs {
-            rflags: 0x2,
-            rbx: PVH_START_INFO_ADDR.wrapping_add(bias),
-            rip: entry,
-            ..Default::default()
+        let regs = if multiboot {
+            // MULTIBOOT v1: %eax = 0x2BADB002, %ebx = &multiboot_info; 32-bit PM, paging off.
+            kvm_bindings::kvm_regs {
+                rflags: 0x2,
+                rax: multiboot::MULTIBOOT_BOOT_MAGIC as u64,
+                rbx: multiboot::MB_INFO_ADDR,
+                rip: entry,
+                ..Default::default()
+            }
+        } else {
+            // PVH regs: rflags=2, rbx=start_info, rip=entry; rsp/rbp/rsi all 0.
+            // BIAS: FreeBSD's Xen-derived PVH stub (hammer_time_xen) reads the start_info at
+            // `%rbx - 0x80000000` (KERNBASE virtual convention), so it needs %rbx = phys + 0x80000000.
+            // NetBSD's GENPVH stub uses the raw physical address. `machine.pvh_rbx_bias` selects the bias.
+            let bias: u64 = self.pvh_rbx_bias;
+            kvm_bindings::kvm_regs {
+                rflags: 0x2,
+                rbx: PVH_START_INFO_ADDR.wrapping_add(bias),
+                rip: entry,
+                ..Default::default()
+            }
         };
         vcpu.set_regs(&regs)?;
-        tracing::info!(entry = format!("{:#x}", entry), start_info = format!("{:#x}", PVH_START_INFO_ADDR),
-            "PVH boot: 32-bit protected mode, %rbx=start_info (Firecracker parity)");
+        if multiboot {
+            tracing::info!(entry = format!("{:#x}", entry), info = format!("{:#x}", multiboot::MB_INFO_ADDR),
+                "Multiboot boot: 32-bit protected mode, %eax=0x2BADB002, %ebx=multiboot_info");
+        } else {
+            tracing::info!(entry = format!("{:#x}", entry), start_info = format!("{:#x}", PVH_START_INFO_ADDR),
+                "PVH boot: 32-bit protected mode, %rbx=start_info (Firecracker parity)");
+        }
         Ok(())
     }
 
@@ -1621,7 +1664,8 @@ impl MicroVm {
         }
         match self.kernel_format {
             KernelFormat::BzImage => self.setup_long_mode(&vcpu, self.entry_rip)?,
-            KernelFormat::Pvh => self.setup_pvh_boot(&vcpu, self.entry_rip)?,
+            KernelFormat::Pvh => self.setup_pvh_boot(&vcpu, self.entry_rip, false)?,
+            KernelFormat::Multiboot => self.setup_pvh_boot(&vcpu, self.entry_rip, true)?,
             KernelFormat::Uefi => self.setup_uefi_reset(&vcpu)?,
         }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
