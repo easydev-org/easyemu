@@ -146,6 +146,11 @@ pub struct MachineConfig {
     /// Expose virtio-balloon (over virtio-mmio) for dynamic guest-memory reclaim. Default false.
     #[serde(default)]
     pub balloon: bool,
+    /// Expose a TPM 2.0 (TPM TIS interface over MMIO) backed by an external `swtpm` socket, matching
+    /// qemu's `-tpmdev emulator -device tpm-tis`. The VMM relays the guest's TPM command/response bytes
+    /// to the socket; the TPM implementation itself lives in swtpm (not embedded). Default false.
+    #[serde(default)]
+    pub tpm: bool,
     /// Reserve a spare virtio-mmio slot (slot 6) in the ACPI DSDT so a block device can be HOT-ADDED at
     /// runtime via `MicroVm::hotplug_disk` (the guest's virtio-mmio driver binds when the device appears).
     #[serde(default)]
@@ -268,7 +273,7 @@ mod tests {
             memory_mib: 1536,
             vcpus: 4,
             acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, hotplug: false,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, tpm: false, hotplug: false,
             kernel: Some("/k".into()),
             initrd: None,
             cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
@@ -297,7 +302,7 @@ mod tests {
             memory_mib: 2048,
             vcpus: 4,
             acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, hotplug: false,
+            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, tpm: false, hotplug: false,
             kernel: None,
             initrd: None,
             cmdline: None,

@@ -48,6 +48,7 @@ pub mod snapshot;
 pub mod disk;
 pub mod metrics;
 pub mod virtio_balloon;
+pub mod tpm_tis;
 pub mod share;
 pub mod guest_agent;
 
@@ -107,6 +108,11 @@ const VIRTIO_INPUT_KBD_ADDR: u64 = VIRTIO_MMIO_BASE + 3 * VIRTIO_MMIO_LEN;
 const VIRTIO_INPUT_TAB_ADDR: u64 = VIRTIO_MMIO_BASE + 4 * VIRTIO_MMIO_LEN;
 // Slot 5: virtio-balloon (only when machine.balloon).
 const VIRTIO_BALLOON_ADDR: u64 = VIRTIO_MMIO_BASE + 5 * VIRTIO_MMIO_LEN;
+/// TPM 2.0 TIS over MMIO (only when machine.tpm). The TCG TIS MMIO region lives at 0xFED40000 on x86
+/// (qemu's tpm-tis default), 4 KiB per locality; we expose locality 0 at this base.
+const TPM_TIS_ADDR: u64 = 0xFED4_0000;
+const TPM_TIS_LEN: u64 = 0x1000;
+const TPM_TIS_GSI: u32 = 8;
 // Slot 6: spare slot for a HOT-ADDED virtio-blk (machine.hotplug pre-declares it in the DSDT).
 const VIRTIO_HOTPLUG_ADDR: u64 = VIRTIO_MMIO_BASE + 6 * VIRTIO_MMIO_LEN;
 const VIRTIO_GPU_GSI: u32 = VIRTIO_IRQ_BASE + 2;
@@ -330,6 +336,8 @@ pub struct MicroVm {
     input_tab: Option<virtio_input::VirtioInput>,
     /// virtio-balloon, when machine.balloon. Holds the RAM host base for madvise.
     balloon: Option<virtio_balloon::VirtioBalloonMmio>,
+    /// TPM 2.0 TIS over MMIO, when machine.tpm. Relays TPM commands to an external swtpm socket.
+    tpm: Option<tpm_tis::TpmTis>,
     /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
     hot_blk: Option<VirtioBlkMmio>,
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
@@ -842,6 +850,18 @@ impl MicroVm {
             mmio_devs.push(acpi::MmioDev { uid: 5, addr: VIRTIO_BALLOON_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 5 });
             balloon = Some(dev);
         }
+        // TPM 2.0 TIS over MMIO, when requested. The TPM implementation is external (swtpm); the VMM
+        // connects to its unix socket at <work_dir>/swtpm.sock. The guest's tpm_tis driver binds the
+        // MMIO region at 0xFED40000 (described in the DSDT) and drives commands through the FIFO.
+        let mut tpm: Option<tpm_tis::TpmTis> = None;
+        if config.tpm {
+            let sock = format!("{}/swtpm.sock", config.work_dir.trim_end_matches('/'));
+            tpm = Some(tpm_tis::TpmTis::connect(&sock, TPM_TIS_GSI).map_err(|e| {
+                VmmError::Load(format!("tpm: {e}"))
+            })?);
+            mmio_devs.push(acpi::MmioDev { uid: 7, addr: TPM_TIS_ADDR, len: TPM_TIS_LEN, gsi: TPM_TIS_GSI });
+            tracing::info!(sock = %sock, "TPM 2.0 TIS attached (swtpm backend)");
+        }
         // Reserve slot 6 in the DSDT for a runtime hot-added block device (no device attached yet).
         if config.hotplug {
             mmio_devs.push(acpi::MmioDev { uid: 6, addr: VIRTIO_HOTPLUG_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 6 });
@@ -889,7 +909,7 @@ impl MicroVm {
             let ecam = if pci_bridge.is_some() {
                 Some(acpi::Ecam { base: PCI_ECAM_ADDR, bus_end: 0 })
             } else { None };
-            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam, None, &[]);
+            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam, None, &[], config.tpm);
             mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
             mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
@@ -1052,7 +1072,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, tpm, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
     }
@@ -1167,7 +1187,7 @@ impl MicroVm {
             (6, 0, PCI_SEED_GSI),
         ];
         let lacpi = acpi::build_loader(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
-            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs);
+            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs, config.tpm);
         // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
         let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
         let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
@@ -1204,7 +1224,7 @@ impl MicroVm {
         tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, tpm: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
             pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
@@ -1274,7 +1294,7 @@ impl MicroVm {
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
         let pci_irqs: [(u8, u8, u32); 5] = [(2, 0, PCI_BLK_GSI), (3, 0, PCI_GPU_GSI), (4, 0, PCI_NVME_GSI), (5, 0, PCI_NET_GSI), (6, 0, PCI_SEED_GSI)];
         let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &[],
-            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs);
+            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs, config.tpm);
         mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
         mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
 
@@ -1316,7 +1336,7 @@ impl MicroVm {
             "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
-            input_kbd: None, input_tab: None, balloon: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
+            input_kbd: None, input_tab: None, balloon: None, tpm: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
             cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
@@ -2566,6 +2586,12 @@ impl MicroVm {
                         self.ioapic0.read(addr, &mut data[..]);
                         continue;
                     }
+                    // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
+                    let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+                    if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
+                        if let Some(t) = self.tpm.as_mut() { t.read(tpm_off, data); }
+                        continue;
+                    }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
                     let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
                     let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
@@ -2659,6 +2685,12 @@ impl MicroVm {
                             let v = data.iter().take(4).enumerate().fold(0u32, |a,(i,b)| a|((*b as u32)<<(8*i)));
                             tracing::info!(addr=format!("{:#x}",addr), val=format!("{:#x}",v), sel=self.ioapic0.sel(), "IOAPIC0 WR");
                         }
+                        continue;
+                    }
+                    // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
+                    let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+                    if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
+                        if let Some(t) = self.tpm.as_mut() { t.write(tpm_off, data); }
                         continue;
                     }
                     let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
@@ -2773,6 +2805,15 @@ impl MicroVm {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self) {
+        // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off). Driven before
+        // the virtio-mmio block below, which may `return` early on the ioapic2 layout.
+        if let Some(t) = self.tpm.as_mut() {
+            if std::mem::take(&mut t.deassert) {
+                let _ = self.vm.set_irq_line(TPM_TIS_GSI, false);
+            } else if t.irq_pending {
+                let _ = self.vm.set_irq_line(TPM_TIS_GSI, true);
+            }
+        }
         // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
         if let Some(path) = HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()).take() {
             let wd = self.serial_path_for_tick.clone().and_then(|p| {

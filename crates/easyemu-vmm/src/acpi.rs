@@ -105,12 +105,12 @@ pub struct Ecam {
 }
 
 pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
-    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None, &[])
+    build_with_pci(ncpus, ioapic_gsi_base, mmio, None, None, &[], false)
 }
 
 /// `pci_irqs` lists (device, INTx pin 0..3, GSI) for the _PRT routed from the PCI root. Only the pc
 /// machine supplies entries; microvm passes an empty slice.
-pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)]) -> BuiltAcpi {
+pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)], tpm: bool) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
@@ -165,6 +165,10 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         }
         for d in mmio {
             inner.extend_from_slice(&aml_virtio_dev(d));
+        }
+        // TPM 2.0 TIS at 0xFED40000 (qemu tpm-tis default), when machine.tpm is set.
+        if tpm {
+            inner.extend_from_slice(&aml_tpm(0xFED4_0000, 0x1000, 8));
         }
         // COM1 16550A UART (PNP0501) at 0x3F8, IRQ4. Without a DSDT entry for the serial device, Linux's
         // serial8250 never probes the legacy UART on this (ACPI) machine, so /dev/ttyS0 is never created
@@ -289,11 +293,11 @@ fn put_name(dst: &mut [u8], name: &str) {
 }
 
 /// Build the tables + table-loader + RSDP for the qemu ACPI loader interface.
-pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)]) -> LoaderAcpi {
+pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)], tpm: bool) -> LoaderAcpi {
     // Reuse the existing builder but with *relative* internal pointers. We build the tables with
     // absolute addresses, then subtract TABLES_ADDR to turn every internal pointer into a relative
     // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
-    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs);
+    let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm);
     let mut tables = built.tables;
     // Walk the XSDT: its entries (8-byte, at offset 36..) are absolute table addresses; convert to
     // offsets relative to the blob start (offset 0 = XSDT itself, which is TABLES_ADDR).
@@ -659,6 +663,68 @@ fn aml_pci_prt(pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     }
     out.extend_from_slice(&entries);
     out
+}
+
+/// AML for the TPM 2.0 TIS device: `Device(TPM){ Name(_HID,"MSFT0101"); Name(_UID,0); _CRS{...} }`.
+/// HID `MSFT0101` is what Linux's `tpm_tis`/`tpm_crb` match (qemu's tpm-tis uses it too), so the
+/// guest binds the TIS driver and probes the FIFO at `base`. The _CRS is a Memory32Fixed window plus
+/// the interrupt line, the same shape as the virtio-mmio devices.
+fn aml_tpm(base: u32, len: u32, gsi: u32) -> Vec<u8> {
+    let mut res = Vec::new();
+    // Memory32Fixed (0x86) over the TIS register window.
+    res.push(0x86);
+    res.extend_from_slice(&9u16.to_le_bytes());
+    res.push(0x01); // read/write
+    res.extend_from_slice(&base.to_le_bytes());
+    res.extend_from_slice(&len.to_le_bytes());
+    // Extended Interrupt (0x89): level, active-high, exclusive, one IRQ.
+    res.push(0x89);
+    res.extend_from_slice(&6u16.to_le_bytes());
+    res.push(0x01);
+    res.push(0x01);
+    res.extend_from_slice(&gsi.to_le_bytes());
+    res.push(0x79);
+    res.push(0x00);
+
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    let total = 2 + res.len();
+    assert!(total + 1 < 0x40, "tpm _CRS too big for 1-byte pkglen");
+    crs.push((total + 1) as u8);
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+
+    let mut body = Vec::new();
+    // Name(_HID, "MSFT0101")
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"MSFT0101");
+    body.push(0x00);
+    // Name(_UID, 0)
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, 0);
+    // Name(_STA, 0x0F): present + enabled + shown + functioning.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
+    // Name(_CRS, Buffer{...})
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+
+    let name = b"TPM_";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
 }
 
 fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template body ----
@@ -1066,7 +1132,7 @@ mod tests {
     #[test]
     fn dump_pci_dsdt() {
         let a = build_with_pci(1, 0, &[MmioDev{uid:0,addr:0xFEB0_0E00,len:0x200,gsi:12}],
-            Some(Ecam{base:0xB000_0000, bus_end:0}), None, &[]);
+            Some(Ecam{base:0xB000_0000, bus_end:0}), None, &[], false);
         let t=&a.tables; let mut off=0;
         while off+36<=t.len(){ let sig=&t[off..off+4];
             let len=u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
@@ -1083,7 +1149,7 @@ mod loader_tests {
 
     #[test]
     fn loader_script_and_tables_are_consistent() {
-        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[]);
+        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[], false);
         // Simulate the loader: allocate base 0x40000000, apply AddPointer, AddChecksum, WritePointer.
         let mut mem = la.tables.clone();
         let base: u64 = 0x4000_0000;
@@ -1140,7 +1206,7 @@ mod facp_check {
     fn sum8(b: &[u8]) -> u8 { b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) }
     #[test]
     fn facp_valid_after_full_load() {
-        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[]);
+        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[], false);
         let mut mem = la.tables.clone();
         let base: u64 = 0x3F000000;
         let mut i = 0usize;
@@ -1184,7 +1250,7 @@ mod loader_dump {
     use super::*;
     #[test]
     fn dump_loader_cmds() {
-        let la = build_loader(1, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0}), Some(0x608), &[]);
+        let la = build_loader(1, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0}), Some(0x608), &[], false);
         let mut i=0; let mut n=0;
         while i+QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
             let e=&la.loader[i..i+QEMU_LOADER_ENTRY_SIZE];
