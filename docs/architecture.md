@@ -550,3 +550,28 @@ log 打印出来后停在同一 io_serial_in。
 代码/HLT 无法推进 RCU 静默或完成同步。这是本嵌套 KVM 下 AP 运行期可调度性的深层缺陷;1-vCPU 与
 AP-offline/isolcpus 均正常。真正的修复需让 AP 在 IF=0 串口自旋处被正确唤醒或不再进入该自旋——需对 AP
 的该状态做运行期注入验证(例如强制 AP 串口写路径快速返回),或换裸机 KVM 复核。
+
+### 用 SIGUSR1 打断 KVM_RUN 抓栈(2026-12,突破 ioctl 阻塞)
+外部 GET_REGS 对 parked vCPU 会阻塞。改为:主循环记录最近退出时间;看门狗检测到 >8s 无退出时,
+`pthread_kill` 给 BSP/AP 线程发 SIGUSR1,KVM_RUN 返回 EINTR,随后**在同线程内** `get_regs/get_sregs`,
+按 CR3 走页表读 RSP 处内核栈,符号化(`/tmp/kx/vmlinux.sym`)。实现见 `EASYEMU_STALL`。
+
+抓到的**两核栈**(卡点 ~systemd `bpf-restrict-fs`)均落在 **CPU idle 路径**:
+```
+BSP: pv_native_safe_halt -> default_idle -> arch_cpu_idle -> default_idle_call -> do_idle -> cpu_startup_entry -> start_kernel/kernel_init
+AP : 同上 + start_secondary/common_startup_64 在底
+```
+即**两核都进入 `do_idle`,没有可运行任务**;而 systemd(PID1)在此处既不在 CPU 上、又能被阻塞——
+它是**阻塞在某个等待(非定时器)上,无事件唤醒**。TSC-deadline MSR 已装载但值在**很远的未来**
+(`tsc=0x4d016b30c < tscdl=0x4d89b6460`,`dl_in_past=false`),说明内核认为可以长时间睡眠,不是等定时器。
+
+关键对照:同一 VM `init=/bin/bash` 在 2-vCPU **能完整运行并退出**(313 行) → **用户态 fork/exec 正常**,
+问题**systemd 专有**。且 qemu 同内核同参数 `bpf-restrict-fs → Queued start job` 仅 0.1s。
+
+### 尝试 `EASYEMU_SPLIT_TICK`(split 下用 MSI 注入 LAPIC 定时器向量 0xec)
+split 跳过 GSI0 IRQFD 路由,原 paced-PIT 无效。改为 1kHz 向 BSP LAPIC 注入向量 0xec:行数 290→409
+(有可测提升),但仍在 `bpf-restrict-fs` 停住(409),未到登录。注入 0xfb(重调度 IPI)反而 290。
+
+结论(收敛):systemd 在 `bpf-restrict-fs` 之后准备**首个 fork/executor**,两核随即 idle、无 pending 设备、
+定时器在远期——是 **systemd 特定的等待无事件唤醒**。下一步应抓 **systemd 自身任务的阻塞点**(需从内核
+task list/等待队列读取 PID1 的 stack,而非 idle CPU 的栈),或对 qemu 同点做 task 状态对比。

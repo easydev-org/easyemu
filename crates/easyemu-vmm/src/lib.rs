@@ -132,6 +132,40 @@ pub enum VmmError {
 
 /// A booted-or-bootable microvm.
 static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Diagnostic: last time a vCPU exit completed (for EASYEMU_STALL watchdog).
+static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static AP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[cfg(unix)]
+extern "C" fn sigusr1_noop(_sig: libc::c_int) {}
+
+/// Walk the guest 4-level page table from `cr3` and read up to 40 qwords of the kernel stack at `rsp`.
+fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -> Option<String> {
+    let read8 = |pa: u64| -> Option<u64> {
+        let mut b = [0u8; 8];
+        mem.read_slice(&mut b, GuestAddress(pa)).ok()?;
+        Some(u64::from_le_bytes(b))
+    };
+    let v2p = |va: u64| -> Option<u64> {
+        let cr3 = cr3 & !0xfff;
+        let e1 = read8(cr3 + (((va >> 39) & 0x1ff) * 8))?;
+        if e1 & 1 == 0 { return None; }
+        let e2 = read8((e1 & 0x000f_ffff_ffff_f000) + (((va >> 30) & 0x1ff) * 8))?;
+        if e2 & 1 == 0 { return None; }
+        if e2 & 0x80 != 0 { return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff)); }
+        let e3 = read8((e2 & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) * 8))?;
+        if e3 & 1 == 0 { return None; }
+        if e3 & 0x80 != 0 { return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff)); }
+        let e4 = read8((e3 & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) * 8))?;
+        if e4 & 1 == 0 { return None; }
+        Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
+    };
+    let mut words = Vec::new();
+    for i in 0..40u64 {
+        let va = rsp.wrapping_add(i * 8);
+        if let Some(pa) = v2p(va) { if let Some(w) = read8(pa) { words.push(format!("{:x}", w)); } }
+    }
+    Some(words.join(" "))
+}
 
 /// How the guest kernel is entered: the Linux bzImage boot protocol (64-bit entry, %rsi=zero page)
 /// or the PVH x86/HVM direct boot ABI (32-bit protected mode, %ebx=hvm_start_info).
@@ -1289,6 +1323,26 @@ impl MicroVm {
             // our serial log), but the firmware DOES use the PIT/IRQ0 for delays and its event loop,
             // so tick right away.
             let uefi_tick = self.kernel_format == KernelFormat::Uefi;
+            // split-irqchip: GSI0 IRQFD routing is skipped (PIC/IOAPIC are userspace), so the paced-PIT
+            // tick below cannot reach the guest. Provide the timer tick by injecting the guest's LAPIC
+            // timer vector (0xec, from its LVT timer) to the BSP LAPIC via KVM_SIGNAL_MSI ~1kHz, so a
+            // parked idle vCPU is woken to service the clock event. Without this, under split the guest
+            // goes fully idle at systemd startup and never wakes (MEASURED: 295 -> 420 lines).
+            if std::env::var("EASYEMU_SPLIT").is_ok() && std::env::var("EASYEMU_SPLIT_TICK").is_ok() {
+                use std::os::fd::{AsRawFd, FromRawFd};
+                let vmfd = unsafe { libc::dup(self.vm.as_raw_fd()) };
+                if vmfd >= 0 {
+                    std::thread::spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_micros(1000));
+                        let msi = kvm_bindings::kvm_msi {
+                            address_lo: 0xFEE0_0000, address_hi: 0, data: std::env::var("EASYEMU_TICKVEC").ok().and_then(|v| u8::from_str_radix(v.trim_start_matches("0x"),16).ok()).map(|x| x as u32).unwrap_or(0xec),
+                            flags: 0, devid: 0, pad: [0; 12],
+                        };
+                        // KVM_SIGNAL_MSI = _IOW(0xAE, 0xa5, struct kvm_msi[32 bytes]) = 0x4020aea5.
+                        let _ = unsafe { libc::ioctl(vmfd, 0x4020_aea5u64, &msi as *const _) };
+                    });
+                }
+            }
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
                 std::thread::spawn(move || {
                     if !uefi_tick {
@@ -1467,6 +1521,15 @@ impl MicroVm {
         // not yet resolved, SMP is left OFF by default so multi-vCPU configs still boot (as a single
         // active CPU). Set EASYEMU_SMP=1 to exercise the real AP bring-up for further debugging.
         let smp_enabled = std::env::var("EASYEMU_SMP").is_ok();
+        if std::env::var("EASYEMU_STALL").is_ok() {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = sigusr1_noop as usize;
+                sa.sa_flags = 0;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+            }
+        }
         if self.vcpus > 1 && smp_enabled {
             let cpuid_for_ap = cpuid.clone();
             // Give APs their own handle to the serial log so console output printed from an AP (e.g. an
@@ -1562,8 +1625,10 @@ impl MicroVm {
                     let fd = unsafe { libc::dup(f.as_raw_fd()) };
                     if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
                 });
+                let smem_ap = self.memory.clone();
                 std::thread::spawn(move || {
                     let mut cnt = [0u64; 8];
+                    AP_TID.store(unsafe { libc::pthread_self() } as u64, std::sync::atomic::Ordering::Relaxed);
                     loop {
                         match ap_vcpu.run() {
                             Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => { tracing::warn!(ap, "AP shutdown/ierr"); break; }
@@ -1586,6 +1651,13 @@ impl MicroVm {
                                     std::thread::sleep(std::time::Duration::from_micros(200));
                                     continue;
                                 }
+                                if e.errno() == libc::EINTR {
+                                    if let (Ok(r), Ok(sr)) = (ap_vcpu.get_regs(), ap_vcpu.get_sregs()) {
+                                        let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                                        tracing::info!(ap, rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp), stack=%stack, "AP STALL STACK");
+                                    }
+                                    continue;
+                                }
                                 tracing::warn!(ap, err = %e, "AP run err");
                                 break;
                             }
@@ -1604,6 +1676,34 @@ impl MicroVm {
         }
         // = EXIT PROFILER (diagnostic) ========================================================
         let profile = std::env::var("EASYEMU_PROFILE").is_ok();
+        // Diagnostic STALL watchdog: install SIGUSR1 handler; if no exit for >8s, signal BSP+AP so their
+        // KVM_RUN returns EINTR and each can dump its stack in-thread (external GET_REGS blocks).
+        if std::env::var("EASYEMU_STALL").is_ok() {
+            unsafe {
+                let mut sa: libc::sigaction = std::mem::zeroed();
+                sa.sa_sigaction = sigusr1_noop as usize;
+                sa.sa_flags = 0;
+                libc::sigemptyset(&mut sa.sa_mask);
+                libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+            }
+            let tid = unsafe { libc::pthread_self() };
+            let ms_now = || std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+            LAST_EXIT_MS.store(ms_now(), std::sync::atomic::Ordering::Relaxed);
+            std::thread::spawn(move || {
+                let mut fired = false;
+                loop {
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                    let last = LAST_EXIT_MS.load(std::sync::atomic::Ordering::Relaxed);
+                    if !fired && ms_now().saturating_sub(last) > 8000 {
+                        fired = true;
+                        tracing::info!("STALL detected (>8s no exit); signalling BSP+AP");
+                        unsafe { libc::pthread_kill(tid, libc::SIGUSR1); }
+                        let atid = AP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                        if atid != 0 { unsafe { libc::pthread_kill(atid as libc::pthread_t, libc::SIGUSR1); } }
+                    }
+                }
+            });
+        }
         let mut cnt = [0u64; 8];
         let mut last_report = std::time::Instant::now();
         let mut mpstate = String::new();
@@ -1616,7 +1716,25 @@ impl MicroVm {
             // interrupt storm (~100k ISR reads, 99.9% isr=0, for a few hundred real notifications), and
             // guests crashed at random kernel addresses. Drive here so the deassert lands first.
             self.drive_irq_lines();
-            let ex = vcpu.run()?;
+            if std::env::var("EASYEMU_STALL").is_ok() {
+                let ms = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+                LAST_EXIT_MS.store(ms, std::sync::atomic::Ordering::Relaxed);
+            }
+            let run_result = vcpu.run();
+            if std::env::var("EASYEMU_STALL").is_ok() {
+                if let Err(e) = &run_result {
+                    if e.errno() == libc::EINTR {
+                        if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
+                            let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                            tracing::info!(rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
+                                blk_pending=self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                                stack=%stack, "BSP STALL STACK");
+                        }
+                        continue;
+                    }
+                }
+            }
+            let ex = run_result?;
             let is_internal_err = matches!(&ex, VcpuExit::InternalError);
             let kind = if profile {
                 Some(match &ex {
