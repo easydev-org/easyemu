@@ -309,11 +309,16 @@ input.reset
 
 ---
 
-## 9. SMP (多 vCPU) 现状与环境限制 (2026-12)
+## 9. SMP (多 vCPU) 现状 (2026-12)
+
+> **最新结论（本轮，见文末「最新进展」）：** 1 vCPU 完全可用（到 login）。2 vCPU 已从"无法挂载根 /
+> 卡在 `clk`"推进到 **"成功挂载根、启动 systemd"**（设备访问修复，AP 把 IO 转发给拥有真设备的 BSP）。
+> 但 systemd 的**每个操作仍固定卡 ~30.7 秒**才推进（未到 login），这是与设备访问独立的**跨核同步/超时**
+> 缺陷，尚未修复。下面各节是历史调查记录（自相矛盾处按其时间先后自洽），最权威的是文末「最新进展」。
 
 microvm 单 vCPU 可完整启动到 systemd/登录。多 vCPU(`EASYEMU_SMP=1`)已能创建 AP 并经 INIT/SIPI
-拉起(客机 `smp: Brought up N CPUs`),但随后 **BSP 在 `kernel_init_freeable`(约 `clk: Disabling unused
-clocks` 后)park 在 KVM_RUN**,只有 1 次 blk notify,BSP 心跳冻结,未到达用户态。
+拉起(客机 `smp: Brought up N CPUs`)，但随后 **BSP 在 `kernel_init_freeable`(约 `clk: Disabling unused
+clocks` 后)park 在 KVM_RUN**，只有 1 次 blk notify，BSP 心跳冻结，未到达用户态。
 
 **关键证据(同 pod 用真机 qemu 复现)**:安装 `qemu-system-x86_64`,用**完全相同**的 `microvm-bzImage`
 + 磁盘跑:
@@ -842,3 +847,45 @@ microvm 支持键鼠没有架构障碍:virtio-input 与 virtio-gpu 一样传输�
 - **keymap 修正**:Linux 键码是 QWERTY 硬件顺序**非线性**(a=30,b=48,c=46,…,z=44;原先用
   `30+(c-'a')` 会把 a 以外的字母全打错)。改成显式表;实测 VNC 输入 `hello` → KEY 35/18/38/38/24 正确。
   另补 Super/Meta(0xffeb/0xffec→KEY_LEFTMETA/RIGHTMETA)与 F1–F12,桌面窗口管理器可用。
+
+### 最新进展 (2026-12, SMP 收尾 — 提交 `58dfc5f`)
+
+**根因（已修）：AP 用假桩应答设备 IO。** 2 vCPU 时 guest 有时在 AP 上探测 virtio-blk，AP 的 MMIO
+处理器是假桩（读返回 0 / IoIn 返回 0xff），于是 `virtio-mmio LNRO0005:00: Wrong magic value
+0x00000000!` → 设备被拒 → `VFS: Unable to mount root fs on unknown-block(0,0)` panic（或按时间时序
+表现为卡在 `clk`）。1 vCPU 正常，因为只有 BSP（拥有真设备）应答。
+
+**修法（CH 共享总线模型的等价实现）：AP 把 IO 转发给 BSP。** AP 命中 IO/MMIO 退出时不再返回假数据，
+而是把访问（方向/地址/数据）入队、踢醒 BSP、阻塞等结果；BSP 用**真实设备**执行
+（`MicroVm::service_io_from_ap`，覆盖 UART、virtio-mmio blk/net/gpu/input/balloon/hot、split 模式的
+IOAPIC0、PCI ECAM）。所有设备状态仍在 BSP 线程，无数据竞争、热路径无锁。
+
+**验证（2 vCPU，与 qemu 能到 login 的同一 kernel+disk）：**
+```
+virtio_blk virtio0: [vda] ... 16.0 GiB
+EXT4-fs (vda): mounted filesystem ...
+Run /sbin/init as init process
+systemd[1]: systemd 262.2-1-arch running in system mode ...
+```
+修复前 2 vCPU 无法挂载根；现在挂根并进入 systemd。1 vCPU 零回归（仍到 login）。
+
+**剩余（未修）：systemd 每个操作固定卡 ~30.7 秒。** 时间戳恒为 `62.5 → 93.2 → 124.7 → …`（每步
++30.7s），到 login 需数小时。卡时 **BSP 与 AP 都进入 idle**（`pv_native_safe_halt`），BSP 的
+TSC-deadline 仅在 ~90ms 后（不是 30s），故不是"睡到远期定时器"。已用实验排除：`nohz=off`、
+`highres=off`、`rcupdate.rcu_expedited`、`rcu_nocbs`、`tsc=nowatchdog`、`clocksource=tsc/notsc/
+no-kvmclock`、`init=/bin/sh`（基础 exec/syscall 正常）。30.7s 在所有配置下恒定不变，指向 systemd
+每个 cgroup/单位操作里一个固定的跨核同步/超时（最可能是 `synchronize_rcu` 或 `smp_call_function`
+等满超时）。`hung_task_timeout_secs` 不是内核参数（是 sysctl），且未见 D 状态告警，说明不是不可中断
+睡眠。彻底定位需 **guest 内核 ftrace**（抓那 30s 里 systemd/BSP 的调用栈），当前测试 pod 已下线、
+无 tracefs 且 guest 内核未带 ftrace，故此项留作后续。
+
+**下一步建议：**
+1. 用带 `CONFIG_FUNCTION_TRACER` 的 guest 内核 + `trace_event=sched_switch,workqueue,rcu` 抓 30s 内的
+   阻塞点（确认是 `synchronize_rcu` → 让 AP 正常上报 RCU quiescent，还是 `smp_call_function` → 修 AP
+   的 IPI 响应）。
+2. 若确为 RCU：确保 AP 在 idle 时通过 tick 上报 quiescent state（guest 侧 NO_HZ 在 AP 上不推进的
+   根因）；或在 VMM 侧让 AP 的 LAPIC timer 正常投递 tick。
+3. 若确为 `smp_call_function`：AP 收到 IPI 后未及时执行 callback（此前栈里已见
+   `sysvec_apic_timer_interrupt`，说明 APIC 中断可达 AP，问题在 callback 调度/唤醒）。
+
+**当前状态：1 vCPU 可用；2 vCPU 设备+挂根已可用、systemd 因 30s/步超时未到 login。**

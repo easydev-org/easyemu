@@ -15,7 +15,13 @@ The `microvm` machine **boots real guests on KVM with no firmware**: a bzImage k
 64-bit boot protocol, and ELF/PVH kernels (NetBSD, FreeBSD) via the x86/HVM direct boot ABI. It
 serves a `virtio-mmio` block device, synthesizes its own ACPI (RSDP/XSDT/FADT/MADT/DSDT) for Linux
 and an Intel MP table for the non-ACPI BSD kernels, and presents a fixed **Skylake-Client-v4** CPU
-model with a single-vCPU topology.
+model.
+
+**Multi-vCPU (SMP):** 1 vCPU boots fully (to `login:`). With 2 vCPUs the guest now discovers its
+virtio-blk disk, mounts root and starts systemd (the AP forwards its device IO to the BSP, which owns
+the real devices — Cloud Hypervisor's shared-bus property, done by forwarding). It does not yet
+reach `login:`: systemd's steps are throttled by a ~30 s-per-operation cross-CPU timeout that is not
+yet fixed. See `docs/architecture.md` § "最新进展" for the diagnosis.
 
 ## Machine configuration
 
