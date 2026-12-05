@@ -3058,9 +3058,13 @@ impl MicroVm {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                 (g(0x320), g(0x380), g(0x390))
                             });
+                            let (irr,isr) = vcpu.get_lapic().ok().map(|l| {
+                                let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
+                                (g(0x200) as u8, g(0x100) as u8) // IRR low / ISR low
+                            }).unwrap_or((0,0));
                             tracing::warn!(rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0),
                                 tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl), tscdl_past=(tscdl!=0&&tscdl<=tsc),
-                                lapic=?lapic, stack=%stack, "BSP STALL STACK");
+                                lapic=?lapic, irr, isr, stack=%stack, "BSP STALL STACK");
                         }
                     }
                     continue;
