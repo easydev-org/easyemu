@@ -2577,6 +2577,20 @@ impl MicroVm {
                 set(&mut lapic, 0x360, l1);
                 let _ = vcpu.set_lapic(&lapic);
             }
+            // split-irqchip + qemu parity: qemu issues KVM_SET_VAPIC_ADDR on each vCPU (strace #38),
+            // we never did. With split-irqchip KVM keeps an in-kernel LAPIC; wiring a vAPIC page is
+            // what qemu (and CH) do. Give it a scratch page in the low reserved area. Gated so we can
+            // A/B it. KVM_SET_VAPIC_ADDR = _IO(KVMIO, 0x93) = 0xae93; arg is a u64 guest-physical addr.
+            if self.split_irqchip {
+                use std::os::unix::io::AsRawFd;
+                const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
+                let vapic_addr: u64 = 0xfffbc000; // reuse the identity-map page qemu/CH reserve
+                // SAFETY: vcpu fd is valid; arg is a pointer to a u64 (kvm_vapic_addr) that lives for
+                // the duration of this ioctl, which reads it.
+                let _ = unsafe {
+                    libc::ioctl(vcpu.as_raw_fd(), KVM_SET_VAPIC_ADDR as _, &vapic_addr as *const u64)
+                };
+            }
         }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
