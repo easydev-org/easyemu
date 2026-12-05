@@ -2369,13 +2369,25 @@ impl MicroVm {
                 if let Some(b) = self.blk.as_mut() {
                     b.write(blk_off, data, &self.memory);
                     // Full/irqfd model: signal completion via the irqfd eventfd (in-kernel IOAPIC0
-                    // routes it). SPLIT model: there is no in-kernel IOAPIC0, so leave irq_pending set
-                    // and let drive_irq_lines() deliver it through the userspace IOAPIC0 + SIGNAL_MSI.
-                    if b.irq_pending && !self.split_irqchip {
-                        if let Some(fd) = self.blk_irqfd.as_ref() {
+                    // routes it). SPLIT model: no in-kernel IOAPIC0 — deliver NOW through the userspace
+                    // IOAPIC0 RTE + SIGNAL_MSI. Delivering here (right at the QUEUE_NOTIFY exit) rather
+                    // than deferring to drive_irq_lines matters: the vCPU may block in KVM_RUN awaiting
+                    // this very completion, so the loop would never reach drive_irq_lines.
+                    if b.irq_pending {
+                        if self.split_irqchip {
+                            let gsi = self.virtio_irq_base;
+                            if let Some((addr, data_v)) = self.ioapic0.msi_for_gsi(gsi, true) {
+                                let msi = kvm_bindings::kvm_msi {
+                                    address_lo: (addr & 0xffff_ffff) as u32,
+                                    address_hi: (addr >> 32) as u32,
+                                    data: data_v, flags: 0, devid: 0, pad: [0; 12],
+                                };
+                                let _ = self.vm.signal_msi(msi);
+                            }
+                        } else if let Some(fd) = self.blk_irqfd.as_ref() {
                             let _ = fd.write(1);
-                            b.irq_pending = false;
                         }
+                        b.irq_pending = false;
                     }
                 }
             }
