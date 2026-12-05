@@ -3115,7 +3115,16 @@ impl MicroVm {
                     }).unwrap_or(0);
                     if vec >= 0x20 {
                         // SAFETY: vcpu fd is valid; arg is a u32 vector (KVM_INTERRUPT reads it).
-                        let _ = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_INTERRUPT as _, &(vec as u32) as *const u32) };
+                        let rc = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_INTERRUPT as _, &(vec as u32) as *const u32) };
+                        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(vec=format!("{:#x}",vec), rc, errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0), "split KVM_INTERRUPT inject");
+                        }
+                    } else {
+                        static LOG0: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                        if !LOG0.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                            tracing::warn!(vec=format!("{:#x}",vec), "split timer vec <0x20 (not programmed yet)");
+                        }
                     }
                 }
             }
