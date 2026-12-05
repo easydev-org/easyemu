@@ -3058,13 +3058,19 @@ impl MicroVm {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                 (g(0x320), g(0x380), g(0x390))
                             });
-                            let (irr,isr) = vcpu.get_lapic().ok().map(|l| {
+                            // Full LAPIC IRR(0x200..0x210) and ISR(0x100..0x110) as 8 words each, then
+                            // the vector numbers that are pending/in-service, so we can see exactly
+                            // which interrupt KVM is refusing to inject into a halted vCPU.
+                            let (irr, isr) = vcpu.get_lapic().ok().map(|l| {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
-                                (g(0x200) as u8, g(0x100) as u8) // IRR low / ISR low
-                            }).unwrap_or((0,0));
+                                let mut iv=Vec::new(); let mut sv=Vec::new();
+                                for w in 0..8 { let ir=g(0x200+w*0x10); let sr=g(0x100+w*0x10);
+                                    for b in 0..32 { if ir&(1<<b)!=0 { iv.push(w*32+b); } if sr&(1<<b)!=0 { sv.push(w*32+b); } } }
+                                (iv, sv)
+                            }).unwrap_or((Vec::new(), Vec::new()));
                             tracing::warn!(rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0),
                                 tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl), tscdl_past=(tscdl!=0&&tscdl<=tsc),
-                                lapic=?lapic, irr, isr, stack=%stack, "BSP STALL STACK");
+                                lapic=?lapic, irr=?irr, isr=?isr, stack=%stack, "BSP STALL STACK");
                         }
                     }
                     continue;
