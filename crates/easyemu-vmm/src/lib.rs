@@ -3088,6 +3088,12 @@ impl MicroVm {
                         const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_ae46; // _IOW(KVMIO, 0xa5, struct kvm_msi)
                         loop {
                             std::thread::sleep(std::time::Duration::from_micros(us));
+                            // Kick the BSP out of KVM_RUN so the run loop iterates and PUBLISHES the
+                            // guest's current LVT vector (BSP_TIMER_VEC). Without an iteration the loop
+                            // is parked and we never learn the vector. This kick is the equivalent of
+                            // qemu's host-loop wakeup; the real interrupt is the SIGNAL_MSI below.
+                            let bt = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                            if bt != 0 { unsafe { libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1); } }
                             let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
                             if vec < 0x20 || vec > 0xff { continue; }
                             // struct kvm_msi { __u32 address_lo, address_hi, data, flags, devid; __u8 pad[12]; }
@@ -3096,7 +3102,11 @@ impl MicroVm {
                             struct Msi { alo: u32, ahi: u32, data: u32, flags: u32, devid: u32, pad: [u8; 12] }
                             let msi = Msi { alo: 0xFEE0_0000, ahi: 0, data: vec as u32, flags: 0, devid: 0, pad: [0; 12] };
                             // SAFETY: dup_fd is a valid vm fd owned by this thread; KVM_SIGNAL_MSI reads the struct.
-                            unsafe { libc::ioctl(dup_fd, KVM_SIGNAL_MSI as _, &msi as *const Msi); }
+                            let rc = unsafe { libc::ioctl(dup_fd, KVM_SIGNAL_MSI as _, &msi as *const Msi) };
+                            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                                tracing::warn!(vec=format!("{:#x}",vec), rc=rc, errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0), "SPLIT TIMER MSI inject");
+                            }
                         }
                     });
                 }
