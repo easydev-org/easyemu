@@ -355,6 +355,10 @@ impl VirtioBlkMmio {
             Some(self.handle_chain(mem, chain))
         });
         self.queue = ring;
+        if tracing::enabled!(tracing::Level::DEBUG) {
+            let (na, nu) = self.queue.indices();
+            tracing::debug!(next_avail=na, next_used=nu, serviced=drained.serviced, "BLK idx");
+        }
         if drained.any_used {
             // raise the interrupt for the completions we just posted
             self.interrupt_status |= 1; // used ring update

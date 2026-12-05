@@ -51,6 +51,13 @@ impl Clone for Ring {
 impl Ring {
     pub fn new() -> Self { Self::default() }
 
+    /// (next_avail, next_used) device cursors — for diagnostics: a persistent gap means the guest
+    /// posted requests the device did not consume.
+    pub fn indices(&self) -> (u16, u16) {
+        use virtio_queue::QueueOwnedT;
+        (self.q.next_avail(), self.q.next_used())
+    }
+
     /// Driver wrote QueueNum. Store it and (re)apply to the queue, clamping to QUEUE_MAX.
     pub fn set_num(&mut self, num: u32) {
         self.num = num;
