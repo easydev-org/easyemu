@@ -3422,7 +3422,24 @@ impl MicroVm {
             let want = self.uart.lock().unwrap_or_else(|e| e.into_inner()).irq.load(std::sync::atomic::Ordering::SeqCst);
             let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
             if want != had {
-                let _ = self.vm.set_irq_line(4, want);
+                if self.split_irqchip {
+                    // No in-kernel IOAPIC0 under split, so KVM_IRQ_LINE(4) is a no-op. Route the serial
+                    // IRQ through the guest-programmed userspace IOAPIC0 RTE + KVM_SIGNAL_MSI (edge on
+                    // assert). Without this, userspace console I/O (systemd/agetty) blocks — the kernel
+                    // console is polled and kept working, but userspace tty I/O needs IRQ4.
+                    if want {
+                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(4, true) {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: (addr & 0xffff_ffff) as u32,
+                                address_hi: (addr >> 32) as u32,
+                                data, flags: 0, devid: 0, pad: [0; 12],
+                            };
+                            let _ = self.vm.signal_msi(msi);
+                        }
+                    }
+                } else {
+                    let _ = self.vm.set_irq_line(4, want);
+                }
             }
         }
 
