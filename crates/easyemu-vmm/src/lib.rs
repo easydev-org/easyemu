@@ -2882,9 +2882,15 @@ impl MicroVm {
                                     let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                     (g(0x320), g(0x380), g(0x390)) // LVT timer, initial count, current count
                                 });
+                                // SVR(0xF0: bit8 = APIC software enable), TPR(0x80), ISR/IRR presence, ESR(0x280).
+                                let ap_svr = ap_vcpu.get_lapic().ok().map(|l| {
+                                    let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
+                                    let irr_pending = (0..8).any(|w| g(0x200+w*0x10) != 0);
+                                    format!("svr={:#x}(en={}) tpr={:#x} irr_pending={} esr={:#x}", g(0xF0), g(0xF0)&0x100!=0, g(0x80), irr_pending, g(0x280))
+                                }).unwrap_or_default();
                                 tracing::warn!(ap, rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0), mp,
                                     tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl),
-                                    tscdl_past=(tscdl!=0 && tscdl<=tsc), lapic=?lapic_timer, stack=%stack, "AP PERIODIC STACK");
+                                    tscdl_past=(tscdl!=0 && tscdl<=tsc), lapic=?lapic_timer, ap_svr=%ap_svr, stack=%stack, "AP PERIODIC STACK");
                             }
                         }
                         LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
