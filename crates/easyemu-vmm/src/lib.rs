@@ -781,7 +781,12 @@ impl MicroVm {
         // `machine.acpi = false` selects the acpi=off layout (MP table + virtio on GSI 5..); ACPI on
         // (default) uses ioapic2/GSI24+.
         let acpi_off = !config.acpi;
-        let virtio_irq_base: u32 = if acpi_off { 5 } else { VIRTIO_IRQ_BASE };
+        // virtio-mmio lives on GSI 5-7 (< 24, inside the in-kernel IOAPIC0) in BOTH ACPI and acpi=off
+        // modes, and completions are delivered via KVM irqfd (the Firecracker / Cloud Hypervisor model:
+        // the device writes its irqfd eventfd and KVM injects the guest interrupt directly). We do NOT
+        // put virtio on a userspace second IOAPIC (GSI 24+) + KVM_SIGNAL_MSI: that required the BSP run
+        // loop to poll and inject, which wedged the guest whenever the BSP was HLT-ed in KVM_RUN.
+        let virtio_irq_base: u32 = 5;
         let blk_gsi = virtio_irq_base;
         let net_gsi = virtio_irq_base + 1;
         let gpu_gsi = virtio_irq_base + 2;
@@ -2306,7 +2311,10 @@ impl MicroVm {
                     let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
                     tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
                 }
-                if let Some(g) = self.gpu.as_mut() { g.write(gpu_off, data, &self.memory); }
+                if let Some(g) = self.gpu.as_mut() {
+                    g.write(gpu_off, data, &self.memory);
+                    if g.core.irq_pending { if let Some(fd)=self.gpu_irqfd.as_ref(){ let _=fd.write(1); g.core.irq_pending=false; } }
+                }
             } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
                 if let Some(k) = self.input_kbd.as_mut() { k.write(kbd_off, data, &self.memory); }
             } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
@@ -2316,9 +2324,23 @@ impl MicroVm {
             } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
                 if let Some(b) = self.hot_blk.as_mut() { b.write(hot_off, data, &self.memory); }
             } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                if let Some(n) = self.net.as_mut() { n.write(net_off, data, &self.memory); }
+                if let Some(n) = self.net.as_mut() {
+                    n.write(net_off, data, &self.memory);
+                    if n.irq_pending { if let Some(fd)=self.net_irqfd.as_ref(){ let _=fd.write(1); n.irq_pending=false; } }
+                }
             } else if blk_off < VIRTIO_MMIO_LEN {
-                self.blk.as_mut().map(|b| b.write(blk_off, data, &self.memory));
+                if let Some(b) = self.blk.as_mut() {
+                    b.write(blk_off, data, &self.memory);
+                    // Firecracker/CH model: when the device raised a completion, signal it through the
+                    // irqfd's eventfd so KVM injects the guest interrupt directly — no dependence on the
+                    // BSP looping to drive_irq_lines (which is what wedged 2-vCPU when the BSP HLT-ed).
+                    if b.irq_pending {
+                        if let Some(fd) = self.blk_irqfd.as_ref() {
+                            let _ = fd.write(1);
+                            b.irq_pending = false;
+                        }
+                    }
+                }
             }
         }
         VcpuExit::Shutdown => {
@@ -3271,10 +3293,10 @@ impl MicroVm {
                 return;
             }
         } else {
-            // acpi=off layout: virtio on GSI 5..7 (in-kernel IOAPIC0). Drive each level line via
-            // KVM_IRQ_LINE; the guest's IOAPIC0 RTE (programmed from the MP table routing) picks it up.
-            let blk = self.blk.as_mut();
-            if let Some(b) = blk {
+            // virtio on GSI 5..7 (in-kernel IOAPIC0): drive the level lines via KVM_IRQ_LINE as a
+            // belt-and-suspenders alongside the irqfd completion signals (both target the same GSI; the
+            // kernel coalesces). balloon/hotplug have no irqfd and rely on this path alone.
+            if let Some(b) = self.blk.as_mut() {
                 if std::mem::take(&mut b.deassert) {
                     let _ = self.vm.set_irq_line(self.virtio_irq_base, false);
                 } else if b.irq_pending {

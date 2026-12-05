@@ -132,7 +132,11 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
         io_apic_addr: 0xFEC0_0000, gsi_base: ioapic_gsi_base });
     // Second IOAPIC (ioapic2) for the microvm shape (virtio-mmio present, no PCI host bridge):
     // id 1 at 0xFED00000, GSI base 24 — matches qemu's IO_APIC_SECONDARY_IRQBASE default.
-    if ecam.is_none() && !mmio.is_empty() {
+    // Only add the second IOAPIC (GSI base 24) when some virtio-mmio device actually uses a GSI >= 24.
+    // If virtio is on GSI<24 (the irqfd layout), the guest must NOT see a second IOAPIC — its IRQs then
+    // route through IOAPIC0 and KVM's irqfd delivers them directly.
+    let needs_ioapic2 = ecam.is_none() && mmio.iter().any(|d| d.gsi >= 24);
+    if needs_ioapic2 {
         madt.add_structure(IoApic { r#type: 1, length: 12, io_apic_id: 1, reserved: 0,
             io_apic_addr: 0xFED0_0000, gsi_base: 24 });
     }
