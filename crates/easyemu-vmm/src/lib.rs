@@ -609,8 +609,12 @@ if true {
         }
         let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
         for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) { *slot = *ent; }
-        vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
-        tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
+        if std::env::var("EASYEMU_NO_SPLIT_ROUTING").is_ok() {
+            tracing::info!("split gsi routing SKIPPED (exp)");
+        } else {
+            vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
+            tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
+        }
     }
 }
     Ok(())
