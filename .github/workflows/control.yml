@@ -50,6 +50,9 @@ jobs:
           echo "runner: $(uname -a)"
           echo "cpus: $(nproc)"
           ls -l /dev/kvm || { echo "::error::/dev/kvm missing on this runner"; exit 1; }
+          # The hosted runner's user is not in the kvm group; make the node openable for this job so the
+          # console can run easyemu (KVM-only) without a manual chmod every session.
+          sudo chmod 666 /dev/kvm
           # KVM here is the nested/dev one; easyemu only needs KVM (never TCG).
           command -v cargo || (curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)
           command -v protoc || sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends protobuf-compiler qemu-system-x86
