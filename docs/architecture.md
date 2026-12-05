@@ -957,8 +957,8 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 
 > ⚠️ **修正（见下文 "D：2ms 心跳的根因调查"）**：上述 20/20 是在**被污染的共享 `debian.raw`** 上测得的
 > （每轮 `kill -9` 损坏 ext4 → journal replay 造成假象），不可信。用**每轮全新 reflink 镜像**复测的真实数字：
-> full+HB=2ms 8/8、full+HB=0 ~4/8、1-vCPU 6/6；且本机 full-irqchip 连 qemu 都 0/4，故心跳本质是绕过
-> **嵌套宿主**的 HLT 唤醒缺陷。"SMP 已稳定"应理解为"在本 runner 上靠心跳可用"，不是"零 hack 稳定"。
+> full+HB=2ms 8/8、full+HB=0 ~4/8、1-vCPU 6/6。而 **qemu/CH 在同机都是 split-irqchip 且稳定**，我们默认 full，
+> 所以真正的问题是**默认 irqchip 选错 + split 实现不完整**（不是宿主缺陷）；心跳只是在给这个错误的默认擦屁股。
 
 **结论**：2-vCPU 现已稳定可用（到 login）。真·零拷贝/超低延迟仍需后续 io_uring 后端（Firecracker/CH/
 OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker 的“irqfd + 事件驱动”一致。
@@ -980,8 +980,8 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
 | 我们 full-irqchip + HB=0 | ~4/8（不稳定） |
 | 我们 full-irqchip + HB=2ms | **8/8** ✅ |
 | 我们 split-irqchip（**含** HB） | **0/x** ❌（更深 bug，见下） |
-| qemu microvm `kernel-irqchip=on`（full） | **0/4** ❌ |
-| qemu microvm `kernel-irqchip=split`（qemu 默认） | **7/8** ✅ |
+| qemu microvm `kernel-irqchip=on`（**非默认**，手动强制 full） | **0/4** ❌ |
+| qemu microvm **默认**（split） | **7/8** ✅ |
 | **Cloud Hypervisor v55.0**（split-irqchip） | **8/8** ✅ |
 
 - **卡死签名一致**：`smp: Brought up ... 2 CPUs` → `clk: Disabling unused clocks` → ~1.2s `clocksource:
@@ -989,31 +989,50 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
   BSP `irr=[]`、TSC-deadline 在未来 ~11ms，guest **硬冻结**（不是变慢）。
 - 可靠性**随心跳频率连续变化**：2ms→8/8、10ms→5/6、50ms→2/6、100ms→1/6；不同 cmdline（nohz/highres/
   noapictimer/nohlt/clocksource=tsc|pit）、PIT 有无、APICv 开关、TSC=0 与否 **均不能解**。
-- **本机的 full-irqchip 连 qemu 都挂（0/4），而 qemu-split / CH-split 能过**。即：这台**嵌套宿主**上，
-  full in-kernel irqchip 的 "HALT vCPU 被 timer/IPI 唤醒" 不可靠——是宿主 KVM 缺陷，不是我们用错 API。
-  2ms 心跳是"把 vCPU 周期踢出 HLT、让 KVM 重检查到期事件"，等价于 halt polling，能稳定绕过它。
+
+> ⚠️ **重要修正（不要把锅甩给宿主）**：上一版把 "qemu 也挂（`kernel-irqchip=on` 0/4）" 当成"宿主缺陷"的
+> 铁证，这是**错的比较**——那是**手动强制 full** 的非默认模式。真实情况是：**qemu 的实际用法一直正常**
+> （见所有 easyemu issue：都是 qemu 正常、easyemu 异常）。根因是**我们选错了默认 irqchip**：
+> - qemu `-machine microvm` 的默认就是 **split-irqchip**（源码 `hw/i386/microvm.c:649`
+>   `mc->default_kernel_irqchip_split = true;`）
+> - easyvm 生产实跑的 qemu 是 `-machine microvm,accel=kvm,acpi=on,pic=on,rtc=on,pcie=off,graphics=off
+>   -cpu Skylake-Client-v4 -smp 4 -m 2048`（`easyvm-microvm/.github/bootdistro.py`）→ **无 `kernel-irqchip=`，即 split**
+> - **easyemu 默认 `irqchip = Kernel`（full）**，且 `daemon.rs::translate_launch` 解析了 `-kernel/-append/-m/
+>   -smp/-drive` 却**漏解析 `-machine`**，把 easyvm 传的 `-machine microvm,...` 静默丢弃 → 我们实际跑 full。
+>
+> 也就是说：**qemu/CH 都用 split 且稳定；我们默认 full 且不稳，且我们的 split 实现是坏的（0/x）。**
+> 2ms 心跳是在给"我们选错默认 + split 坏掉"擦屁股，不是宿主的问题。
 
 **FC/CH 的真实做法（读源码确认）**：
 - **Firecracker = full in-kernel irqchip**（`arch/x86_64/vm.rs::setup_irqchip`：`create_irq_chip()` +
-  `create_pit2(KVM_PIT_SPEAKER_DUMMY)`），与我们默认一致，**没有** split、也**没有**任何宿主定时器踢 vCPU。
-  FC 生产在真 KVM 上跑 full+SMP。→ 说明**裸机 full-irqchip 的 HLT 唤醒是好的**，2ms 只是迁就本嵌套 runner。
+  `create_pit2(KVM_PIT_SPEAKER_DUMMY)`）。FC 是**特例**：它 full+SMP 在真 KVM 上可用，但 FC 有自己的一整套
+  精简设备模型、且只支持 Linux microvm。**easyvm 的参考对象是 qemu（split），不是 FC。**
 - **Cloud Hypervisor = 强制 split-irqchip**（`vmm/src/vm.rs` 里 x86_64 无条件 `enable_split_irq()`，
   `KVM_CAP_SPLIT_IRQCHIP` + 24 pin），但 `devices/src/legacy/` **没有用户态 i8254 PIT、没有 i8259 PIC**，
   只有一个用户态 **IOAPIC**（`devices/src/ioapic.rs`，并按客机写入的 RTE **动态** `make_routing_entry` 生成
   `KVM_IRQ_ROUTING_MSI` 后 `KVM_SIGNAL_MSI`）。CH 的 MADT 对 IRQ4 做 source-override，**不改 GSI2/IRQ0**。
+  这与 qemu microvm（split、virtio 在 24+、第二个 IOAPIC）是同一类做法。
 
-**我们的 split 为什么 0/x（独立于上面 HLT 缺陷的真 bug）**：即使开心跳也挂，两 vCPU 都 HLT。与 CH 的差异：
+**我们的 split 为什么 0/x（真正要修的东西）**：即使开心跳也挂，两 vCPU 都 HLT。与 qemu/CH 的差异：
 1. 我们的 split 装了 **"24 条静态 MSI 路由，vector 0、addr 0xFEE00000、data 0"** —— 无效路由；CH 从客机
    编程的 RTE 动态生成带真实 vector/dest 的路由。
-2. 我们的用户态 IOAPIC0 `version=0x20`；Intel 82093AA 与 qemu 实际是 **0x11**。
+2. IOAPIC version 0x20 与 qemu 一致（`IOAPIC_VER_DEF=0x20`），这点**没问题**；但 qemu 对 split 的
+   IOAPIC 支持 **Explicit EOI（仅 version 0x20）**，我们目前没有实现 EOI 路径，值得对照补齐。
 3. 我们 split 的 timer 靠 `drive_irq_lines` 每 1ms 读 IOAPIC0 GSI2 的 RTE 再 `KVM_SIGNAL_MSI`（用户态 PIT
-   替代），但这依赖 BSP 循环持续跑；若 BSP 已 HLT，同样没人投递——与上面 HLT 唤醒问题是同一根。
+   替代），但这依赖 BSP 循环持续跑；BSP 一旦 HLT 就没人投递。
+4. MADT：我们给 IRQ0 做 source-override（IRQ0→GSI2），而 qemu microvm / CH **不做 IRQ0 override**（只在
+   有 legacy PIT 时另说）。split 下没有 in-kernel PIT，客机其实走 TSC-deadline，IRQ0 override 反而把
+   定时器钉到一个没人投递的 GSI2 上。
 
-**结论与去向**：
-- 2ms 心跳**掩盖的是宿主缺陷**（full-irqchip + 嵌套 KVM 的 HLT 唤醒），qemu-full 同机 0/4 是铁证；
-  生产是**裸机**、用 FC 同款 full-irqchip，裸机很可能**本就不需要**心跳。
-- 若要在**本 runner 上**去掉心跳，唯一被验证可行的方向是**补齐 split-irqchip 到 CH 的水平**（用户态
-  IOAPIC 动态 RTE→MSI 投递、修 version=0x11、让 timer 注入不依赖 BSP 循环），CH 同机 8/8 证明可行；
-  但不是 qemu 的"用户态 PIT/PIC"那套（FC/CH 都不做）。
-- 待办：(a) 裸机复验 full+HB=0 是否天然正常；(b) 若仍需本 runner，则按 CH 重写 split；(c) 心跳保留为
-  显式 opt-in 兜底（默认关或仅在检测到异常时开），不再作为默认 hack。
+**结论与去向（修正版）**：
+- **问题在我们**：默认 irqchip 选错（应 split，跟 qemu/easyvm 一致），且 split 实现不完整（上面 4 点）。
+  绝不能把 2ms 心跳说成"宿主缺陷的兜底"——qemu/CH 在同机同用法下都稳。
+- 正确修法 = **把 split-irqchip 补齐到 qemu/CH 的水平**并**设为默认**，然后**删掉 2ms 心跳**：
+  (a) 用户态 IOAPIC0 按客机 RTE 动态生成 MSI 路由（不是静态 vector-0 表）；
+  (b) 用户态 IOAPIC 的 EOI 路径（qemu 对 version 0x20 支持 explicit EOI）；
+  (c) split 下不依赖 BSP 循环投递 timer（用 irqfd 或内核 LAPIC 的 TSC-deadline 直投）；
+  (d) MADT 的 IRQ0/GSI2 override 仅在确有 legacy PIT 时保留，split 默认不发。
+- 另外要修 `daemon.rs::translate_launch`：解析 `-machine microvm,...`（尤其 `kernel-irqchip`/`acpi`/`pic`），
+  不能静默丢弃，让 easyemu 的默认与 easyvm 传的 qemu 语义一致。
+- 待办：按上面 (a)-(d) + daemon 修复重写 split，设默认，删心跳，用全新镜像在 runner 上验证 ≥ qemu-split 的
+  稳定性（目标 8/8+）。
