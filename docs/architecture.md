@@ -903,3 +903,16 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 已验证 **uart IRQ 是必需的**（`EASYEMU_NO_UART_IRQ` 直接 0/8），`irqaffinity=0`(5/8)/`cpuidle.off`(3/6)
 均无改善。下一步：减少 8250 TX-empty 中断风暴（只保留 RX/错误中断，TX 走轮询），或让 guest 的串口 IRQ
 亲和性固定、避免 tty open 与中断跨核抢锁。
+
+
+### ★ 根因（架构级，不是"嵌套 KVM"）：AP 的 IO 是"转发给 BSP 并阻塞"，而 FC/CH 是"每个 vCPU 线程自己服务"
+
+对照 Firecracker 与 Cloud Hypervisor 的源码，我们与它们的**关键架构差异**如下（这是 2-vCPU 偶发死锁的真正原因，与宿主嵌套 KVM 无关——qemu 同 guest 能跑，说明宿主没问题；是我们的 VMM 设计偏差）：
+
+- **Firecracker**（`src/vmm/src/vstate/vcpu.rs`）：`handle_kvm_exit` 在每个 vCPU 线程**内部**把 `MmioRead/Write`、`IoOut/IoIn` 分派到 `peripherals.mmio_bus`（`Arc<Bus>`）；串口等 legacy 设备是 `BusDevice`，由**发生该 exit 的 vCPU 线程直接服务**，设备自身持有 `EventFdTrigger`/`IrqTrigger` 触发中断。AP 从不离开 KVM_RUN 去等别的 CPU。
+- **Cloud Hypervisor**（`hypervisor/src/kvm/mod.rs` + `vmm/src/vm.rs`）：同样，`Vcpu::run()` 内 `vm_ops.mmio_read/pio_write` 分派到共享 `Arc<Bus>`（设备各自 `Mutex`）；串口 `Serial` 是 `BusDevice`，自带 `Arc<dyn InterruptSourceGroup>` 触发 IRQ。每个 vCPU 线程独立服务。
+- **easyemu（我们，错误设计）**：只有 BSP 拥有真实设备（`&mut self`）；AP 遇到 IO exit 时**把请求入队给 BSP 并阻塞等待**（`forward_io_to_bsp`）。于是 **AP 在为设备 IO 而离开 KVM_RUN、阻塞**，期间无法处理 guest 中断/IPI——这与我们观测到的"AP 不响应 clocksource-watchdog IPI / 8250 串口锁跨核死锁"完全吻合。这是**架构缺陷**，不是宿主限制。
+
+**正确修法**：把设备改为 `Arc<Mutex<...>>`（或统一的 `Arc<Bus>`），让**每个 vCPU 线程自己服务自己的 MMIO/PIO exit**，设备自己触发 IRQ——即回到 FC/CH 的模型，取消 AP→BSP 转发与阻塞。这是把 SMP 确定化的唯一正确路径。当前提交（`b8021c3`/`6d3d1c4`）的转发+加固只是让 2-vCPU **多数情况下**能到 login 的过渡方案。
+
+**`nokaslr` 符号化的栈**（旧转发模型下）确实是 `BSP: tty_port_open→…→kvm_wait`、`AP: …→vm_interrupt`——但根因是**我们的 AP 阻塞式转发把 AP 拽出了 guest 执行**，而非 guest 或宿主的问题。
