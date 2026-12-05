@@ -1,0 +1,71 @@
+name: control
+
+# A LIVE CONSOLE INTO A RUNNING JOB (easydev-org/easyactions/control).
+#
+# WHY: all easyemu development runs on the GitHub runner, not on a laptop. Dispatching this workflow
+# starts a job whose steps first check out the repo and confirm /dev/kvm, then hand the job to a
+# background control agent. An operator (holding the relay token LOCALLY, never in this repo) joins the
+# same session name and runs arbitrary shell inside this runner — edit, build, run the KVM tests, and
+# push — while the job is alive.
+#
+# NO SECRETS IN THIS REPO. The runner-side control action takes NO token/secret: it dials the relay
+# unauthenticated and only runs what an authorised operator sends. The relay address below is a public
+# endpoint (not a credential), so it is written in plain text here rather than a repository secret.
+# The operator token lives only with the operator and MUST NEVER be committed.
+#
+# MANUAL ONLY, AND A NAME ON EVERY DISPATCH: the control action refuses any non-dispatch run and any
+# dispatch whose `name` input is empty, so a push/schedule can never open a console.
+on:
+  workflow_dispatch:
+    inputs:
+      name:
+        description: "console name the operator joins (session id); required"
+        required: true
+      seconds:
+        description: "how long to hold the job open for the operator (max-seconds for the agent)"
+        required: false
+        default: "7200"
+
+permissions:
+  contents: write   # the operator pushes development commits from inside the console
+
+concurrency:
+  # One console per name; a second dispatch for the same name is refused by the agent's name claim.
+  group: control-${{ github.event.inputs.name }}
+  cancel-in-progress: false
+
+jobs:
+  console:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: true   # so `git push` from the console works
+
+      - name: runner prerequisites (KVM + toolchain)
+        run: |
+          set -euo pipefail
+          echo "runner: $(uname -a)"
+          echo "cpus: $(nproc)"
+          ls -l /dev/kvm || { echo "::error::/dev/kvm missing on this runner"; exit 1; }
+          # KVM here is the nested/dev one; easyemu only needs KVM (never TCG).
+          command -v cargo || (curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)
+          command -v protoc || sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends protobuf-compiler qemu-system-x86
+
+      - name: open the live console (this step RETURNS immediately)
+        uses: easydev-org/easyactions/control@main
+        with:
+          # Public relay endpoint (not a credential). Runner connects with NO token.
+          relay-url: wss://relay.fenjin.org/ws
+          max-seconds: ${{ github.event.inputs.seconds }}
+
+      - name: hold the job open for the operator
+        # The control agent lives in the background for the rest of the job; keep the job alive so the
+        # operator has a real machine to work on. The agent's own max-seconds bounds it.
+        run: |
+          set -euo pipefail
+          secs="${{ github.event.inputs.seconds }}"
+          echo "console is live; holding the job for up to ${secs}s"
+          sleep "${secs}"
