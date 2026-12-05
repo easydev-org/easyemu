@@ -2524,12 +2524,11 @@ impl MicroVm {
             let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
             let entries = [
                 e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
-                // IA32_TSC is NOT written here. Cloud Hypervisor uses `msr!(MSR_IA32_TSC)` — a read
-                // that preserves the guest's TSC — and does NOT zero it. Firecracker zeroes it, but FC
-                // runs full-irqchip+PIT where the guest re-calibrates TSC against the PIT. In
-                // split-irqchip there is no PIT, so a zeroed BSP TSC (with an AP whose TSC is NOT
-                // zeroed) makes the two vCPUs' TSC bases disagree; the kernel's tsc_sync check then
-                // distrusts TSC and the TSC-deadline clockevent never arms -> idle vCPU never wakes.
+                // IA32_TSC = 0. Cloud Hypervisor's boot_msr_entries includes `msr!(MSR_IA32_TSC)`
+                // (a zero-valued entry) — it writes 0 at boot. KVM arms the TSC-deadline timer
+                // relative to the guest TSC; a nonzero base read back and rewritten by a full-MSR
+                // round-trip can leave the idle vCPU's deadline mis-primed. Match CH: start at 0.
+                e(0x10, 0),                   // IA32_TSC = 0 (CH parity)
                 e(0x8b, 0xd00042100000000),   // IA32_BIOS_SIGN_ID (microcode signature)
                 e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
                 e(0x1a0, 1),                  // MISC_ENABLE: fast-string
@@ -2550,11 +2549,11 @@ impl MicroVm {
                 }
             }
         }
-        // qemu reads KVM_GET_MSR_INDEX_LIST and round-trips EVERY supported MSR through GET_MSRS/SET_MSRS
-        // (strace: a 135-entry KVM_SET_MSRS after the boot set). This forces KVM to materialize/initialize
-        // all per-vCPU MSRs — including the LAPIC-timer / TSC-deadline MSRs — instead of leaving some at
-        // an uninitialized state that can prevent the idle-vCPU timer from being armed. Replicate it.
-        if std::env::var("EASYEMU_NO_MSR_RT").is_err() {
+        // qemu additionally round-trips EVERY supported MSR (GET+SET of all ~135). Cloud Hypervisor
+        // does NOT — it sets only boot_msr_entries. The full round-trip reads each MSR then writes it
+        // back (including IA32_TSC = the live host value), which can perturb the TSC-deadline priming.
+        // Default OFF (CH parity); opt in with EASYEMU_MSR_RT.
+        if std::env::var("EASYEMU_MSR_RT").is_ok() {
             use kvm_bindings::{kvm_msr_entry, Msrs};
             if let Ok(list) = self._kvm.get_msr_index_list() {
                 let n = list.as_slice().len();
