@@ -2348,12 +2348,18 @@ impl MicroVm {
                         let mut buf = [0u8; 256];
                         loop {
                             match f.read(&mut buf) {
+                                // A FIFO read returns 0 on EOF (writer gone) — back off, don't spin.
                                 Ok(0) => std::thread::sleep(std::time::Duration::from_millis(50)),
                                 Ok(n) => {
                                     let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
                                     for &b in &buf[..n] {
                                         g.push_back(b);
                                     }
+                                    drop(g);
+                                    // Event-driven: wake the run loop NOW to deliver GSI4, instead of a
+                                    // 5 ms poll thread checking the queue. (notify_wake = eventfd -> epoll
+                                    // -> SIGUSR1 kick, all edge-triggered, no idle CPU.)
+                                    notify_wake();
                                 }
                                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                             }
@@ -3462,40 +3468,36 @@ impl MicroVm {
             // was corrupted — a prime suspect for the 2-vCPU stall. We no longer inject a synthetic timer;
             // the in-kernel LAPIC handles the real TSC-deadline. (If a guest chooses PIT/periodic instead,
             // it programs IOAPIC0 GSI2, which the userspace IOAPIC tick below services.)
-            if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
-                std::thread::spawn(move || {
-                    if !uefi_tick {
-                        loop {
-                            if let Ok(t) = std::fs::read_to_string(&cpath) {
-                                if t.contains("Coldplug") || t.contains("Reached target") {
-                                    break;
+            // Paced PIT tick on GSI0: ONLY needed in kernel-irqchip mode (in-kernel PIC/PIT). Under
+            // split there is no in-kernel PIT/IOAPIC0, so the irqfd on GSI0 is a no-op and KVM's
+            // in-kernel LAPIC timer (armed from the guest's own MSR_IA32_TSC_DEADLINE) is the timer
+            // source — spawning a 1 kHz tick thread there would just burn CPU forever. Skip it.
+            if !self.split_irqchip {
+                if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
+                    std::thread::spawn(move || {
+                        if !uefi_tick {
+                            loop {
+                                if let Ok(t) = std::fs::read_to_string(&cpath) {
+                                    if t.contains("Coldplug") || t.contains("Reached target") {
+                                        break;
+                                    }
                                 }
+                                std::thread::sleep(std::time::Duration::from_millis(50));
                             }
-                            std::thread::sleep(std::time::Duration::from_millis(50));
                         }
-                    }
-                    let _ = &cpath;
-                    loop {
-                        let _ = tickfd.write(1);
-                        std::thread::sleep(std::time::Duration::from_micros(1000));
-                    }
-                });
+                        let _ = &cpath;
+                        loop {
+                            let _ = tickfd.write(1);
+                            std::thread::sleep(std::time::Duration::from_micros(1000));
+                        }
+                    });
+                }
             }
-            // COM1 RX on GSI4: write when bytes are queued for the guest.
-            if let Some(rxfd) = mk(4) {
-                let rx = self
-                    .devices
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .serial_rx
-                    .clone();
-                std::thread::spawn(move || loop {
-                    if !rx.lock().unwrap().is_empty() {
-                        let _ = rxfd.write(1);
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(5));
-                });
-            }
+            // COM1 RX on GSI4: no poll thread. The serial-in reader thread calls notify_wake() when
+            // bytes arrive; the run loop then drains them into the UART's RX FIFO, and drive_irq_lines
+            // raises GSI4 from the UART model's own irq flag. (The irqfd is still registered so a
+            // guest-triggered WANT path can raise GSI4 directly.)
+            let _ = mk(4);
             // virtio completion on its GSI. In the acpi=off layout virtio sits on GSI 5..7 (within
             // in-kernel IOAPIC0) and uses irqfd; in the ACPI/ioapic2 layout it is on GSI 24+ and is
             // delivered via KVM_SIGNAL_MSI (drive_irq_lines) instead. Only register an irqfd when the
