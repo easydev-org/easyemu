@@ -217,6 +217,7 @@ impl PitPic {
 
     /// Port write. `port` 0x40-0x43 PIT, 0x20/0x21/0xA0/0xA1 PIC, 0x61 port B.
     pub fn write(&mut self, port: u16, val: u8) {
+        tracing::info!(port = format!("{:#x}", port), val = format!("{:#x}", val), "PIT/PIC WR");
         match port {
             PIT_CH0 | PIT_CH1 | PIT_CH2 => {
                 let ch = (port - PIT_CH0) as usize;
