@@ -57,6 +57,7 @@ jobs:
         uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
+          detach: 'true'   # v0.0.6-era action defaults to foreground; force background + sleep-hold
           proxy-target: ${{ inputs.proxy-target }}
 
       - name: hold the job open so the agent stays alive
