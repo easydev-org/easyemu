@@ -438,7 +438,7 @@ pub struct MicroVm {
     /// The RIP the vCPU must start at (bzImage 64-bit entry, or the PVH 32-bit entry).
     entry_rip: u64,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
-    uart: uart8250::Uart8250,
+    uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
     /// Number of vCPUs to run (BSP + APs). APs are spawned as bare KVM_RUN threads.
     vcpus: u8,
     /// Bring up secondary vCPUs (APIC INIT/SIPI). From `machine.smp`.
@@ -1176,7 +1176,7 @@ impl MicroVm {
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, tpm, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
-            kernel_format, entry_rip, uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
+            kernel_format, entry_rip, uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
     }
 
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -1331,7 +1331,7 @@ impl MicroVm {
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
-            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
+            uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
     }
 
     /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
@@ -1444,7 +1444,7 @@ impl MicroVm {
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
-            uart: uart8250::Uart8250::new(uart_sink), vcpus: config.vcpus.max(1), smp: config.smp })
+            uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -1745,9 +1745,10 @@ impl MicroVm {
             // = COM1 UART (PIO 0x3F8..0x3FF) =========================================
             if let Some(off) = uart8250::port_offset(addr as u16) {
                 if write {
-                    for &b in data.iter() { self.uart.write(off, b); }
+                    let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+                    for &b in data.iter() { u.write(off, b); }
                 } else {
-                    let v = self.uart.read(off);
+                    let v = self.uart.lock().unwrap_or_else(|e| e.into_inner()).read(off);
                     for b in data.iter_mut() { *b = v; }
                 }
             } else if write {
@@ -2228,6 +2229,7 @@ impl MicroVm {
                     if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
                 });
                 let smem_ap = self.memory.clone();
+                let ap_uart = self.uart.clone();
                 std::thread::spawn(move || {
                     // SAFETY: pthread_self() takes no args.
                     let ap_tid = unsafe { libc::pthread_self() } as u64;
@@ -2269,11 +2271,26 @@ impl MicroVm {
                             }
                             Ok(VcpuExit::MmioWrite(a, d)) => { cnt[3]+=1; let _ = forward_io_to_bsp(true, true, a, d); }
                             Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1;
-                                let (out, _stop) = forward_io_to_bsp(false, false, port as u64, data);
-                                for (i, b) in data.iter_mut().enumerate() { *b = out.get(i).copied().unwrap_or(0xff); }
+                                if let Some(off) = uart8250::port_offset(port) {
+                                    // Serve COM1 on the AP's own thread against the SHARED UART, so the
+                                    // AP never blocks on the BSP for a UART register read — this breaks
+                                    // the BSP(tty open, guest lock) <-> AP(uart IRQ) deadlock.
+                                    let mut u = ap_uart.lock().unwrap_or_else(|e| e.into_inner());
+                                    let v = u.read(off);
+                                    if off == 2 { u.irq.store(false, std::sync::atomic::Ordering::SeqCst); }
+                                    for b in data.iter_mut() { *b = v; }
+                                } else {
+                                    let (out, _stop) = forward_io_to_bsp(false, false, port as u64, data);
+                                    for (i, b) in data.iter_mut().enumerate() { *b = out.get(i).copied().unwrap_or(0xff); }
+                                }
                             }
                             Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1;
-                                let _ = forward_io_to_bsp(false, true, port as u64, d);
+                                if let Some(off) = uart8250::port_offset(port) {
+                                    let mut u = ap_uart.lock().unwrap_or_else(|e| e.into_inner());
+                                    for &b in d.iter() { u.write(off, b); }
+                                } else {
+                                    let _ = forward_io_to_bsp(false, true, port as u64, d);
+                                }
                             }
                             Ok(VcpuExit::Hlt) => { cnt[4]+=1; }
                             Ok(_) => { cnt[7]+=1; }
@@ -2635,7 +2652,7 @@ impl MicroVm {
                             }
                         } else {
                             for &b in data {
-                                self.uart.write(off, b);
+                                self.uart.lock().unwrap_or_else(|e| e.into_inner()).write(off, b);
                             }
                         }
                     } else {
@@ -2786,14 +2803,15 @@ impl MicroVm {
                             let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
                             if q.is_empty() { Vec::new() } else { q.drain(..).collect() }
                         };
+                        let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
                         if !incoming.is_empty() {
-                            self.uart.enqueue_input(&incoming);
+                            u.enqueue_input(&incoming);
                         }
-                        let v = self.uart.read(off);
+                        let v = u.read(off);
                         // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
                         // so the level-triggered GSI4 can be re-raised on the next event.
                         if off == 2 {
-                            self.uart.irq.store(false, std::sync::atomic::Ordering::SeqCst);
+                            u.irq.store(false, std::sync::atomic::Ordering::SeqCst);
                         }
                         for b in data.iter_mut() {
                             *b = v;
@@ -3172,7 +3190,7 @@ impl MicroVm {
         // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
         {
             static SER_IRQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let want = self.uart.irq.load(std::sync::atomic::Ordering::SeqCst);
+            let want = self.uart.lock().unwrap_or_else(|e| e.into_inner()).irq.load(std::sync::atomic::Ordering::SeqCst);
             let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
             if want != had {
                 let _ = self.vm.set_irq_line(4, want);
