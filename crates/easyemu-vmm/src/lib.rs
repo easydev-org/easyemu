@@ -534,7 +534,9 @@ if true {
         // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
         // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
         // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
+        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
+            && std::env::var("EASYEMU_NO_TSD").is_err()
+        {
             tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
             TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
