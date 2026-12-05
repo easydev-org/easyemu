@@ -2386,10 +2386,14 @@ impl MicroVm {
         let mut vcpu = self.vm.create_vcpu(0)?;
         // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms
         // against a correct rate. MEASURED: qemu does KVM_GET_TSC_KHZ/KVM_SET_TSC_KHZ; without a
-        // sane TSC rate the deadline timer mis-arms.
-        if let Ok(khz) = vcpu.get_tsc_khz() {
-            if khz > 0 { let _ = vcpu.set_tsc_khz(khz); }
-        }
+        // sane TSC rate the deadline timer mis-arms. Remember it so CPUID 0x15/0x16 (the guest's own
+        // TSC-rate derivation, used when there is no in-kernel PIT to calibrate against — i.e. in
+        // split-irqchip) reports the SAME frequency; a mismatch makes every TSC-deadline arm late and
+        // the idle vCPU never wakes.
+        let tsc_khz = vcpu.get_tsc_khz().ok().filter(|k| *k > 0).map(|khz| {
+            let _ = vcpu.set_tsc_khz(khz);
+            khz
+        });
         // = KVM_SET_CPUID2 IS MANDATORY, AND ITS ABSENCE IS WHY THE KERNEL HALTED ==============
         // MEASURED: without it the decompressor ran fine but the booted kernel executed `hlt` at
         // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
@@ -2415,7 +2419,7 @@ impl MicroVm {
         // Always present the hypervisor bit (leaf1 ECX bit31); KVM's supported cpuid already sets it
         // for -cpu host, but be explicit so kvm-clock never silently disables.
         for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
-        apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32);
+        apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32, tsc_khz.unwrap_or(0));
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
@@ -3445,13 +3449,16 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// identity, topology, feature masks and TSC/XSAVE leaves are set explicitly; leaf 0xD is left alone
 /// because it must match KVM's real XSAVE area.
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
-    apply_cpu_model_n(entries, tsc_deadline, 0, 1)
+    apply_cpu_model_n(entries, tsc_deadline, 0, 1, 0)
 }
 
 /// `apply_cpu_model` with SMP topology: `apic_id` is this vCPU's x2APIC id, `ncpus` the total logical
 /// processors. Leaf 0x0B/0x1F must report every CPU's real x2APIC id or the guest computes all APs' ids
 /// as 0 (colliding with the BSP) and IPIs misroute — which deadlocks SMP bring-up.
-fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool, apic_id: u32, ncpus: u32) {
+/// `tsc_khz` is the vCPU's real KVM TSC frequency (0 if unknown): leaf 0x15/0x16 must report it so a
+/// guest that derives its TSC rate from CPUID (no in-kernel PIT to calibrate — split-irqchip) arms its
+/// TSC-deadline against the true frequency instead of a fictional one.
+fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool, apic_id: u32, ncpus: u32, tsc_khz: u32) {
     const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
     const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
     // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
@@ -3534,19 +3541,29 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
             }
             0x15 => {
                 have_tsc_leaf = true;
-                // TSC/crystal clock: crystal 24 MHz, TSC = crystal * EBX/EAX. Report a valid
-                // numerator/denominator so a guest that reads it (FreeBSD) computes a TSC rate.
-                // MEASURED: without leaf 0x15/0x16 FreeBSD's lapic_init panics "TSC not initialized".
-                e.eax = 2;   // denominator
-                e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
-                e.ecx = 24;  // nominal crystal MHz
-                e.edx = 0;
+                // TSC/crystal ratio: TSC_MHz = crystal_MHz * EBX / EAX. Report the vCPU's REAL TSC
+                // frequency (tsc_khz) when known, because in split-irqchip there is no in-kernel PIT to
+                // calibrate against, so the guest derives its TSC rate from THIS leaf. A wrong value
+                // makes every TSC-deadline arm late and the idle vCPU never wakes. With crystal=1 MHz,
+                // EAX=1, EBX=tsc_khz/1000 (= TSC MHz). Fall back to the old 24/2/192 (2304 MHz).
+                if tsc_khz > 0 {
+                    e.eax = 1;                 // denominator
+                    e.ebx = tsc_khz / 1000;    // numerator: crystal(1MHz) * ebx = TSC MHz
+                    e.ecx = 1;                 // crystal MHz
+                    e.edx = 0;
+                } else {
+                    e.eax = 2;   // denominator
+                    e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
+                    e.ecx = 24;  // nominal crystal MHz
+                    e.edx = 0;
+                }
             }
             0x16 => {
-                // Processor frequency info: base = 2300 MHz (bits 15:0), max = 2300, bus = 100.
-                e.eax = 2300;
-                e.ebx = 2300;
-                e.ecx = 100;
+                // Processor frequency info: base/max/bus MHz. Report the real TSC MHz when known.
+                let mhz = if tsc_khz > 0 { tsc_khz / 1000 } else { 2300 };
+                e.eax = mhz;   // base MHz
+                e.ebx = mhz;   // max MHz
+                e.ecx = 100;   // bus MHz
                 e.edx = 0;
             }
             0x6 => {
