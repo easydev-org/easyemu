@@ -19,7 +19,7 @@
 
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicU64, AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Generated protobuf module. `Frame` and all Request/Reply bodies live here.
@@ -59,13 +59,19 @@ impl std::fmt::Display for AgentError {
 impl std::error::Error for AgentError {}
 
 impl From<std::io::Error> for AgentError {
-    fn from(e: std::io::Error) -> Self { AgentError::Io(e.to_string()) }
+    fn from(e: std::io::Error) -> Self {
+        AgentError::Io(e.to_string())
+    }
 }
 impl From<prost::DecodeError> for AgentError {
-    fn from(e: prost::DecodeError) -> Self { AgentError::Proto(e.to_string()) }
+    fn from(e: prost::DecodeError) -> Self {
+        AgentError::Proto(e.to_string())
+    }
 }
 impl From<prost::EncodeError> for AgentError {
-    fn from(e: prost::EncodeError) -> Self { AgentError::Proto(e.to_string()) }
+    fn from(e: prost::EncodeError) -> Self {
+        AgentError::Proto(e.to_string())
+    }
 }
 
 // ---- Frame framing: varint length + protobuf Frame ----
@@ -78,12 +84,20 @@ fn read_frame<R: Read>(r: &mut R) -> Result<pb::Frame, AgentError> {
         let mut byte = [0u8; 1];
         r.read_exact(&mut byte)?;
         n |= ((byte[0] & 0x7f) as u64) << shift;
-        if byte[0] & 0x80 == 0 { break; }
+        if byte[0] & 0x80 == 0 {
+            break;
+        }
         shift += 7;
-        if shift >= 64 { return Err(AgentError::Proto("frame length varint too long".into())); }
+        if shift >= 64 {
+            return Err(AgentError::Proto("frame length varint too long".into()));
+        }
     }
-    if n == 0 { return Err(AgentError::Proto("zero-length frame".into())); }
-    if n as usize > MAX_FRAME { return Err(AgentError::Proto("frame too large".into())); }
+    if n == 0 {
+        return Err(AgentError::Proto("zero-length frame".into()));
+    }
+    if n as usize > MAX_FRAME {
+        return Err(AgentError::Proto("frame too large".into()));
+    }
     let mut buf = vec![0u8; n as usize];
     r.read_exact(&mut buf)?;
     Ok(pb::Frame::decode(&buf[..])?)
@@ -98,7 +112,10 @@ fn write_frame<W: Write>(w: &mut W, frame: &pb::Frame) -> Result<(), AgentError>
     }
     let mut v = body.len() as u64;
     let mut hdr = Vec::new();
-    while v >= 0x80 { hdr.push((v as u8) | 0x80); v >>= 7; }
+    while v >= 0x80 {
+        hdr.push((v as u8) | 0x80);
+        v >>= 7;
+    }
     hdr.push(v as u8);
     w.write_all(&hdr)?;
     w.write_all(&body)?;
@@ -137,7 +154,9 @@ impl AgentSession {
         }
     }
 
-    pub fn is_alive(&self) -> bool { self.inner.alive.load(Ordering::SeqCst) }
+    pub fn is_alive(&self) -> bool {
+        self.inner.alive.load(Ordering::SeqCst)
+    }
 
     /// Send one Request and return its Reply. Round trips are serialised on the stream mutex; ids
     /// correlate replies, and stray frames (another in-flight id, or a chunk) are skipped.
@@ -153,7 +172,10 @@ impl AgentSession {
         let id = self.inner.next_id.fetch_add(1, Ordering::SeqCst) + 1;
         let mut req = req;
         req.auth = self.inner.token.clone();
-        let frame = pb::Frame { id, msg: Some(pb::frame::Msg::Req(req)) };
+        let frame = pb::Frame {
+            id,
+            msg: Some(pb::frame::Msg::Req(req)),
+        };
         write_frame(&mut *stream, &frame)?;
         let _ = stream.set_read_timeout(Some(timeout));
         loop {
@@ -223,14 +245,21 @@ impl AgentSession {
         timeout: std::time::Duration,
     ) -> Result<ExecResult, AgentError> {
         let exec = pb::ExecRequest {
-            shell: if argv.is_empty() { shell.to_string() } else { String::new() },
+            shell: if argv.is_empty() {
+                shell.to_string()
+            } else {
+                String::new()
+            },
             argv: argv.to_vec(),
             cwd: String::new(),
             env: Vec::new(),
             timeout_sec: timeout.as_secs() as u32,
             capture_output: true,
         };
-        let req = pb::Request { auth: String::new(), op: Some(pb::request::Op::Exec(exec)) };
+        let req = pb::Request {
+            auth: String::new(),
+            op: Some(pb::request::Op::Exec(exec)),
+        };
         let rep = self.round_trip(req, timeout)?;
         let Some(pb::reply::Body::Exec(e)) = rep.body else {
             return Err(AgentError::Proto("exec returned no exec body".into()));
@@ -248,9 +277,16 @@ impl AgentSession {
             return Err(AgentError::Proto("job returned no job body".into()));
         };
         if j.state != "exited" {
-            return Err(AgentError::Proto(format!("job state {:?} after wait", j.state)));
+            return Err(AgentError::Proto(format!(
+                "job state {:?} after wait",
+                j.state
+            )));
         }
-        Ok(ExecResult { code: j.code, stdout: j.stdout, stderr: j.stderr })
+        Ok(ExecResult {
+            code: j.code,
+            stdout: j.stdout,
+            stderr: j.stderr,
+        })
     }
 
     /// `file_get` (op 16): read a whole file (offset 0, count 0 = whole).
@@ -292,7 +328,9 @@ impl AgentSession {
     pub fn list_dir(&self, path: &str) -> Result<Vec<DirEntry>, AgentError> {
         let req = pb::Request {
             auth: String::new(),
-            op: Some(pb::request::Op::FileList(pb::FileListRequest { path: path.to_string() })),
+            op: Some(pb::request::Op::FileList(pb::FileListRequest {
+                path: path.to_string(),
+            })),
         };
         let rep = self.round_trip(req, std::time::Duration::from_secs(30))?;
         let Some(pb::reply::Body::FileList(f)) = rep.body else {
@@ -300,7 +338,13 @@ impl AgentSession {
         };
         Ok(f.entries
             .into_iter()
-            .map(|e| DirEntry { name: e.name, size: e.size, mode: e.mode, is_dir: e.is_dir, symlink: e.symlink })
+            .map(|e| DirEntry {
+                name: e.name,
+                size: e.size,
+                mode: e.mode,
+                is_dir: e.is_dir,
+                symlink: e.symlink,
+            })
             .collect())
     }
 
@@ -364,7 +408,9 @@ impl AgentListener {
         let sd = shutdown.clone();
         std::thread::spawn(move || {
             for stream in listener.incoming() {
-                if sd.load(Ordering::SeqCst) { break; }
+                if sd.load(Ordering::SeqCst) {
+                    break;
+                }
                 match stream {
                     Ok(s) => {
                         let sess = sess.clone();
@@ -375,14 +421,24 @@ impl AgentListener {
                 }
             }
         });
-        Ok(AgentListener { session, local, shutdown })
+        Ok(AgentListener {
+            session,
+            local,
+            shutdown,
+        })
     }
 
-    pub fn local_addr(&self) -> std::net::SocketAddr { self.local }
+    pub fn local_addr(&self) -> std::net::SocketAddr {
+        self.local
+    }
 
     /// The current live session, if a guest agent is connected and still answers.
     pub fn session(&self) -> Option<AgentSession> {
-        let s = self.session.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        let s = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         s.filter(|x| x.is_alive())
     }
 
@@ -390,7 +446,9 @@ impl AgentListener {
     pub fn wait_session(&self, timeout: std::time::Duration) -> Result<AgentSession, AgentError> {
         let deadline = std::time::Instant::now() + timeout;
         loop {
-            if let Some(s) = self.session() { return Ok(s); }
+            if let Some(s) = self.session() {
+                return Ok(s);
+            }
             if std::time::Instant::now() >= deadline {
                 return Err(AgentError::NotConnected);
             }
@@ -429,8 +487,13 @@ mod tests {
         std::thread::spawn(move || {
             let mut s = TcpStream::connect(listener_addr).expect("connect listener");
             loop {
-                let fr = match read_frame(&mut s) { Ok(f) => f, Err(_) => return };
-                let Some(pb::frame::Msg::Req(req)) = fr.msg else { continue };
+                let fr = match read_frame(&mut s) {
+                    Ok(f) => f,
+                    Err(_) => return,
+                };
+                let Some(pb::frame::Msg::Req(req)) = fr.msg else {
+                    continue;
+                };
                 let body = match req.op {
                     Some(pb::request::Op::Ping(_)) => {
                         Some(pb::reply::Body::Ping(pb::PingReply { pong: true }))
@@ -450,8 +513,13 @@ mod tests {
                     error: None,
                     body,
                 };
-                let out = pb::Frame { id: fr.id, msg: Some(pb::frame::Msg::Reply(reply)) };
-                if write_frame(&mut s, &out).is_err() { return; }
+                let out = pb::Frame {
+                    id: fr.id,
+                    msg: Some(pb::frame::Msg::Reply(reply)),
+                };
+                if write_frame(&mut s, &out).is_err() {
+                    return;
+                }
             }
         });
     }
@@ -474,13 +542,29 @@ mod tests {
             .args(["-connect", &addr.to_string()])
             .spawn()
             .expect("spawn agent");
-        let sess = l.wait_session(std::time::Duration::from_secs(10)).expect("agent connected");
+        let sess = l
+            .wait_session(std::time::Duration::from_secs(10))
+            .expect("agent connected");
         assert!(sess.ping().unwrap(), "ping");
         let info = sess.info().unwrap();
-        eprintln!("agent info: version={} protocol={} os={}", info.version, info.protocol, info.os);
+        eprintln!(
+            "agent info: version={} protocol={} os={}",
+            info.version, info.protocol, info.os
+        );
         assert_eq!(info.protocol, 2);
-        let r = sess.exec("echo hello-from-agent", &[], std::time::Duration::from_secs(10)).unwrap();
-        assert_eq!(r.code, 0, "exec code; stderr={}", String::from_utf8_lossy(&r.stderr));
+        let r = sess
+            .exec(
+                "echo hello-from-agent",
+                &[],
+                std::time::Duration::from_secs(10),
+            )
+            .unwrap();
+        assert_eq!(
+            r.code,
+            0,
+            "exec code; stderr={}",
+            String::from_utf8_lossy(&r.stderr)
+        );
         assert!(String::from_utf8_lossy(&r.stdout).contains("hello-from-agent"));
         // file put + get round trip.
         let path = format!("/tmp/easyemu-agent-interop-{}.txt", std::process::id());
@@ -497,7 +581,9 @@ mod tests {
     fn listener_accepts_and_pings() {
         let l = AgentListener::bind("127.0.0.1:0", String::new()).unwrap();
         spawn_fake_agent(l.local_addr());
-        let sess = l.wait_session(std::time::Duration::from_secs(5)).expect("session");
+        let sess = l
+            .wait_session(std::time::Duration::from_secs(5))
+            .expect("session");
         assert!(sess.ping().unwrap());
         let info = sess.info().unwrap();
         assert_eq!(info.version, "fake");

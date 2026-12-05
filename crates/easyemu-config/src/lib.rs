@@ -234,14 +234,18 @@ impl MachineConfig {
                     anyhow::bail!("a microvm needs `kernel` (the image it boots directly)");
                 }
                 if self.firmware.is_some() {
-                    anyhow::bail!("a microvm boots a kernel directly; `firmware` is for the pc machine");
+                    anyhow::bail!(
+                        "a microvm boots a kernel directly; `firmware` is for the pc machine"
+                    );
                 }
             }
             MachineKind::Pc => {
                 // The pc machine boots either via UEFI firmware (OVMF) or, for direct kernel boot (to
                 // inject a cmdline / observe early boot), a bzImage. Exactly one is required.
                 if self.firmware.is_none() && self.kernel.is_none() {
-                    anyhow::bail!("the pc machine needs either `firmware` (OVMF) or `kernel` (direct boot)");
+                    anyhow::bail!(
+                        "the pc machine needs either `firmware` (OVMF) or `kernel` (direct boot)"
+                    );
                 }
                 if self.firmware.is_some() && self.kernel.is_some() {
                     anyhow::bail!("the pc machine takes `firmware` OR `kernel`, not both");
@@ -274,13 +278,26 @@ mod tests {
             machine: MachineKind::Microvm,
             memory_mib: 1536,
             vcpus: 4,
-            acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, tpm: false, hotplug: false,
+            acpi: true,
+            mptable: true,
+            pit: true,
+            irqchip: Irqchip::Kernel,
+            smp: false,
+            pci: false,
+            nvme: false,
+            ahci: false,
+            input: false,
+            balloon: false,
+            tpm: false,
+            hotplug: false,
             kernel: Some("/k".into()),
             initrd: None,
             cmdline: Some("console=ttyS0 root=/dev/vda rw".into()),
             firmware: None,
-            disks: vec![Disk { path: "/d.raw".into(), overlay: true }],
+            disks: vec![Disk {
+                path: "/d.raw".into(),
+                overlay: true,
+            }],
             net: None,
             display: None,
             share: None,
@@ -293,7 +310,10 @@ mod tests {
         };
         assert!(c.validate().is_ok());
         let mut bad = c.clone();
-        bad.firmware = Some(Firmware { code: "a".into(), vars: "b".into() });
+        bad.firmware = Some(Firmware {
+            code: "a".into(),
+            vars: "b".into(),
+        });
         assert!(bad.validate().is_err());
     }
 
@@ -303,13 +323,29 @@ mod tests {
             machine: MachineKind::Pc,
             memory_mib: 2048,
             vcpus: 4,
-            acpi: true, mptable: true, pit: true, irqchip: Irqchip::Kernel,
-            smp: false, pci: false, nvme: false, ahci: false, input: false, balloon: false, tpm: false, hotplug: false,
+            acpi: true,
+            mptable: true,
+            pit: true,
+            irqchip: Irqchip::Kernel,
+            smp: false,
+            pci: false,
+            nvme: false,
+            ahci: false,
+            input: false,
+            balloon: false,
+            tpm: false,
+            hotplug: false,
             kernel: None,
             initrd: None,
             cmdline: None,
-            firmware: Some(Firmware { code: "/OVMF_CODE.fd".into(), vars: "/OVMF_VARS.fd".into() }),
-            disks: vec![Disk { path: "/d.raw".into(), overlay: false }],
+            firmware: Some(Firmware {
+                code: "/OVMF_CODE.fd".into(),
+                vars: "/OVMF_VARS.fd".into(),
+            }),
+            disks: vec![Disk {
+                path: "/d.raw".into(),
+                overlay: false,
+            }],
             net: None,
             display: None,
             share: None,
@@ -338,7 +374,10 @@ balloon = true
 path = "/d.raw"
 "#;
         let c = MachineConfig::from_toml(t).unwrap();
-        assert!(c.balloon, "balloon = true before [[disks]] must parse into the top-level config");
+        assert!(
+            c.balloon,
+            "balloon = true before [[disks]] must parse into the top-level config"
+        );
     }
 
     #[test]

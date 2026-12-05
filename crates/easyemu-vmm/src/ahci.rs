@@ -10,8 +10,8 @@
 
 use vm_memory::{Bytes, GuestAddress};
 
-use crate::GuestMem;
 use crate::pci::{Bar, PciDevice};
+use crate::GuestMem;
 
 // Generic host control (offset in ABAR).
 const CAP: u64 = 0x00;
@@ -35,13 +35,13 @@ const PX_CI: u64 = 0x38;
 
 // CAP bits.
 const CAP_S64A: u32 = 1 << 31; // supports 64-bit addressing
-const CAP_SSS: u32 = 1 << 27;  // supports staggered spin-up
+const CAP_SSS: u32 = 1 << 27; // supports staggered spin-up
 const CAP_SNCQ: u32 = 1 << 30;
-const CAP_NP_1PORT: u32 = 0;   // port count - 1 = 0 (one port)
-// GHC bits.
+const CAP_NP_1PORT: u32 = 0; // port count - 1 = 0 (one port)
+                             // GHC bits.
 const GHC_AE: u32 = 1 << 31; // AHCI enable
-const GHC_HR: u32 = 1 << 0;  // hba reset
-// PxSSTS: DET(3=present) | IPM(1=active) => 0x00000123.
+const GHC_HR: u32 = 1 << 0; // hba reset
+                            // PxSSTS: DET(3=present) | IPM(1=active) => 0x00000123.
 const SSTS_PRESENT_ACTIVE: u32 = 0x0000_0123;
 // PxSIG for a SATA drive (ATA) = 0x00000101.
 const SIG_ATA: u32 = 0x0000_0101;
@@ -63,14 +63,24 @@ pub struct Ahci {
 
 impl Ahci {
     pub fn new(gsi: u32) -> Self {
-        Ahci { ghc: 0, port_cmd: 0, gsi }
+        Ahci {
+            ghc: 0,
+            port_cmd: 0,
+            gsi,
+        }
     }
 }
 
 impl PciDevice for Ahci {
-    fn vendor_id(&self) -> u16 { 0x8086 } // Intel
-    fn device_id(&self) -> u16 { 0x2922 } // ICH9 AHCI (q35's SATA controller)
-    fn class(&self) -> (u8, u8, u8) { (0x01, 0x06, 0x01) } // mass storage, SATA, AHCI 1.0
+    fn vendor_id(&self) -> u16 {
+        0x8086
+    } // Intel
+    fn device_id(&self) -> u16 {
+        0x2922
+    } // ICH9 AHCI (q35's SATA controller)
+    fn class(&self) -> (u8, u8, u8) {
+        (0x01, 0x06, 0x01)
+    } // mass storage, SATA, AHCI 1.0
 
     fn bars(&self) -> Vec<Bar> {
         // BAR5 (ABAR) is memory; but our bridge gives BAR0. Use BAR0 memory (guest sees it as ABAR).
@@ -82,7 +92,7 @@ impl PciDevice for Ahci {
             CAP => CAP_S64A | CAP_SSS | CAP_SNCQ | CAP_NP_1PORT | 0x1f, // NP=0 => low bits 0x1f style
             GHC => self.ghc,
             IS => 0,
-            PI => 0x1, // port 0 implemented
+            PI => 0x1,         // port 0 implemented
             VS => 0x0001_0300, // version 1.3
             o if o >= PORT0 && o < PORT0 + 0x80 => {
                 let r = o - PORT0;
@@ -114,7 +124,9 @@ impl PciDevice for Ahci {
 
     fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], _mem: &GuestMem) {
         let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
+        for (i, b) in data.iter().take(4).enumerate() {
+            v[i] = *b;
+        }
         let val = u32::from_le_bytes(v);
         match offset {
             GHC => {
@@ -132,8 +144,12 @@ impl PciDevice for Ahci {
                     // Port command: writing ST/FRE starts the port; FR/CR are self-clearing status we
                     // report as done. We accept ST/FRE and reflect them so the driver's start succeeds.
                     let mut c = val;
-                    if c & PX_CMD_ST != 0 { c |= PX_CMD_CR; } // claim command list running
-                    if c & PX_CMD_FRE != 0 { c |= PX_CMD_FR; }
+                    if c & PX_CMD_ST != 0 {
+                        c |= PX_CMD_CR;
+                    } // claim command list running
+                    if c & PX_CMD_FRE != 0 {
+                        c |= PX_CMD_FR;
+                    }
                     self.port_cmd = c;
                 }
                 // PxSCTL/PxSERR/PxIS writes: accept and ignore (no real errors).
@@ -142,7 +158,9 @@ impl PciDevice for Ahci {
         }
     }
 
-    fn gsi(&self) -> Option<u32> { Some(self.gsi) }
+    fn gsi(&self) -> Option<u32> {
+        Some(self.gsi)
+    }
 }
 
 #[cfg(test)]
@@ -151,10 +169,20 @@ mod tests {
     use crate::GuestMem;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
 
-    fn dev() -> Ahci { Ahci::new(16) }
-    fn mem() -> GuestMem { GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap() }
-    fn rd(d: &mut Ahci, off: u64) -> u32 { let mut b=[0u8;4]; d.mmio_read(0, off, &mut b); u32::from_le_bytes(b) }
-    fn wr(d: &mut Ahci, off: u64, v: u32) { d.mmio_write(0, off, &v.to_le_bytes(), &mem()); }
+    fn dev() -> Ahci {
+        Ahci::new(16)
+    }
+    fn mem() -> GuestMem {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap()
+    }
+    fn rd(d: &mut Ahci, off: u64) -> u32 {
+        let mut b = [0u8; 4];
+        d.mmio_read(0, off, &mut b);
+        u32::from_le_bytes(b)
+    }
+    fn wr(d: &mut Ahci, off: u64, v: u32) {
+        d.mmio_write(0, off, &v.to_le_bytes(), &mem());
+    }
 
     #[test]
     fn pci_ids_are_ich9_ahci() {
@@ -183,7 +211,11 @@ mod tests {
     #[test]
     fn port0_reports_sata_drive_present() {
         let mut d = dev();
-        assert_eq!(rd(&mut d, PORT0 + PX_SSTS), 0x123, "DET=3 (present), IPM=1 (active)");
+        assert_eq!(
+            rd(&mut d, PORT0 + PX_SSTS),
+            0x123,
+            "DET=3 (present), IPM=1 (active)"
+        );
         assert_eq!(rd(&mut d, PORT0 + PX_SIG), 0x101, "ATA signature");
         assert_eq!(rd(&mut d, PORT0 + PX_TFD) & 0x80, 0, "no BSY");
     }

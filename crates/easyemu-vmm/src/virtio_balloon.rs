@@ -122,7 +122,9 @@ impl VirtioBalloonMmio {
     }
 
     /// Number of pages currently ballooned (returned to the host).
-    pub fn actual_pages(&self) -> u32 { self.actual }
+    pub fn actual_pages(&self) -> u32 {
+        self.actual
+    }
 
     fn device_features(&self) -> u32 {
         match self.device_features_sel {
@@ -135,7 +137,8 @@ impl VirtioBalloonMmio {
 
     fn config_bytes(&self) -> [u8; CFG_LEN as usize] {
         let mut c = [0u8; CFG_LEN as usize];
-        c[CFG_NUM_PAGES as usize..CFG_NUM_PAGES as usize + 4].copy_from_slice(&self.num_pages.to_le_bytes());
+        c[CFG_NUM_PAGES as usize..CFG_NUM_PAGES as usize + 4]
+            .copy_from_slice(&self.num_pages.to_le_bytes());
         c[CFG_ACTUAL as usize..CFG_ACTUAL as usize + 4].copy_from_slice(&self.actual.to_le_bytes());
         c
     }
@@ -169,7 +172,9 @@ impl VirtioBalloonMmio {
 
     pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
         let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
+        for (i, b) in data.iter().take(4).enumerate() {
+            v[i] = *b;
+        }
         let val = u32::from_le_bytes(v);
         let q = (self.queue_sel as usize).min(1);
         match offset {
@@ -178,31 +183,60 @@ impl VirtioBalloonMmio {
                 if self.driver_features_sel == 0 {
                     self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
                 } else {
-                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
+                    self.driver_features =
+                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
                 }
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
             QUEUE_SEL => self.queue_sel = val,
             QUEUE_NUM => self.queues[q].set_num(val),
             QUEUE_READY => self.queues[q].set_ready(val != 0),
-            QUEUE_DESC_LOW => { let d = &mut self.queues[q].desc; *d = (*d & !0xffff_ffff) | val as u64; }
-            QUEUE_DESC_HIGH => { let d = &mut self.queues[q].desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DRIVER_LOW => { let a = &mut self.queues[q].avail; *a = (*a & !0xffff_ffff) | val as u64; }
-            QUEUE_DRIVER_HIGH => { let a = &mut self.queues[q].avail; *a = (*a & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DEVICE_LOW => { let u = &mut self.queues[q].used; *u = (*u & !0xffff_ffff) | val as u64; }
-            QUEUE_DEVICE_HIGH => { let u = &mut self.queues[q].used; *u = (*u & 0xffff_ffff) | ((val as u64) << 32); }
+            QUEUE_DESC_LOW => {
+                let d = &mut self.queues[q].desc;
+                *d = (*d & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DESC_HIGH => {
+                let d = &mut self.queues[q].desc;
+                *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
+            }
+            QUEUE_DRIVER_LOW => {
+                let a = &mut self.queues[q].avail;
+                *a = (*a & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DRIVER_HIGH => {
+                let a = &mut self.queues[q].avail;
+                *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
+            }
+            QUEUE_DEVICE_LOW => {
+                let u = &mut self.queues[q].used;
+                *u = (*u & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DEVICE_HIGH => {
+                let u = &mut self.queues[q].used;
+                *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
+            }
             QUEUE_NOTIFY => {
                 // The written value is the queue index being notified.
-                if val == 0 { self.process_queue(mem, 0); } else if val == 1 { self.process_queue(mem, 1); }
+                if val == 0 {
+                    self.process_queue(mem, 0);
+                } else if val == 1 {
+                    self.process_queue(mem, 1);
+                }
                 return true;
             }
             INTERRUPT_ACK => {
                 self.interrupt_status &= !val;
-                if self.interrupt_status == 0 { self.irq_pending = false; self.deassert = true; }
+                if self.interrupt_status == 0 {
+                    self.irq_pending = false;
+                    self.deassert = true;
+                }
             }
             STATUS => {
                 self.status = val;
-                if val == 0 { self.queues = [Queue::new(), Queue::new()]; self.actual = 0; }
+                if val == 0 {
+                    self.queues = [Queue::new(), Queue::new()];
+                    self.actual = 0;
+                }
             }
             _ => {}
         }
@@ -212,7 +246,9 @@ impl VirtioBalloonMmio {
     /// Serve one balloon queue: each chain carries a list of u32 PFNs. Queue 0 = inflate (return the
     /// host page, MADV_DONTNEED), queue 1 = deflate (re-fault the page). Used length is 0 (no data out).
     fn process_queue(&mut self, mem: &GuestMemoryMmap, q: usize) {
-        if !self.queues[q].ready || self.queues[q].num == 0 { return; }
+        if !self.queues[q].ready || self.queues[q].num == 0 {
+            return;
+        }
         let inflate = q == 0;
         let mut ring = std::mem::take(&mut self.queues[q]);
         let ram_host = self.ram_host;
@@ -223,15 +259,22 @@ impl VirtioBalloonMmio {
                 let n = (d.len / 4) as usize;
                 for i in 0..n {
                     let mut b = [0u8; 4];
-                    if mem.read_slice(&mut b, GuestAddress(d.addr + (i as u64) * 4)).is_err() {
+                    if mem
+                        .read_slice(&mut b, GuestAddress(d.addr + (i as u64) * 4))
+                        .is_err()
+                    {
                         continue;
                     }
                     let pfn = u32::from_le_bytes(b);
                     let pa = (pfn as u64) << VIRTIO_BALLOON_PFN_SHIFT;
-                    if pa + PAGE_SIZE > ram_len { continue; } // out of RAM: ignore, never fault
+                    if pa + PAGE_SIZE > ram_len {
+                        continue;
+                    } // out of RAM: ignore, never fault
                     let addr = ram_host.wrapping_add(pa as usize);
                     if inflate {
-                        if return_page_to_host(addr) { delta -= 1; } // page reclaimed
+                        if return_page_to_host(addr) {
+                            delta -= 1;
+                        } // page reclaimed
                     } else if refault_page(mem, pa) {
                         delta += 1; // page given back
                     }
@@ -260,7 +303,13 @@ fn return_page_to_host(addr: usize) -> bool {
     }
     // SAFETY: `addr` points inside the VMM's own guest-RAM mapping (bounds-checked by the caller) and is
     // page-aligned; MADV_DONTNEED only drops the backing page, it does not touch adjacent memory.
-    let rc = unsafe { libc::madvise(addr as *mut libc::c_void, PAGE_SIZE as usize, libc::MADV_DONTNEED) };
+    let rc = unsafe {
+        libc::madvise(
+            addr as *mut libc::c_void,
+            PAGE_SIZE as usize,
+            libc::MADV_DONTNEED,
+        )
+    };
     rc == 0
 }
 
@@ -274,7 +323,9 @@ mod tests {
     use super::*;
 
     fn rd(d: &VirtioBalloonMmio, off: u64) -> u32 {
-        let mut b = [0u8; 4]; d.read(off, &mut b); u32::from_le_bytes(b)
+        let mut b = [0u8; 4];
+        d.read(off, &mut b);
+        u32::from_le_bytes(b)
     }
 
     #[test]

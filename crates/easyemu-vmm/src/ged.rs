@@ -35,16 +35,24 @@ pub struct Ged {
 }
 
 impl Ged {
-    pub fn new() -> Self { Ged::default() }
+    pub fn new() -> Self {
+        Ged::default()
+    }
 
-    pub fn owns(addr: u64) -> bool { addr >= GED_BASE && addr < GED_BASE + GED_LEN }
+    pub fn owns(addr: u64) -> bool {
+        addr >= GED_BASE && addr < GED_BASE + GED_LEN
+    }
 
     /// Set the pending event selector (e.g. power-down event bit) before raising IRQ9.
-    pub fn set_event(&mut self, sel: u32) { self.sel |= sel; }
+    pub fn set_event(&mut self, sel: u32) {
+        self.sel |= sel;
+    }
 
     pub fn read(&mut self, addr: u64, data: &mut [u8]) {
         let off = addr - GED_BASE;
-        for b in data.iter_mut() { *b = 0; }
+        for b in data.iter_mut() {
+            *b = 0;
+        }
         if off < REGS_OFF {
             // EVT region: selector is read-to-clear at offset 0 (4-byte little-endian).
             if off == 0 && data.len() >= 4 {
@@ -55,7 +63,11 @@ impl Ged {
         } else {
             let roff = off - REGS_OFF;
             match roff {
-                REG_SLEEP_STS => { if let Some(b) = data.first_mut() { *b = 0; } }
+                REG_SLEEP_STS => {
+                    if let Some(b) = data.first_mut() {
+                        *b = 0;
+                    }
+                }
                 _ => {}
             }
         }
@@ -63,18 +75,24 @@ impl Ged {
 
     pub fn write(&mut self, addr: u64, data: &[u8]) {
         let off = addr - GED_BASE;
-        if off < REGS_OFF { return; }
+        if off < REGS_OFF {
+            return;
+        }
         let roff = off - REGS_OFF;
         let v = data.first().copied().unwrap_or(0) as u32;
         match roff {
             REG_SLEEP_CTL => {
                 let slp_typ = (v >> 2) & 0x7;
                 let slp_en = (v >> 5) & 0x1;
-                if slp_en == 1 && slp_typ == SLP_TYP_S5 { self.power_off = true; }
+                if slp_en == 1 && slp_typ == SLP_TYP_S5 {
+                    self.power_off = true;
+                }
             }
             REG_SLEEP_STS => {}
             REG_RESET => {
-                if v as u8 == RESET_VALUE { self.reset = true; }
+                if v as u8 == RESET_VALUE {
+                    self.reset = true;
+                }
             }
             _ => {}
         }

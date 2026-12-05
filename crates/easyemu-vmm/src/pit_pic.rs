@@ -37,12 +37,17 @@ pub const PIC2_CMD: u16 = 0xA0;
 pub const PIC2_DATA: u16 = 0xA1;
 
 #[derive(Clone, Copy, PartialEq)]
-enum PitMode { Count = 0, OneShot = 1, Rate = 2, Square = 3 }
+enum PitMode {
+    Count = 0,
+    OneShot = 1,
+    Rate = 2,
+    Square = 3,
+}
 
 #[derive(Clone, Copy)]
 struct PitChan {
-    reload: u16,      // programmed divisor (0 means 65536)
-    count: u64,       // remaining ticks (in PIT input cycles)
+    reload: u16, // programmed divisor (0 means 65536)
+    count: u64,  // remaining ticks (in PIT input cycles)
     mode: PitMode,
     /// Latch state for a 2-byte read: 0 = expect low, 1 = low latched, 2 = none pending.
     read_state: u8,
@@ -53,7 +58,17 @@ struct PitChan {
 }
 
 impl Default for PitChan {
-    fn default() -> Self { PitChan { reload: 0, count: 0, mode: PitMode::Square, read_state: 0, read_low: 0, write_state: 0, write_low: 0 } }
+    fn default() -> Self {
+        PitChan {
+            reload: 0,
+            count: 0,
+            mode: PitMode::Square,
+            read_state: 0,
+            read_low: 0,
+            write_state: 0,
+            write_low: 0,
+        }
+    }
 }
 
 pub struct PitPic {
@@ -74,17 +89,17 @@ pub struct PitPic {
 #[derive(Clone, Copy, Default)]
 struct Pic8259 {
     // Init (ICW1..ICW4)
-    init_step: u8,      // 0 idle; 1 need ICW2; 2 need ICW3; 3 need ICW4
-    base: u8,           // vector base (ICW2)
+    init_step: u8, // 0 idle; 1 need ICW2; 2 need ICW3; 3 need ICW4
+    base: u8,      // vector base (ICW2)
     /// OCW4 flag: when init_step waits for ICW4.
     elcr_icw4: u8,
-    imr: u8,            // interrupt mask (1 = masked)
-    irr: u8,            // interrupt request (raised lines)
-    isr: u8,            // in-service
+    imr: u8, // interrupt mask (1 = masked)
+    irr: u8, // interrupt request (raised lines)
+    isr: u8, // in-service
     /// OCW3 state: which register a command read returns (IRR or ISR).
     read_isr: bool,
     /// Level/rr.
-    cascade_mask: u8,   // ICW3
+    cascade_mask: u8, // ICW3
 }
 
 impl PitPic {
@@ -101,7 +116,18 @@ impl PitPic {
 
     /// Does this device own `port`?
     pub fn owns(port: u16) -> bool {
-        matches!(port, PIT_CH0 | PIT_CH1 | PIT_CH2 | PIT_CMD | PORT_B | PIC1_CMD | PIC1_DATA | PIC2_CMD | PIC2_DATA)
+        matches!(
+            port,
+            PIT_CH0
+                | PIT_CH1
+                | PIT_CH2
+                | PIT_CMD
+                | PORT_B
+                | PIC1_CMD
+                | PIC1_DATA
+                | PIC2_CMD
+                | PIC2_DATA
+        )
     }
 
     /// Advance by `ns` nanoseconds. Returns true if IRQ0 (the timer line) is asserted this step so the
@@ -112,7 +138,11 @@ impl PitPic {
         let mut irq0 = false;
         for ch in 0..3 {
             let c = &mut self.chan[ch];
-            let period = if c.reload == 0 { 65536 } else { c.reload as u64 };
+            let period = if c.reload == 0 {
+                65536
+            } else {
+                c.reload as u64
+            };
             if (c.mode == PitMode::Rate || c.mode == PitMode::Square) && c.count == 0 {
                 c.count = period;
             }
@@ -121,10 +151,28 @@ impl PitPic {
                 c.count -= step;
                 if c.count == 0 {
                     match c.mode {
-                        PitMode::Rate => { c.count = period; if ch == 0 { irq0 = true; } }
-                        PitMode::Square => { c.count = period; if ch == 0 { irq0 = true; } }
-                        PitMode::OneShot => { if ch == 0 { irq0 = true; } }
-                        PitMode::Count => { if ch == 0 { irq0 = true; } }
+                        PitMode::Rate => {
+                            c.count = period;
+                            if ch == 0 {
+                                irq0 = true;
+                            }
+                        }
+                        PitMode::Square => {
+                            c.count = period;
+                            if ch == 0 {
+                                irq0 = true;
+                            }
+                        }
+                        PitMode::OneShot => {
+                            if ch == 0 {
+                                irq0 = true;
+                            }
+                        }
+                        PitMode::Count => {
+                            if ch == 0 {
+                                irq0 = true;
+                            }
+                        }
                     }
                 }
             }
@@ -144,18 +192,32 @@ impl PitPic {
     /// Set an ISA IRQ line level (e.g. IRQ0 timer, IRQ4 serial) into the PIC.
     pub fn set_line(&mut self, irq: u8, level: bool) {
         if irq < 8 {
-            if level { self.pic[0].irr |= 1 << irq; } else { self.pic[0].irr &= !(1 << irq); }
+            if level {
+                self.pic[0].irr |= 1 << irq;
+            } else {
+                self.pic[0].irr &= !(1 << irq);
+            }
         } else if irq < 16 {
             let s = irq - 8;
-            if level { self.pic[1].irr |= 1 << s; } else { self.pic[1].irr &= !(1 << s); }
+            if level {
+                self.pic[1].irr |= 1 << s;
+            } else {
+                self.pic[1].irr &= !(1 << s);
+            }
             // Slave drives master's cascade line 2.
-            if self.pic[1].irr & !self.pic[1].imr != 0 { self.pic[0].irr |= 1 << 2; } else { self.pic[0].irr &= !(1 << 2); }
+            if self.pic[1].irr & !self.pic[1].imr != 0 {
+                self.pic[0].irr |= 1 << 2;
+            } else {
+                self.pic[0].irr &= !(1 << 2);
+            }
         }
     }
 
     fn highest_irq(p: &Pic8259) -> Option<u8> {
         let pending = p.irr & !p.imr & !p.isr;
-        if pending == 0 { return None; }
+        if pending == 0 {
+            return None;
+        }
         Some(pending.trailing_zeros() as u8)
     }
 
@@ -200,7 +262,9 @@ impl PitPic {
                     self.pic[1].isr &= !(1 << sirq);
                 }
                 // Re-evaluate cascade line.
-                if self.pic[1].irr & !self.pic[1].imr == 0 { self.pic[0].irr &= !(1 << 2); }
+                if self.pic[1].irr & !self.pic[1].imr == 0 {
+                    self.pic[0].irr &= !(1 << 2);
+                }
                 self.eoi_needs_slave = false;
             }
         } else {
@@ -211,22 +275,30 @@ impl PitPic {
     }
 
     fn top_isr(p: &Pic8259) -> Option<u8> {
-        if p.isr == 0 { return None; }
+        if p.isr == 0 {
+            return None;
+        }
         Some(p.isr.trailing_zeros() as u8)
     }
 
     /// Port write. `port` 0x40-0x43 PIT, 0x20/0x21/0xA0/0xA1 PIC, 0x61 port B.
     pub fn write(&mut self, port: u16, val: u8) {
-        tracing::info!(port = format!("{:#x}", port), val = format!("{:#x}", val), "PIT/PIC WR");
+        tracing::info!(
+            port = format!("{:#x}", port),
+            val = format!("{:#x}", val),
+            "PIT/PIC WR"
+        );
         match port {
             PIT_CH0 | PIT_CH1 | PIT_CH2 => {
                 let ch = (port - PIT_CH0) as usize;
                 let c = &mut self.chan[ch];
                 if c.write_state == 0 {
-                    c.write_low = val; c.write_state = 1;
+                    c.write_low = val;
+                    c.write_state = 1;
                 } else {
                     let v = (val as u16) << 8 | c.write_low as u16;
-                    c.reload = v; c.count = if v == 0 { 65536 } else { v as u64 };
+                    c.reload = v;
+                    c.count = if v == 0 { 65536 } else { v as u64 };
                     c.write_state = 0;
                 }
             }
@@ -235,19 +307,39 @@ impl PitPic {
                 if ch == 3 {
                     // Read-back command: latch all counters. We support the common "latch" form
                     // (bits 5-6 = 0); nothing else is used at boot.
-                    for c in self.chan.iter_mut() { if c.read_state == 0 { c.read_state = 1; c.read_low = (c.count & 0xff) as u8; } }
+                    for c in self.chan.iter_mut() {
+                        if c.read_state == 0 {
+                            c.read_state = 1;
+                            c.read_low = (c.count & 0xff) as u8;
+                        }
+                    }
                     return;
                 }
                 let access = (val >> 4) & 0x3;
-                let mode = match (val >> 1) & 0x7 { 0 => PitMode::Count, 1 => PitMode::OneShot, 2 | 6 => PitMode::Rate, 3 | 7 => PitMode::Square, _ => PitMode::Rate };
+                let mode = match (val >> 1) & 0x7 {
+                    0 => PitMode::Count,
+                    1 => PitMode::OneShot,
+                    2 | 6 => PitMode::Rate,
+                    3 | 7 => PitMode::Square,
+                    _ => PitMode::Rate,
+                };
                 let c = &mut self.chan[ch];
                 c.mode = mode;
                 match access {
-                    1 => { c.write_state = 0; c.count = 0; }          // low byte only (rare)
-                    2 => { c.write_state = 0; c.count = 0; }          // high byte only (rare)
-                    _ => { c.write_state = 0; }                       // lobyte/hibyte (normal)
+                    1 => {
+                        c.write_state = 0;
+                        c.count = 0;
+                    } // low byte only (rare)
+                    2 => {
+                        c.write_state = 0;
+                        c.count = 0;
+                    } // high byte only (rare)
+                    _ => {
+                        c.write_state = 0;
+                    } // lobyte/hibyte (normal)
                 }
-                if mode == PitMode::Rate || mode == PitMode::Square { /* count starts on reload write */ }
+                if mode == PitMode::Rate || mode == PitMode::Square { /* count starts on reload write */
+                }
             }
             PORT_B => { /* speaker/clock gate: ignored; we always feed PIT ch0 */ }
             PIC1_CMD | PIC1_DATA | PIC2_CMD | PIC2_DATA => {
@@ -260,11 +352,14 @@ impl PitPic {
                         // ICW1: begin init.
                         p.init_step = 1;
                         p.read_isr = false;
-                        p.irr = 0; p.isr = 0;
+                        p.irr = 0;
+                        p.isr = 0;
                         p.elcr_icw4 = val & 0x1;
                     } else if val & 0x08 != 0 {
                         // OCW3
-                        if val & 0x02 != 0 { p.read_isr = val & 0x01 != 0; }
+                        if val & 0x02 != 0 {
+                            p.read_isr = val & 0x01 != 0;
+                        }
                     } else if val == 0x20 {
                         // OCW2 non-specific EOI.
                         self.eoi(idx == 0);
@@ -272,10 +367,20 @@ impl PitPic {
                 } else {
                     // Data port: ICW2/3/4 during init, else OCW1 (mask).
                     match p.init_step {
-                        1 => { p.base = val & 0xF8; p.init_step = 2; }
-                        2 => { p.cascade_mask = val; p.init_step = if p.elcr_icw4 != 0 { 3 } else { 0 }; }
-                        3 => { p.init_step = 0; }
-                        _ => { p.imr = val; }
+                        1 => {
+                            p.base = val & 0xF8;
+                            p.init_step = 2;
+                        }
+                        2 => {
+                            p.cascade_mask = val;
+                            p.init_step = if p.elcr_icw4 != 0 { 3 } else { 0 };
+                        }
+                        3 => {
+                            p.init_step = 0;
+                        }
+                        _ => {
+                            p.imr = val;
+                        }
                     }
                 }
             }
@@ -294,10 +399,22 @@ impl PitPic {
                     return c.read_low;
                 }
                 // Plain read: return current count low then high (lobyte/hibyte).
-                if c.read_state == 2 { c.read_state = 0; }
-                let v = if c.reload == 0 { 0 } else { (c.count.max(1) - 1) as u16 };
-                if c.read_state == 0 { c.read_state = 1; c.read_low = (v & 0xff) as u8; (v & 0xff) as u8 }
-                else { c.read_state = 0; (v >> 8) as u8 }
+                if c.read_state == 2 {
+                    c.read_state = 0;
+                }
+                let v = if c.reload == 0 {
+                    0
+                } else {
+                    (c.count.max(1) - 1) as u16
+                };
+                if c.read_state == 0 {
+                    c.read_state = 1;
+                    c.read_low = (v & 0xff) as u8;
+                    (v & 0xff) as u8
+                } else {
+                    c.read_state = 0;
+                    (v >> 8) as u8
+                }
             }
             PORT_B => {
                 // bit5 = TIMER2 OUT (mirror of ch0 out is fine for our purposes), bit4 toggles
@@ -308,7 +425,11 @@ impl PitPic {
             PIC1_CMD | PIC2_CMD => {
                 let idx = if port >= PIC2_CMD { 1 } else { 0 };
                 let p = &self.pic[idx];
-                if p.read_isr { p.isr } else { p.irr }
+                if p.read_isr {
+                    p.isr
+                } else {
+                    p.irr
+                }
             }
             PIC1_DATA | PIC2_DATA => {
                 let idx = if port >= PIC2_CMD { 1 } else { 0 };
@@ -335,17 +456,23 @@ mod tests {
     fn pit_ch0_periodic_raises_irq0() {
         let mut d = PitPic::new();
         // Program channel 0, mode 2 (rate), divisor 1193 (~1kHz).
-        d.write(PIT_CMD, 0x34);            // ch0, lobyte/hibyte, mode 2
+        d.write(PIT_CMD, 0x34); // ch0, lobyte/hibyte, mode 2
         d.write(PIT_CH0, (1193 & 0xff) as u8);
         d.write(PIT_CH0, (1193 >> 8) as u8);
         // Program PIC master init so IRQ0 can be delivered with vector base 0x20.
-        d.write(PIC1_CMD, 0x11); d.write(PIC1_DATA, 0x20); d.write(PIC1_DATA, 0x04); d.write(PIC1_DATA, 0x01);
+        d.write(PIC1_CMD, 0x11);
+        d.write(PIC1_DATA, 0x20);
+        d.write(PIC1_DATA, 0x04);
+        d.write(PIC1_DATA, 0x01);
         d.write(PIC1_DATA, 0x00); // unmask all
-        // Advance ~1ms several times; should raise IRQ0 and produce vector 0x20.
+                                  // Advance ~1ms several times; should raise IRQ0 and produce vector 0x20.
         let mut got = None;
         for _ in 0..5 {
             d.advance(1_000_000);
-            if let Some(v) = d.pending_vector() { got = Some(v); break; }
+            if let Some(v) = d.pending_vector() {
+                got = Some(v);
+                break;
+            }
         }
         assert_eq!(got, Some(0x20), "IRQ0 -> master vector 0x20");
         d.eoi(true);
@@ -355,10 +482,17 @@ mod tests {
     #[test]
     fn pic_mask_blocks_irq() {
         let mut d = PitPic::new();
-        d.write(PIC1_CMD, 0x11); d.write(PIC1_DATA, 0x20); d.write(PIC1_DATA, 0x04); d.write(PIC1_DATA, 0x01);
+        d.write(PIC1_CMD, 0x11);
+        d.write(PIC1_DATA, 0x20);
+        d.write(PIC1_DATA, 0x04);
+        d.write(PIC1_DATA, 0x01);
         d.write(PIC1_DATA, 0x01); // mask IRQ0
-        d.write(PIT_CMD, 0x34); d.write(PIT_CH0, 0x10); d.write(PIT_CH0, 0x00);
-        for _ in 0..5 { d.advance(1_000_000); }
+        d.write(PIT_CMD, 0x34);
+        d.write(PIT_CH0, 0x10);
+        d.write(PIT_CH0, 0x00);
+        for _ in 0..5 {
+            d.advance(1_000_000);
+        }
         assert!(d.pending_vector().is_none(), "masked IRQ0 must not deliver");
     }
 }

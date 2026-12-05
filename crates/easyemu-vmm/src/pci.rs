@@ -34,8 +34,24 @@ pub struct Bar {
 }
 
 impl Bar {
-    pub fn mem(size: u64) -> Bar { Bar { base: 0, size, is_io: false, is_64: false, probe: false } }
-    pub fn io(size: u64) -> Bar { Bar { base: 0, size, is_io: true, is_64: false, probe: false } }
+    pub fn mem(size: u64) -> Bar {
+        Bar {
+            base: 0,
+            size,
+            is_io: false,
+            is_64: false,
+            probe: false,
+        }
+    }
+    pub fn io(size: u64) -> Bar {
+        Bar {
+            base: 0,
+            size,
+            is_io: true,
+            is_64: false,
+            probe: false,
+        }
+    }
 }
 
 /// The ICH9 LPC (ISA bridge) at bus 0, device 0x1f, function 0. MEASURED with a reference qemu q35
@@ -50,14 +66,31 @@ pub struct LpcBridge {
     acpi_ctrl: u8,
 }
 impl LpcBridge {
-    pub fn new() -> Self { LpcBridge { pmbase: 0x0601, acpi_ctrl: 0x80 } }
+    pub fn new() -> Self {
+        LpcBridge {
+            pmbase: 0x0601,
+            acpi_ctrl: 0x80,
+        }
+    }
 }
 impl PciDevice for LpcBridge {
-    fn vendor_id(&self) -> u16 { 0x8086 }
-    fn device_id(&self) -> u16 { 0x2918 } // ICH9 LPC
-    fn class(&self) -> (u8, u8, u8) { (0x06, 0x01, 0x00) } // bridge / ISA
-    fn bars(&self) -> Vec<Bar> { Vec::new() }
-    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0; } }
+    fn vendor_id(&self) -> u16 {
+        0x8086
+    }
+    fn device_id(&self) -> u16 {
+        0x2918
+    } // ICH9 LPC
+    fn class(&self) -> (u8, u8, u8) {
+        (0x06, 0x01, 0x00)
+    } // bridge / ISA
+    fn bars(&self) -> Vec<Bar> {
+        Vec::new()
+    }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) {
+        for b in d.iter_mut() {
+            *b = 0;
+        }
+    }
     fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
     fn config_read(&self, off: u8) -> Option<u8> {
         match off {
@@ -84,12 +117,26 @@ impl PciDevice for LpcBridge {
 /// with no BARs (config space only).
 pub struct HostBridge;
 impl PciDevice for HostBridge {
-    fn vendor_id(&self) -> u16 { 0x8086 }
-    fn device_id(&self) -> u16 { 0x29C0 } // qemu q35 (Intel 82G33/Q35) host bridge id
-    fn class(&self) -> (u8, u8, u8) { (0x06, 0x00, 0x00) } // bridge / host
-    fn header_type(&self) -> u8 { 0x00 }
-    fn bars(&self) -> Vec<Bar> { Vec::new() }
-    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0; } }
+    fn vendor_id(&self) -> u16 {
+        0x8086
+    }
+    fn device_id(&self) -> u16 {
+        0x29C0
+    } // qemu q35 (Intel 82G33/Q35) host bridge id
+    fn class(&self) -> (u8, u8, u8) {
+        (0x06, 0x00, 0x00)
+    } // bridge / host
+    fn header_type(&self) -> u8 {
+        0x00
+    }
+    fn bars(&self) -> Vec<Bar> {
+        Vec::new()
+    }
+    fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) {
+        for b in d.iter_mut() {
+            *b = 0;
+        }
+    }
     fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
 }
 
@@ -98,7 +145,9 @@ pub trait PciDevice: Send {
     fn vendor_id(&self) -> u16;
     fn device_id(&self) -> u16;
     fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)
-    fn header_type(&self) -> u8 { 0x00 } // single-function type-0
+    fn header_type(&self) -> u8 {
+        0x00
+    } // single-function type-0
     /// Number of BARs this function exposes (1..=6).
     fn bars(&self) -> Vec<Bar>;
     /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
@@ -108,25 +157,37 @@ pub trait PciDevice: Send {
     /// Optional raw byte of configuration space at `off` (0x00..0xFF) beyond the standard type-0
     /// header fields the bridge synthesizes. Used by chipset functions (e.g. the LPC bridge's PMBASE
     /// register at 0x40) whose registers live in config space but are not vendor capabilities.
-    fn config_read(&self, _off: u8) -> Option<u8> { None }
+    fn config_read(&self, _off: u8) -> Option<u8> {
+        None
+    }
     /// Write a device-specific config byte (paired with `config_read`).
     fn config_write(&mut self, _off: u8, _val: u8) {}
     /// The IRQ line (GSI) this function asserts, if any.
-    fn gsi(&self) -> Option<u32> { None }
+    fn gsi(&self) -> Option<u32> {
+        None
+    }
     /// PCI interrupt pin: 0 = none, 1 = INTA, 2 = INTB, 3 = INTC, 4 = INTD. Devices that raise a legacy
     /// INTx interrupt must report their pin here (config 0x3d) or the OS sees IRQ 0 / no route and
     /// request_irq() fails (e.g. virtio-pci "failed to find virt queues"). The pin is mapped to a GSI
     /// through the ACPI _PRT.
-    fn interrupt_pin(&self) -> u8 { 0 }
+    fn interrupt_pin(&self) -> u8 {
+        0
+    }
     /// Called by the loop to drive IRQs; returns (assert, deassert) work for the machine.
-    fn irq_actions(&mut self) -> (bool, bool) { (false, false) }
+    fn irq_actions(&mut self) -> (bool, bool) {
+        (false, false)
+    }
     /// Optional vendor capability chain placed in config space starting at byte 0x40. Returns the
     /// capability-list bytes (a chain of `virtio_pci_cap` structs); the status register's
     /// CAPABILITIES_LIST bit is synthesized by the bridge when this is non-empty.
-    fn config_caps(&self) -> Option<Vec<u8>> { None }
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        None
+    }
     /// If the device has a pending MSI to deliver (address, data), return and clear it. The run loop
     /// calls `Kvm::signal_msi` with it. Used by the NVMe controller, which needs a real interrupt.
-    fn take_pending_msi(&mut self) -> Option<(u64, u32)> { None }
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        None
+    }
 }
 
 /// A registered device at (bus, dev, fn).
@@ -152,19 +213,33 @@ pub struct PciBridge {
 
 impl PciBridge {
     pub fn new() -> Self {
-        PciBridge { slots: Vec::new(), addr_latch: 0 }
+        PciBridge {
+            slots: Vec::new(),
+            addr_latch: 0,
+        }
     }
 
     pub fn add(&mut self, bus: u8, dev: u8, func: u8, dev_obj: Box<dyn PciDevice>) {
         let bars = dev_obj.bars();
-        self.slots.push(Slot { bus, dev, func, dev_obj, bars, command: 0 });
+        self.slots.push(Slot {
+            bus,
+            dev,
+            func,
+            dev_obj,
+            bars,
+            command: 0,
+        });
     }
 
     fn find(&mut self, bus: u8, dev: u8, func: u8) -> Option<&mut Slot> {
-        self.slots.iter_mut().find(|s| s.bus == bus && s.dev == dev && s.func == func)
+        self.slots
+            .iter_mut()
+            .find(|s| s.bus == bus && s.dev == dev && s.func == func)
     }
     fn find_ref(&self, bus: u8, dev: u8, func: u8) -> Option<&Slot> {
-        self.slots.iter().find(|s| s.bus == bus && s.dev == dev && s.func == func)
+        self.slots
+            .iter()
+            .find(|s| s.bus == bus && s.dev == dev && s.func == func)
     }
 
     /// Decode the legacy config address latch into (enable, bus, dev, func, reg).
@@ -213,24 +288,42 @@ impl PciBridge {
             0x03 => (did >> 8) as u8,
             0x04 => (slot.command & 0xff) as u8, // command low
             0x05 => (slot.command >> 8) as u8,   // command high
-            0x06 => if caps.is_some() { 0x10 } else { 0x00 }, // status low: CAPABILITIES_LIST
-            0x07 => 0x00,        // status high
-            0x08 => 0x00,        // revision
+            0x06 => {
+                if caps.is_some() {
+                    0x10
+                } else {
+                    0x00
+                }
+            } // status low: CAPABILITIES_LIST
+            0x07 => 0x00,                        // status high
+            0x08 => 0x00,                        // revision
             0x09 => pi,
             0x0a => sub,
             0x0b => cls,
-            0x0c => 0x00,                    // cache line
-            0x0d => 0x00,                    // latency
+            0x0c => 0x00, // cache line
+            0x0d => 0x00, // latency
             0x0e => slot.dev_obj.header_type(),
-            0x0f => 0x00,                    // BIST
+            0x0f => 0x00, // BIST
             // BARs start at 0x10; each memory BAR is 4 bytes (or 8 for 64-bit), I/O 4 bytes.
             0x10..=0x27 => self.bar_byte(slot, off),
             0x2c => (vid & 0xff) as u8, // subsystem vendor = vendor for simplicity
             0x2d => (vid >> 8) as u8,
             0x2e => (did & 0xff) as u8, // subsystem id
             0x2f => (did >> 8) as u8,
-            0x34 => if caps.is_some() { 0x40 } else { 0x00 }, // capability list pointer
-            0x06 => if caps.is_some() { 0x10 } else { 0x00 }, // status low: CAPABILITIES_LIST (bit4)
+            0x34 => {
+                if caps.is_some() {
+                    0x40
+                } else {
+                    0x00
+                }
+            } // capability list pointer
+            0x06 => {
+                if caps.is_some() {
+                    0x10
+                } else {
+                    0x00
+                }
+            } // status low: CAPABILITIES_LIST (bit4)
             0x3c => 0x00, // interrupt line (filled by guest / ACPI)
             0x3d => slot.dev_obj.interrupt_pin(), // interrupt pin (INTA..D)
             0x3e => 0x00,
@@ -266,13 +359,19 @@ impl PciBridge {
                     // Sizing probe: report ~(size-1), with the low type bits: I/O keeps bit1..0 = 01,
                     // memory keeps bit3..0 = 0.
                     let mask = !(bar.size - 1);
-                    if bar.is_io { (mask & !0x3u64) | 0x1 } else { mask & !0xfu64 }
+                    if bar.is_io {
+                        (mask & !0x3u64) | 0x1
+                    } else {
+                        mask & !0xfu64
+                    }
                 } else if bar.is_io {
                     (bar.base & !0x3) | 0x1
                 } else {
                     bar.base & !0xf
                 };
-                if let Some(b) = v.to_le_bytes().get(rel as usize) { return *b; }
+                if let Some(b) = v.to_le_bytes().get(rel as usize) {
+                    return *b;
+                }
                 return 0;
             }
             byte_off += width;
@@ -283,11 +382,16 @@ impl PciBridge {
 
     /// Capability pointer (offset of first capability in config space). We place vendor caps after
     /// the 64-byte header. Devices that need caps implement `cap_pointer` via this default of 0x40.
-    fn cap_pointer(&self, _slot: &Slot) -> u8 { 0x40 }
+    fn cap_pointer(&self, _slot: &Slot) -> u8 {
+        0x40
+    }
 
     /// Write config space. Handles BAR programming and the "write 0xFFFFFFFF then size" probe.
     pub fn write_config(&mut self, bus: u8, dev: u8, func: u8, reg: u8, len: usize, val: u32) {
-        let slot = match self.find(bus, dev, func) { Some(s) => s, None => return };
+        let slot = match self.find(bus, dev, func) {
+            Some(s) => s,
+            None => return,
+        };
         // BARs at 0x10..0x28.
         if (0x10..0x28).contains(&reg) {
             let mut byte_off = 0x10u32;
@@ -315,8 +419,11 @@ impl PciBridge {
             let b = val.to_le_bytes();
             for (i, &byte) in b.iter().enumerate().take(len.min(4)) {
                 let off = reg.wrapping_add(i as u8);
-                if off == 0x04 { slot.command = (slot.command & 0xff00) | byte as u16; }
-                else if off == 0x05 { slot.command = (slot.command & 0x00ff) | ((byte as u16) << 8); }
+                if off == 0x04 {
+                    slot.command = (slot.command & 0xff00) | byte as u16;
+                } else if off == 0x05 {
+                    slot.command = (slot.command & 0x00ff) | ((byte as u16) << 8);
+                }
             }
             return;
         }
@@ -330,10 +437,16 @@ impl PciBridge {
                     handled = true;
                 }
             }
-            if handled { return; }
+            if handled {
+                return;
+            }
         }
         // Capability writes and other bytes: ignored (read-only model for this milestone).
-        tracing::debug!(reg = format!("{:#x}", reg), val = format!("{:#x}", val), "pci cfg write (ignored)");
+        tracing::debug!(
+            reg = format!("{:#x}", reg),
+            val = format!("{:#x}", val),
+            "pci cfg write (ignored)"
+        );
     }
 
     /// Route an MMIO access to the function whose memory BAR contains `addr`. Returns Some(bar_index,
@@ -357,11 +470,23 @@ mod tests {
 
     struct Dummy;
     impl PciDevice for Dummy {
-        fn vendor_id(&self) -> u16 { 0x1AF4 }
-        fn device_id(&self) -> u16 { 0x1042 }
-        fn class(&self) -> (u8, u8, u8) { (1, 0, 0) }
-        fn bars(&self) -> Vec<Bar> { vec![Bar::mem(0x4000)] }
-        fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) { for b in d.iter_mut() { *b = 0xAB; } }
+        fn vendor_id(&self) -> u16 {
+            0x1AF4
+        }
+        fn device_id(&self) -> u16 {
+            0x1042
+        }
+        fn class(&self) -> (u8, u8, u8) {
+            (1, 0, 0)
+        }
+        fn bars(&self) -> Vec<Bar> {
+            vec![Bar::mem(0x4000)]
+        }
+        fn mmio_read(&mut self, _b: u8, _o: u64, d: &mut [u8]) {
+            for b in d.iter_mut() {
+                *b = 0xAB;
+            }
+        }
         fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &GuestMem) {}
     }
 
@@ -370,7 +495,11 @@ mod tests {
         // enable | bus 0 | dev 2 | func 0 | reg 0
         let a = 0x8000_0000u32 | (2 << 11);
         let (en, bus, dev, func, reg) = PciBridge::decode_addr(a);
-        assert!(en); assert_eq!(bus, 0); assert_eq!(dev, 2); assert_eq!(func, 0); assert_eq!(reg, 0);
+        assert!(en);
+        assert_eq!(bus, 0);
+        assert_eq!(dev, 2);
+        assert_eq!(func, 0);
+        assert_eq!(reg, 0);
     }
 
     #[test]
@@ -402,7 +531,11 @@ mod tests {
         assert_eq!(mask, !(0x4000u32 - 1) & !0xf, "probe returns ~(size-1)");
         // Assign base.
         br.write_config(0, 2, 0, 0x10, 4, 0xC000_0000);
-        assert_eq!(br.read_config(0, 2, 0, 0x10, 4), 0xC000_0000, "base readback");
+        assert_eq!(
+            br.read_config(0, 2, 0, 0x10, 4),
+            0xC000_0000,
+            "base readback"
+        );
         // find_mmio routes a hit.
         assert_eq!(br.find_mmio(0xC000_0010).map(|(_, _, off)| off), Some(0x10));
         assert!(br.find_mmio(0xD000_0000).is_none());
@@ -415,30 +548,56 @@ mod cap_tests {
     #[test]
     fn virtio_pci_cap_chain() {
         let mut br = PciBridge::new();
-        let f = std::fs::File::create(std::env::temp_dir().join(format!("pci-cap-{}.img", std::process::id()))).unwrap();
+        let f = std::fs::File::create(
+            std::env::temp_dir().join(format!("pci-cap-{}.img", std::process::id())),
+        )
+        .unwrap();
         let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
         br.add(0, 2, 0, Box::new(dev));
         // Capability pointer at 0x34 must be 0x40.
-        assert_eq!(br.read_config(0, 2, 0, 0x34, 1) & 0xff, 0x40, "cap pointer = 0x40");
+        assert_eq!(
+            br.read_config(0, 2, 0, 0x34, 1) & 0xff,
+            0x40,
+            "cap pointer = 0x40"
+        );
         // Status (0x06) bit4 (CAPABILITIES_LIST) set.
-        assert_ne!(br.read_config(0, 2, 0, 0x06, 1) & 0x10, 0, "status CAP list");
+        assert_ne!(
+            br.read_config(0, 2, 0, 0x06, 1) & 0x10,
+            0,
+            "status CAP list"
+        );
         // First cap at 0x40: cap_vndr=0x09, type at 0x43 = COMMON_CFG(1).
         let c0 = br.read_config(0, 2, 0, 0x40, 4);
         assert_eq!(c0 & 0xff, 0x09, "PCI_CAP_ID_VNDR");
         assert_eq!((c0 >> 24) & 0xff, 1, "COMMON_CFG type");
         // next ptr at 0x41 = 0x50; that cap type (at 0x53) = NOTIFY(2).
-        assert_eq!((br.read_config(0, 2, 0, 0x40, 4) >> 8) & 0xff, 0x50, "next cap 0x50");
-        assert_eq!((br.read_config(0, 2, 0, 0x50, 4) >> 24) & 0xff, 2, "NOTIFY type");
+        assert_eq!(
+            (br.read_config(0, 2, 0, 0x40, 4) >> 8) & 0xff,
+            0x50,
+            "next cap 0x50"
+        );
+        assert_eq!(
+            (br.read_config(0, 2, 0, 0x50, 4) >> 24) & 0xff,
+            2,
+            "NOTIFY type"
+        );
     }
 
     #[test]
     fn read_0x40_single_byte() {
         let mut br = PciBridge::new();
-        let f = std::fs::File::create(std::env::temp_dir().join(format!("pci-40-{}.img", std::process::id()))).unwrap();
+        let f = std::fs::File::create(
+            std::env::temp_dir().join(format!("pci-40-{}.img", std::process::id())),
+        )
+        .unwrap();
         let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
         br.add(0, 2, 0, Box::new(dev));
         // 1-byte read at 0x40 must be 0x09 (PCI_CAP_ID_VNDR).
-        assert_eq!(br.read_config(0, 2, 0, 0x40, 1) & 0xff, 0x09, "cap id at 0x40");
+        assert_eq!(
+            br.read_config(0, 2, 0, 0x40, 1) & 0xff,
+            0x09,
+            "cap id at 0x40"
+        );
     }
 }
 
@@ -478,7 +637,12 @@ mod gpucap_test {
     #[test]
     fn gpu_common_cap_4byte_read() {
         let mut br = PciBridge::new();
-        br.add(0, 3, 0, Box::new(crate::virtio_pci_gpu::VirtioPciGpu::new(16)));
+        br.add(
+            0,
+            3,
+            0,
+            Box::new(crate::virtio_pci_gpu::VirtioPciGpu::new(16)),
+        );
         let v = br.read_config(0, 3, 0, 0x40, 4);
         eprintln!("0x40 4-byte = {:#x}", v);
         assert_eq!(v & 0xff, 0x09, "cap id");
@@ -494,7 +658,10 @@ mod nvme_class_test {
     #[test]
     fn nvme_classcode_3byte_at_0x09() {
         let mut br = PciBridge::new();
-        let f = std::fs::File::create(std::env::temp_dir().join(format!("nvme-cls-{}.img", std::process::id()))).unwrap();
+        let f = std::fs::File::create(
+            std::env::temp_dir().join(format!("nvme-cls-{}.img", std::process::id())),
+        )
+        .unwrap();
         let dev = crate::nvme::Nvme::new(f).unwrap();
         br.add(0, 4, 0, Box::new(dev));
         // 3-byte read at 0x09: prog-if=0x02, subclass=0x08, class=0x01

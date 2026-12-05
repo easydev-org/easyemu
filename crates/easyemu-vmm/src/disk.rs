@@ -48,20 +48,35 @@ impl RawDisk {
 }
 
 impl Disk for RawDisk {
-    fn len(&self) -> u64 { self.len }
+    fn len(&self) -> u64 {
+        self.len
+    }
     fn read_at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
         self.file.read_exact_at(buf, offset)
     }
     fn write_at(&mut self, buf: &[u8], offset: u64) -> std::io::Result<()> {
         self.file.write_all_at(buf, offset)
     }
-    fn sync(&mut self) -> std::io::Result<()> { self.file.sync_data() }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
     fn discard(&mut self, offset: u64, len: u64) -> std::io::Result<()> {
         // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE; failure is ignored by the caller (advisory).
         const MODE: i32 = 0x01 | 0x02;
         // SAFETY: valid fd; fallocate takes no user pointer; the result is returned, not assumed.
-        let rc = unsafe { libc::fallocate(self.file.as_raw_fd(), MODE, offset as libc::off_t, len as libc::off_t) };
-        if rc == 0 { Ok(()) } else { Err(std::io::Error::last_os_error()) }
+        let rc = unsafe {
+            libc::fallocate(
+                self.file.as_raw_fd(),
+                MODE,
+                offset as libc::off_t,
+                len as libc::off_t,
+            )
+        };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error())
+        }
     }
 }
 
@@ -128,21 +143,32 @@ impl Qcow2Disk {
         file.read_exact_at(&mut hdr, 0)?;
         let be = |o: u64, n: usize| -> u64 {
             let mut v = 0u64;
-            for i in 0..n { v = (v << 8) | hdr[o as usize + i] as u64; }
+            for i in 0..n {
+                v = (v << 8) | hdr[o as usize + i] as u64;
+            }
             v
         };
         let magic = be(H_MAGIC, 4) as u32;
         if magic != QCOW2_MAGIC {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "not a qcow2 image (bad magic)"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "not a qcow2 image (bad magic)",
+            ));
         }
         let version = be(H_VERSION, 4) as u32;
         if version < 2 || version > 3 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("qcow2 version {version} unsupported")));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("qcow2 version {version} unsupported"),
+            ));
         }
         // Backing files, compression, encryption, external data, extended L2: REFUSE (not implemented)
         // rather than silently mis-read a guest disk.
         if be(H_BACKING_OFFSET, 8) != 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "qcow2 backing files not supported"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "qcow2 backing files not supported",
+            ));
         }
         let incompat = be(H_INCOMPAT_FEATURES, 8);
         let bad = INCOMPAT_DATA_FILE | INCOMPAT_COMPRESSION | INCOMPAT_EXTENDED_L2;
@@ -151,11 +177,17 @@ impl Qcow2Disk {
                 format!("qcow2 incompatible features {incompat:#x} (data-file/compression/extended-L2) not supported")));
         }
         if incompat & INCOMPAT_CORRUPT != 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "qcow2 image is marked corrupt"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "qcow2 image is marked corrupt",
+            ));
         }
         let cluster_bits = be(H_CLUSTER_BITS, 4) as u32;
         if !(9..=21).contains(&cluster_bits) {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, format!("qcow2 cluster_bits {cluster_bits} invalid")));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("qcow2 cluster_bits {cluster_bits} invalid"),
+            ));
         }
         let cluster_size = 1u64 << cluster_bits;
         let virtual_size = be(H_SIZE, 8);
@@ -163,7 +195,11 @@ impl Qcow2Disk {
         let l1_table_offset = be(H_L1_TABLE_OFFSET, 8);
         let refcount_table_offset = be(H_REFCOUNT_TABLE_OFFSET, 8);
         let refcount_clusters = be(H_REFCOUNT_CLUSTERS, 4) as u32;
-        let refcount_order = if version >= 3 { be(H_REFCOUNT_ORDER, 4) as u32 } else { 4 };
+        let refcount_order = if version >= 3 {
+            be(H_REFCOUNT_ORDER, 4) as u32
+        } else {
+            4
+        };
         // Read the L1 table.
         let mut l1 = vec![0u64; l1_size as usize];
         if l1_size > 0 {
@@ -174,28 +210,48 @@ impl Qcow2Disk {
             }
         }
         Ok(Qcow2Disk {
-            file, virtual_size, cluster_bits, cluster_size, l1_size,
-            l1_table_offset, refcount_table_offset, refcount_clusters, refcount_order,
-            l1, l2: None,
+            file,
+            virtual_size,
+            cluster_bits,
+            cluster_size,
+            l1_size,
+            l1_table_offset,
+            refcount_table_offset,
+            refcount_clusters,
+            refcount_order,
+            l1,
+            l2: None,
         })
     }
 
-    fn l2_entries_per_cluster(&self) -> u64 { self.cluster_size / 8 }
+    fn l2_entries_per_cluster(&self) -> u64 {
+        self.cluster_size / 8
+    }
 
     /// Load (and cache) the L2 table for `l1_index`. Returns false if the L1 entry is unallocated.
     fn load_l2(&mut self, l1_index: u64) -> std::io::Result<bool> {
         if let Some(c) = &self.l2 {
-            if c.l1_index == l1_index { return Ok(true); }
+            if c.l1_index == l1_index {
+                return Ok(true);
+            }
         }
         let e = self.l1[l1_index as usize];
         let host_cluster = e & L2_OFFSET_MASK;
-        if host_cluster == 0 { return Ok(false); }
+        if host_cluster == 0 {
+            return Ok(false);
+        }
         let n = self.l2_entries_per_cluster() as usize;
         let mut raw = vec![0u8; n * 8];
         self.file.read_exact_at(&mut raw, host_cluster)?;
         let mut table = vec![0u64; n];
-        for i in 0..n { table[i] = u64::from_be_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap()); }
-        self.l2 = Some(L2Cache { l1_index, host_cluster, table });
+        for i in 0..n {
+            table[i] = u64::from_be_bytes(raw[i * 8..i * 8 + 8].try_into().unwrap());
+        }
+        self.l2 = Some(L2Cache {
+            l1_index,
+            host_cluster,
+            table,
+        });
         Ok(true)
     }
 
@@ -232,11 +288,16 @@ impl Qcow2Disk {
         let block_index = host_cluster / entries_per_block;
         let offset_in_block = host_cluster % entries_per_block;
         // Refcount TABLE: refcount_clusters u64 entries at refcount_table_offset.
-        if block_index >= self.refcount_clusters as u64 { return Ok(()); }
+        if block_index >= self.refcount_clusters as u64 {
+            return Ok(());
+        }
         let mut te = [0u8; 8];
-        self.file.read_exact_at(&mut te, self.refcount_table_offset + block_index * 8)?;
+        self.file
+            .read_exact_at(&mut te, self.refcount_table_offset + block_index * 8)?;
         let block_off = u64::from_be_bytes(te);
-        if block_off == 0 { return Ok(()); } // table not populated for this block; skip (leak, not corruption)
+        if block_off == 0 {
+            return Ok(());
+        } // table not populated for this block; skip (leak, not corruption)
         let ent_off = block_off + offset_in_block * 2;
         let mut cur = [0u8; 2];
         self.file.read_exact_at(&mut cur, ent_off)?;
@@ -246,30 +307,48 @@ impl Qcow2Disk {
     }
 
     /// Read one cluster's worth handling compressed/zero entries; returns bytes for `[offset, offset+n)`.
-    fn read_cluster(&mut self, l1_index: u64, l2_index: u64, out: &mut [u8], off_in_cluster: u64) -> std::io::Result<()> {
+    fn read_cluster(
+        &mut self,
+        l1_index: u64,
+        l2_index: u64,
+        out: &mut [u8],
+        off_in_cluster: u64,
+    ) -> std::io::Result<()> {
         out.fill(0);
         if !self.load_l2(l1_index)? {
             return Ok(()); // unallocated: zeros
         }
         let e = self.l2.as_ref().unwrap().table[l2_index as usize];
         if e & L2_E_COMPRESSED != 0 && (e & L2_OFFSET_MASK) == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "compressed qcow2 clusters not supported"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "compressed qcow2 clusters not supported",
+            ));
         }
         if e & L2_ZERO_FLAG != 0 && (e & L2_OFFSET_MASK) == 0 {
             return Ok(()); // explicitly zero
         }
         let host = e & L2_OFFSET_MASK;
-        if host == 0 { return Ok(()); }
+        if host == 0 {
+            return Ok(());
+        }
         self.file.read_exact_at(out, host + off_in_cluster)?;
         Ok(())
     }
 }
 
 impl Disk for Qcow2Disk {
-    fn len(&self) -> u64 { self.virtual_size }
+    fn len(&self) -> u64 {
+        self.virtual_size
+    }
 
     fn read_at(&mut self, buf: &mut [u8], offset: u64) -> std::io::Result<()> {
-        if offset >= self.virtual_size { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "read past end of qcow2 disk")); }
+        if offset >= self.virtual_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "read past end of qcow2 disk",
+            ));
+        }
         let mut done = 0usize;
         while done < buf.len() {
             let cur = offset + done as u64;
@@ -287,7 +366,12 @@ impl Disk for Qcow2Disk {
     }
 
     fn write_at(&mut self, buf: &[u8], offset: u64) -> std::io::Result<()> {
-        if offset >= self.virtual_size { return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "write past end of qcow2 disk")); }
+        if offset >= self.virtual_size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "write past end of qcow2 disk",
+            ));
+        }
         let mut done = 0usize;
         while done < buf.len() {
             let cur = offset + done as u64;
@@ -300,7 +384,10 @@ impl Disk for Qcow2Disk {
                 let zero = vec![0u8; self.cluster_size as usize];
                 self.file.write_all_at(&zero, new_l2)?;
                 self.l1[l1 as usize] = new_l2 | L2_E_OFLAG;
-                self.file.write_all_at(&self.l1[l1 as usize].to_be_bytes(), self.l1_table_offset + l1 * 8)?;
+                self.file.write_all_at(
+                    &self.l1[l1 as usize].to_be_bytes(),
+                    self.l1_table_offset + l1 * 8,
+                )?;
                 self.l2 = None;
                 self.load_l2(l1)?;
             }
@@ -312,7 +399,8 @@ impl Disk for Qcow2Disk {
                 let newe = host | L2_E_OFLAG;
                 self.l2.as_mut().unwrap().table[l2 as usize] = newe;
                 let l2_off = self.l2.as_ref().unwrap().host_cluster;
-                self.file.write_all_at(&newe.to_be_bytes(), l2_off + l2 * 8)?;
+                self.file
+                    .write_all_at(&newe.to_be_bytes(), l2_off + l2 * 8)?;
             }
             // Write into the cluster, preserving the surrounding bytes (read-modify-write for a partial
             // cluster write).
@@ -329,7 +417,9 @@ impl Disk for Qcow2Disk {
         Ok(())
     }
 
-    fn sync(&mut self) -> std::io::Result<()> { self.file.sync_data() }
+    fn sync(&mut self) -> std::io::Result<()> {
+        self.file.sync_data()
+    }
 }
 
 #[cfg(test)]
@@ -352,7 +442,8 @@ mod tests {
         f.set_len(1 << 20).unwrap();
         f.write_all(&[0x11; 4]).unwrap();
         drop(f);
-        let mut disk = RawDisk::new(File::options().read(true).write(true).open(&p).unwrap()).unwrap();
+        let mut disk =
+            RawDisk::new(File::options().read(true).write(true).open(&p).unwrap()).unwrap();
         assert_eq!(disk.len(), 1 << 20);
         let mut b = [0u8; 4];
         disk.read_at(&mut b, 0).unwrap();
@@ -371,7 +462,8 @@ mod tests {
         let cluster = 1u64 << cluster_bits; // 64 KiB
         let vsize = cluster * 4; // 256 KiB virtual disk, 4 clusters
         let mut img = vec![0u8; (cluster * 4) as usize]; // header c0, L1 c1, L2 c2, data c3
-        let be = |v: u64, n: usize| -> Vec<u8> { (0..n).rev().map(|i| (v >> (i * 8)) as u8).collect() };
+        let be =
+            |v: u64, n: usize| -> Vec<u8> { (0..n).rev().map(|i| (v >> (i * 8)) as u8).collect() };
         // Header (only the fields Qcow2Disk reads).
         img[0..4].copy_from_slice(&QCOW2_MAGIC.to_be_bytes());
         img[4..8].copy_from_slice(&3u32.to_be_bytes()); // version
@@ -380,7 +472,7 @@ mod tests {
         img[24..32].copy_from_slice(&be(vsize, 8));
         img[36..40].copy_from_slice(&1u32.to_be_bytes()); // l1_size
         img[40..48].copy_from_slice(&be(cluster, 8)); // l1_table_offset (cluster 1)
-        // L1 entry[0] -> L2 at cluster 2 (| OFLAG).
+                                                      // L1 entry[0] -> L2 at cluster 2 (| OFLAG).
         let l1_off = cluster as usize;
         img[l1_off..l1_off + 8].copy_from_slice(&be((cluster * 2) | L2_E_OFLAG, 8));
         // L2 entry[0] -> data cluster 3 (| OFLAG).

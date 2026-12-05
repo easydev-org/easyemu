@@ -35,7 +35,14 @@ pub struct Ring {
 
 impl Default for Ring {
     fn default() -> Self {
-        Ring { q: Queue::new(QUEUE_MAX).expect("valid"), num: 0, ready: false, desc: 0, avail: 0, used: 0 }
+        Ring {
+            q: Queue::new(QUEUE_MAX).expect("valid"),
+            num: 0,
+            ready: false,
+            desc: 0,
+            avail: 0,
+            used: 0,
+        }
     }
 }
 
@@ -44,12 +51,21 @@ impl Clone for Ring {
         // Clone via the crate's state (Queue isn't Clone). Used only in tests / diagnostics.
         let st = self.q.state();
         let q = Queue::try_from(st).unwrap_or_else(|_| Queue::new(QUEUE_MAX).expect("valid"));
-        Ring { q, num: self.num, ready: self.ready, desc: self.desc, avail: self.avail, used: self.used }
+        Ring {
+            q,
+            num: self.num,
+            ready: self.ready,
+            desc: self.desc,
+            avail: self.avail,
+            used: self.used,
+        }
     }
 }
 
 impl Ring {
-    pub fn new() -> Self { Self::default() }
+    pub fn new() -> Self {
+        Self::default()
+    }
 
     /// (next_avail, next_used) device cursors — for diagnostics: a persistent gap means the guest
     /// posted requests the device did not consume.
@@ -62,7 +78,9 @@ impl Ring {
     pub fn set_num(&mut self, num: u32) {
         self.num = num;
         let sz = num.min(QUEUE_MAX as u32) as u16;
-        if sz != 0 { let _ = self.q.try_set_size(sz); }
+        if sz != 0 {
+            let _ = self.q.try_set_size(sz);
+        }
     }
 
     /// Driver wrote QueueReady (virtio 1.2 4.2.3.4: writing 0 resets the queue state).
@@ -78,9 +96,15 @@ impl Ring {
 
     /// Apply the (possibly partially) programmed addresses to the queue. Called before every drain.
     fn sync(&mut self) {
-        let _ = self.q.try_set_desc_table_address(vm_memory::GuestAddress(self.desc));
-        let _ = self.q.try_set_avail_ring_address(vm_memory::GuestAddress(self.avail));
-        let _ = self.q.try_set_used_ring_address(vm_memory::GuestAddress(self.used));
+        let _ = self
+            .q
+            .try_set_desc_table_address(vm_memory::GuestAddress(self.desc));
+        let _ = self
+            .q
+            .try_set_avail_ring_address(vm_memory::GuestAddress(self.avail));
+        let _ = self
+            .q
+            .try_set_used_ring_address(vm_memory::GuestAddress(self.used));
     }
 
     /// Drain every newly-available descriptor chain, calling `serve(head, &chain)` for each and
@@ -96,7 +120,12 @@ impl Ring {
             for chain in iter {
                 let head = chain.head_index();
                 let descs: Vec<Desc> = chain
-                    .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
+                    .map(|d| Desc {
+                        addr: d.addr().0,
+                        len: d.len(),
+                        flags: d.flags(),
+                        next: d.next(),
+                    })
                     .collect();
                 batch.push((head, descs));
             }
@@ -130,14 +159,24 @@ impl Ring {
     where
         F: FnMut(u16, &[Desc]) -> Option<u32>,
     {
-        if limit == 0 { return Drained { serviced: 0, any_used: false }; }
+        if limit == 0 {
+            return Drained {
+                serviced: 0,
+                any_used: false,
+            };
+        }
         self.sync();
         let mut batch: Vec<(u16, Vec<Desc>)> = Vec::new();
         if let Ok(iter) = self.q.iter(mem) {
             for chain in iter.take(limit) {
                 let head = chain.head_index();
                 let descs: Vec<Desc> = chain
-                    .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
+                    .map(|d| Desc {
+                        addr: d.addr().0,
+                        len: d.len(),
+                        flags: d.flags(),
+                        next: d.next(),
+                    })
                     .collect();
                 batch.push((head, descs));
             }
@@ -167,7 +206,12 @@ impl Ring {
             for chain in iter {
                 if chain.head_index() == head {
                     return chain
-                        .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
+                        .map(|d| Desc {
+                            addr: d.addr().0,
+                            len: d.len(),
+                            flags: d.flags(),
+                            next: d.next(),
+                        })
                         .collect();
                 }
             }
@@ -186,8 +230,12 @@ pub struct Desc {
 }
 
 impl Desc {
-    pub fn write_only(&self) -> bool { self.flags & 0x2 != 0 }
-    pub fn readable(&self) -> bool { self.flags & 0x2 == 0 }
+    pub fn write_only(&self) -> bool {
+        self.flags & 0x2 != 0
+    }
+    pub fn readable(&self) -> bool {
+        self.flags & 0x2 == 0
+    }
 }
 
 /// Result of one device-queue pass.
@@ -199,7 +247,10 @@ pub struct Drained {
 /// Read up to `d.len` bytes from a device-readable buffer `d` into a fresh `Vec`.
 pub fn read_desc(mem: &GuestMemoryMmap, d: &Desc) -> Vec<u8> {
     let mut v = vec![0u8; d.len as usize];
-    if mem.read_slice(&mut v, vm_memory::GuestAddress(d.addr)).is_err() {
+    if mem
+        .read_slice(&mut v, vm_memory::GuestAddress(d.addr))
+        .is_err()
+    {
         return Vec::new();
     }
     v
@@ -207,9 +258,12 @@ pub fn read_desc(mem: &GuestMemoryMmap, d: &Desc) -> Vec<u8> {
 
 /// Read a fixed-size `[u8; N]` from the start of buffer `d` (for headers), or `None` if too short.
 pub fn read_desc_n<const N: usize>(mem: &GuestMemoryMmap, d: &Desc) -> Option<[u8; N]> {
-    if (d.len as usize) < N { return None; }
+    if (d.len as usize) < N {
+        return None;
+    }
     let mut b = [0u8; N];
-    mem.read_slice(&mut b, vm_memory::GuestAddress(d.addr)).ok()?;
+    mem.read_slice(&mut b, vm_memory::GuestAddress(d.addr))
+        .ok()?;
     Some(b)
 }
 
@@ -231,10 +285,12 @@ use vm_memory::Bytes as _;
 // rather than a crash. They also read FIXED-SIZE ARRAYS without any slice-indexing panic even when the
 // bounds are obviously fine, removing the assertion entirely rather than trusting the author.
 pub fn le_u16(buf: &[u8], off: usize) -> Option<u16> {
-    buf.get(off..off + 2).map(|s| u16::from_le_bytes([s[0], s[1]]))
+    buf.get(off..off + 2)
+        .map(|s| u16::from_le_bytes([s[0], s[1]]))
 }
 pub fn le_u32(buf: &[u8], off: usize) -> Option<u32> {
-    buf.get(off..off + 4).map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+    buf.get(off..off + 4)
+        .map(|s| u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 pub fn le_u64(buf: &[u8], off: usize) -> Option<u64> {
     buf.get(off..off + 8).map(|s| {

@@ -15,7 +15,7 @@
 
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-use crate::virtio_ring::{self, QUEUE_MAX, Ring};
+use crate::virtio_ring::{self, Ring, QUEUE_MAX};
 
 pub const MAGIC_VIRT: u32 = 0x7472_6976;
 pub const DEVICE_ID_INPUT: u32 = 18;
@@ -88,11 +88,33 @@ pub struct InputEvent {
 
 impl InputEvent {
     pub fn key(code: u16, down: bool) -> Self {
-        InputEvent { type_: EV_KEY, code, value: if down { 1 } else { 0 } }
+        InputEvent {
+            type_: EV_KEY,
+            code,
+            value: if down { 1 } else { 0 },
+        }
     }
-    pub fn syn() -> Self { InputEvent { type_: EV_SYN, code: SYN_REPORT, value: 0 } }
-    pub fn abs(code: u16, v: u32) -> Self { InputEvent { type_: EV_ABS, code, value: v } }
-    pub fn rel(code: u16, v: u32) -> Self { InputEvent { type_: EV_REL, code, value: v } }
+    pub fn syn() -> Self {
+        InputEvent {
+            type_: EV_SYN,
+            code: SYN_REPORT,
+            value: 0,
+        }
+    }
+    pub fn abs(code: u16, v: u32) -> Self {
+        InputEvent {
+            type_: EV_ABS,
+            code,
+            value: v,
+        }
+    }
+    pub fn rel(code: u16, v: u32) -> Self {
+        InputEvent {
+            type_: EV_REL,
+            code,
+            value: v,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -208,7 +230,9 @@ impl VirtioInput {
                             // All key codes present. The kernel's evdev only cares that the codes we
                             // send are declared; declaring the full range is simplest and harmless
                             // for a KEYBOARD (it has no BTN_TOOL_* ambiguity).
-                            for b in bm.iter_mut() { *b = 0xff; }
+                            for b in bm.iter_mut() {
+                                *b = 0xff;
+                            }
                             128
                         }
                         _ => {
@@ -220,10 +244,19 @@ impl VirtioInput {
                             // keymap_button): LEFT/RIGHT/MIDDLE, GEAR_UP/DOWN (wheel), SIDE, EXTRA,
                             // TOUCH. We send LEFT/MIDDLE/RIGHT; declaring the wheel/extra here too is
                             // what makes libinput a pointer, not a stylus.
-                            let mut set = |code: u16| { bm[(code / 8) as usize] |= 1u8 << (code % 8); };
-                            for &c in &[0x110u16 /*BTN_LEFT*/, 0x111/*BTN_RIGHT*/, 0x112/*BTN_MIDDLE*/,
-                                        0x115/*BTN_GEAR_UP*/, 0x116/*BTN_GEAR_DOWN*/,
-                                        0x113/*BTN_SIDE*/, 0x114/*BTN_EXTRA*/, 0x14a/*BTN_TOUCH*/] {
+                            let mut set = |code: u16| {
+                                bm[(code / 8) as usize] |= 1u8 << (code % 8);
+                            };
+                            for &c in &[
+                                0x110u16, /*BTN_LEFT*/
+                                0x111,    /*BTN_RIGHT*/
+                                0x112,    /*BTN_MIDDLE*/
+                                0x115,    /*BTN_GEAR_UP*/
+                                0x116,    /*BTN_GEAR_DOWN*/
+                                0x113,    /*BTN_SIDE*/
+                                0x114,    /*BTN_EXTRA*/
+                                0x14a,    /*BTN_TOUCH*/
+                            ] {
                                 set(c);
                             }
                             // Highest code is BTN_TOUCH (0x14a = 330) -> byte 41, so 42 bytes.
@@ -264,7 +297,9 @@ impl VirtioInput {
                     c[2] = 0;
                 }
             }
-            _ => { c[2] = 0; }
+            _ => {
+                c[2] = 0;
+            }
         }
         c
     }
@@ -298,7 +333,9 @@ impl VirtioInput {
 
     pub fn write(&mut self, offset: u64, data: &[u8], mem: &GuestMemoryMmap) -> bool {
         let mut v = [0u8; 4];
-        for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
+        for (i, b) in data.iter().take(4).enumerate() {
+            v[i] = *b;
+        }
         let val = u32::from_le_bytes(v);
         match offset {
             DEVICE_FEATURES_SEL => self.device_features_sel = val,
@@ -306,7 +343,8 @@ impl VirtioInput {
                 if self.driver_features_sel == 0 {
                     self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
                 } else {
-                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
+                    self.driver_features =
+                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
                 }
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
@@ -316,31 +354,85 @@ impl VirtioInput {
             // but its transport register writes must NOT touch the event ring, or programming queue 1
             // wipes the event queue's descriptors and QueueReady. So every queue register below is
             // applied only when queue_sel == 0.
-            QUEUE_NUM => if self.queue_sel == 0 { self.ring.set_num(val) },
-            QUEUE_READY => if self.queue_sel == 0 { self.ring.set_ready(val != 0) },
-            QUEUE_DESC_LOW => if self.queue_sel == 0 { let d = &mut self.ring.desc; *d = (*d & !0xffff_ffff) | val as u64; },
-            QUEUE_DESC_HIGH => if self.queue_sel == 0 { let d = &mut self.ring.desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); },
-            QUEUE_DRIVER_LOW => if self.queue_sel == 0 { let a = &mut self.ring.avail; *a = (*a & !0xffff_ffff) | val as u64; },
-            QUEUE_DRIVER_HIGH => if self.queue_sel == 0 { let a = &mut self.ring.avail; *a = (*a & 0xffff_ffff) | ((val as u64) << 32); },
-            QUEUE_DEVICE_LOW => if self.queue_sel == 0 { let u = &mut self.ring.used; *u = (*u & !0xffff_ffff) | val as u64; },
-            QUEUE_DEVICE_HIGH => if self.queue_sel == 0 { let u = &mut self.ring.used; *u = (*u & 0xffff_ffff) | ((val as u64) << 32); },
+            QUEUE_NUM => {
+                if self.queue_sel == 0 {
+                    self.ring.set_num(val)
+                }
+            }
+            QUEUE_READY => {
+                if self.queue_sel == 0 {
+                    self.ring.set_ready(val != 0)
+                }
+            }
+            QUEUE_DESC_LOW => {
+                if self.queue_sel == 0 {
+                    let d = &mut self.ring.desc;
+                    *d = (*d & !0xffff_ffff) | val as u64;
+                }
+            }
+            QUEUE_DESC_HIGH => {
+                if self.queue_sel == 0 {
+                    let d = &mut self.ring.desc;
+                    *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
+                }
+            }
+            QUEUE_DRIVER_LOW => {
+                if self.queue_sel == 0 {
+                    let a = &mut self.ring.avail;
+                    *a = (*a & !0xffff_ffff) | val as u64;
+                }
+            }
+            QUEUE_DRIVER_HIGH => {
+                if self.queue_sel == 0 {
+                    let a = &mut self.ring.avail;
+                    *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
+                }
+            }
+            QUEUE_DEVICE_LOW => {
+                if self.queue_sel == 0 {
+                    let u = &mut self.ring.used;
+                    *u = (*u & !0xffff_ffff) | val as u64;
+                }
+            }
+            QUEUE_DEVICE_HIGH => {
+                if self.queue_sel == 0 {
+                    let u = &mut self.ring.used;
+                    *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
+                }
+            }
             // QueueNotify's written VALUE is the index of the queue being notified (virtio 1.2
             // §4.2.3.2), NOT queue_sel. Only queue 0 (events) carries buffers we fill.
-            QUEUE_NOTIFY => { if val == 0 { self.flush_events(mem); return true; } return false; }
+            QUEUE_NOTIFY => {
+                if val == 0 {
+                    self.flush_events(mem);
+                    return true;
+                }
+                return false;
+            }
             INTERRUPT_ACK => {
                 self.interrupt_status &= !val;
-                if self.interrupt_status == 0 { self.irq_pending = false; self.deassert = true; }
+                if self.interrupt_status == 0 {
+                    self.irq_pending = false;
+                    self.deassert = true;
+                }
             }
             STATUS => {
                 self.status = val;
-                if val == 0 { self.ring = Ring::new(); self.last_avail = 0; }
+                if val == 0 {
+                    self.ring = Ring::new();
+                    self.last_avail = 0;
+                }
             }
             _ if offset >= CONFIG_SPACE => {
                 // Driver writes select (byte 0) and subsel (byte 1) of virtio_input_config.
                 let coff = (offset - CONFIG_SPACE) as usize;
                 if coff < 2 {
                     if let Some(&b) = data.first() {
-                        if coff == 0 { self.cfg_select = b; } else { self.cfg_subsel = b; }
+                        if coff == 0 {
+                            self.cfg_select = b;
+                        } else {
+                            self.cfg_subsel = b;
+                        }
                     }
                 }
             }
@@ -352,21 +444,28 @@ impl VirtioInput {
     /// Deliver pending events into guest-posted event buffers. Advances `last_avail` only for buffers
     /// we fill. Leftover empty buffers stay pending. Returns true if any used entry was posted.
     pub fn flush_events(&mut self, mem: &GuestMemoryMmap) -> bool {
-        if !self.ring.ready || self.ring.num == 0 || self.pending.is_empty() { return false; }
+        if !self.ring.ready || self.ring.num == 0 || self.pending.is_empty() {
+            return false;
+        }
         let num = self.ring.num as u16;
         // Read avail idx.
         let mut b = [0u8; 2];
-        mem.read_slice(&mut b, GuestAddress(self.ring.avail + 2)).ok();
+        mem.read_slice(&mut b, GuestAddress(self.ring.avail + 2))
+            .ok();
         let avail_idx = u16::from_le_bytes(b);
         let mut posted = false;
         while self.last_avail != avail_idx && !self.pending.is_empty() {
             let slot = (self.last_avail % num) as u64;
             let mut hb = [0u8; 2];
-            mem.read_slice(&mut hb, GuestAddress(self.ring.avail + 4 + slot * 2)).ok();
+            mem.read_slice(&mut hb, GuestAddress(self.ring.avail + 4 + slot * 2))
+                .ok();
             let head = u16::from_le_bytes(hb);
             // Collect the writable descriptors of this chain.
             let chain = self.collect_chain(mem, head);
-            if chain.is_empty() { self.last_avail = self.last_avail.wrapping_add(1); continue; }
+            if chain.is_empty() {
+                self.last_avail = self.last_avail.wrapping_add(1);
+                continue;
+            }
             // Fill buffers with as many events (8 bytes each) as fit. `written` is the TOTAL over the
             // chain (reported in the used entry); each descriptor's own write offset starts at 0, so a
             // multi-descriptor chain is filled correctly (the old code added the cumulative total to
@@ -384,11 +483,20 @@ impl VirtioInput {
                 let cap = (d.len / 8) * 8;
                 let mut off = 0u32;
                 while off + 8 <= cap {
-                    if self.pending.is_empty() { break 'fill; }
+                    if self.pending.is_empty() {
+                        break 'fill;
+                    }
                     let ev = self.pending.pop_front().unwrap();
                     let rec = event_bytes(&ev);
-                    if mem.write_slice(&rec, GuestAddress(d.addr + off as u64)).is_err() { break 'fill; }
-                    off += 8; written += 8; wrote_events = true;
+                    if mem
+                        .write_slice(&rec, GuestAddress(d.addr + off as u64))
+                        .is_err()
+                    {
+                        break 'fill;
+                    }
+                    off += 8;
+                    written += 8;
+                    wrote_events = true;
                     last_was_syn = ev.type_ == 0x00 && ev.code == 0; // EV_SYN / SYN_REPORT
                     last_desc = Some((d.addr, off, cap));
                 }
@@ -423,13 +531,28 @@ impl VirtioInput {
         let mut idx = head;
         for _ in 0..QUEUE_MAX {
             let mut b = [0u8; 16];
-            if mem.read_slice(&mut b, GuestAddress(self.ring.desc + (idx as u64) * 16)).is_err() { break; }
-            let Some(addr) = virtio_ring::le_u64(&b, 0) else { break };
-            let Some(len) = virtio_ring::le_u32(&b, 8) else { break };
-            let Some(flags) = virtio_ring::le_u16(&b, 12) else { break };
-            let Some(next) = virtio_ring::le_u16(&b, 14) else { break };
+            if mem
+                .read_slice(&mut b, GuestAddress(self.ring.desc + (idx as u64) * 16))
+                .is_err()
+            {
+                break;
+            }
+            let Some(addr) = virtio_ring::le_u64(&b, 0) else {
+                break;
+            };
+            let Some(len) = virtio_ring::le_u32(&b, 8) else {
+                break;
+            };
+            let Some(flags) = virtio_ring::le_u16(&b, 12) else {
+                break;
+            };
+            let Some(next) = virtio_ring::le_u16(&b, 14) else {
+                break;
+            };
             out.push(Desc { addr, len });
-            if flags & 0x1 == 0 { break; } // no VIRTQ_DESC_F_NEXT
+            if flags & 0x1 == 0 {
+                break;
+            } // no VIRTQ_DESC_F_NEXT
             idx = next;
         }
         out
@@ -437,7 +560,8 @@ impl VirtioInput {
 
     fn post_used(&mut self, mem: &GuestMemoryMmap, head: u16, len: u32) {
         let mut b = [0u8; 2];
-        mem.read_slice(&mut b, GuestAddress(self.ring.used + 2)).ok();
+        mem.read_slice(&mut b, GuestAddress(self.ring.used + 2))
+            .ok();
         let used_idx = u16::from_le_bytes(b);
         let entry = self.ring.used + 4 + (used_idx as u64 % self.ring.num as u64) * 8;
         let _ = mem.write_obj(head as u32, GuestAddress(entry));
@@ -447,7 +571,10 @@ impl VirtioInput {
 }
 
 #[derive(Clone, Copy)]
-struct Desc { addr: u64, len: u32 }
+struct Desc {
+    addr: u64,
+    len: u32,
+}
 
 fn event_bytes(e: &InputEvent) -> [u8; 8] {
     let mut b = [0u8; 8];
@@ -464,8 +591,8 @@ mod tests {
 
     const DESC: u64 = 0x1000; // descriptor table (16 bytes each)
     const AVAIL: u64 = 0x4000; // avail ring
-    const USED: u64 = 0x5000;  // used ring
-    const BUF: u64 = 0x8000;   // guest event buffer
+    const USED: u64 = 0x5000; // used ring
+    const BUF: u64 = 0x8000; // guest event buffer
 
     /// A GuestMemory with a driver-programmed split ring and `heads` buffers of `buflen` bytes each,
     /// chained via 2 descriptors when `two_desc` is set (to exercise multi-desc fill offsets).
@@ -483,7 +610,11 @@ mod tests {
             let mut b = [0u8; 16];
             b[0..8].copy_from_slice(&addr.to_le_bytes());
             b[8..12].copy_from_slice(&len.to_le_bytes());
-            let flags: u16 = if next.is_some() { 0x1 /* NEXT */ } else { 0x2 /* WRITE */ };
+            let flags: u16 = if next.is_some() {
+                0x1 /* NEXT */
+            } else {
+                0x2 /* WRITE */
+            };
             b[12..14].copy_from_slice(&flags.to_le_bytes());
             b[14..16].copy_from_slice(&next.unwrap_or(0).to_le_bytes());
             mem.write_slice(&b, GuestAddress(DESC + idx * 16)).unwrap();
@@ -505,10 +636,12 @@ mod tests {
         idx.copy_from_slice(&(heads.len() as u16).to_le_bytes());
         mem.write_slice(&idx, GuestAddress(AVAIL + 2)).unwrap();
         for (i, h) in heads.iter().enumerate() {
-            mem.write_slice(&h.to_le_bytes(), GuestAddress(AVAIL + 4 + (i as u64) * 2)).unwrap();
+            mem.write_slice(&h.to_le_bytes(), GuestAddress(AVAIL + 4 + (i as u64) * 2))
+                .unwrap();
         }
         // used ring idx = 0
-        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2)).unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2))
+            .unwrap();
         mem
     }
 
@@ -551,7 +684,7 @@ mod tests {
     fn multi_descriptor_chain_fills_at_correct_offsets() {
         let mut dev = VirtioInput::new(InputKind::Keyboard, 27);
         let mem = setup(&mut dev, &[0], 32, true); // two descriptors of 16 bytes = 2 events each
-        // Push 4 events (fills both halves) — offset math must place events 2,3 in the SECOND desc.
+                                                   // Push 4 events (fills both halves) — offset math must place events 2,3 in the SECOND desc.
         dev.pending.push_back(InputEvent::key(30, true));
         dev.pending.push_back(InputEvent::syn());
         dev.pending.push_back(InputEvent::key(30, false));
@@ -586,7 +719,10 @@ mod tests {
         let get = |bm: &[u8], code: u16| bm[8 + (code / 8) as usize] & (1 << (code % 8)) != 0;
         assert!(get(&k, 0x110), "BTN_LEFT declared");
         assert!(get(&k, 0x14a), "BTN_TOUCH declared");
-        assert!(!get(&k, 0x140), "BTN_TOOL_PEN must NOT be declared (would be a stylus)");
+        assert!(
+            !get(&k, 0x140),
+            "BTN_TOOL_PEN must NOT be declared (would be a stylus)"
+        );
         // EV_ABS: only ABS_X and ABS_Y bits set, size 8.
         let a = cfg(&mut dev, CFG_EV_BITS, EV_ABS as u8);
         assert_eq!(a[2], 8, "EV_ABS bitmap size");
@@ -637,15 +773,23 @@ mod tests {
         w(&mut dev, QUEUE_DRIVER_LOW, 0x3000);
         w(&mut dev, QUEUE_DEVICE_LOW, 0x4000);
         w(&mut dev, QUEUE_READY, 1);
-        assert!(dev.ring.ready && dev.ring.num == 8 && dev.ring.desc == 0x2000,
-                "event queue programmed");
+        assert!(
+            dev.ring.ready && dev.ring.num == 8 && dev.ring.desc == 0x2000,
+            "event queue programmed"
+        );
         // queue 1 (status): different addrs + ready. Must be ignored by the event ring.
         w(&mut dev, QUEUE_SEL, 1);
         w(&mut dev, QUEUE_NUM, 16);
         w(&mut dev, QUEUE_DESC_LOW, 0x9000);
         w(&mut dev, QUEUE_READY, 1);
-        assert_eq!(dev.ring.num, 8, "status queue num must not change event num");
-        assert_eq!(dev.ring.desc, 0x2000, "status queue desc must not change event desc");
+        assert_eq!(
+            dev.ring.num, 8,
+            "status queue num must not change event num"
+        );
+        assert_eq!(
+            dev.ring.desc, 0x2000,
+            "status queue desc must not change event desc"
+        );
         assert!(dev.ring.ready, "event queue still ready");
     }
 

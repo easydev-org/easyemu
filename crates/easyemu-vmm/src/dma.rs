@@ -31,7 +31,13 @@ struct Block {
 }
 impl Default for Block {
     fn default() -> Self {
-        Block { ch: [Chan::default(); 4], command: 0, mask: 0x0F, status: 0, flip_flop: false }
+        Block {
+            ch: [Chan::default(); 4],
+            command: 0,
+            mask: 0x0F,
+            status: 0,
+            flip_flop: false,
+        }
     }
 }
 
@@ -42,7 +48,10 @@ pub struct Dma8237 {
 
 impl Dma8237 {
     pub fn new() -> Self {
-        Dma8237 { master: Block::default(), slave: Block::default() }
+        Dma8237 {
+            master: Block::default(),
+            slave: Block::default(),
+        }
     }
 
     /// True if `port` is in the DMA controller space we model.
@@ -56,7 +65,11 @@ impl Dma8237 {
             0x81..=0x87 => {
                 // low page for channels 1..=7
                 let ch = (port - 0x80) as usize; // 1..=7
-                if ch < 4 { self.master.ch[ch].page } else { self.slave.ch[ch - 4].page }
+                if ch < 4 {
+                    self.master.ch[ch].page
+                } else {
+                    self.slave.ch[ch - 4].page
+                }
             }
             0x88..=0x8F => 0, // high page (above 16MiB): keep 0
             0x08 => self.master.status,
@@ -73,7 +86,11 @@ impl Dma8237 {
         let val: u16 = if nreg == 1 { c.now_count } else { c.now_addr };
         let ff = b.flip_flop;
         b.flip_flop = !ff;
-        if ff { (val >> 8) as u8 } else { (val & 0xff) as u8 }
+        if ff {
+            (val >> 8) as u8
+        } else {
+            (val & 0xff) as u8
+        }
     }
 
     pub fn write(&mut self, port: u16, value: u8) {
@@ -81,7 +98,11 @@ impl Dma8237 {
             0x80 => {}
             0x81..=0x87 => {
                 let ch = (port - 0x80) as usize;
-                if ch < 4 { self.master.ch[ch].page = value } else { self.slave.ch[ch - 4].page = value }
+                if ch < 4 {
+                    self.master.ch[ch].page = value
+                } else {
+                    self.slave.ch[ch - 4].page = value
+                }
             }
             0x88..=0x8F => {}
             0x08 => self.master.command = value,
@@ -112,12 +133,20 @@ impl Dma8237 {
         let ff = b.flip_flop;
         b.flip_flop = !ff;
         let c = &mut b.ch[ichan];
-        let cur = if nreg == 1 { &mut c.now_count } else { &mut c.now_addr };
+        let cur = if nreg == 1 {
+            &mut c.now_count
+        } else {
+            &mut c.now_addr
+        };
         if !ff {
             *cur = (*cur & 0xFF00) | value as u16;
         } else {
             *cur = (*cur & 0x00FF) | ((value as u16) << 8);
-            if nreg == 1 { c.base_count = c.now_count } else { c.base_addr = c.now_addr; }
+            if nreg == 1 {
+                c.base_count = c.now_count
+            } else {
+                c.base_addr = c.now_addr;
+            }
         }
     }
 }
@@ -127,9 +156,12 @@ mod tests {
     use super::*;
     #[test]
     fn owns_ranges() {
-        assert!(Dma8237::owns(0x00)); assert!(Dma8237::owns(0x0F));
-        assert!(Dma8237::owns(0xC0)); assert!(Dma8237::owns(0x8F));
-        assert!(!Dma8237::owns(0x40)); assert!(!Dma8237::owns(0x70));
+        assert!(Dma8237::owns(0x00));
+        assert!(Dma8237::owns(0x0F));
+        assert!(Dma8237::owns(0xC0));
+        assert!(Dma8237::owns(0x8F));
+        assert!(!Dma8237::owns(0x40));
+        assert!(!Dma8237::owns(0x70));
     }
     #[test]
     fn flipflop_returns_low_then_high() {
@@ -137,7 +169,7 @@ mod tests {
         // Program channel 0 address = 0x1234 via the two flip-flop bytes.
         d.write(0x00, 0x34); // low
         d.write(0x00, 0x12); // high
-        // Clear flip-flop, then read back: low byte first, then high.
+                             // Clear flip-flop, then read back: low byte first, then high.
         d.write(0x0C, 0);
         assert_eq!(d.read(0x00), 0x34);
         assert_eq!(d.read(0x00), 0x12);
@@ -146,7 +178,7 @@ mod tests {
     fn master_clear_resets_flipflop() {
         let mut d = Dma8237::new();
         d.write(0x00, 0x11); // one byte, flipflop now high
-        d.write(0x0D, 0);    // master clear -> flipflop low
+        d.write(0x0D, 0); // master clear -> flipflop low
         d.write(0x00, 0x22); // writes low now
         d.write(0x0C, 0);
         assert_eq!(d.read(0x00), 0x22);

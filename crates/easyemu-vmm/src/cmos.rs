@@ -27,17 +27,25 @@ impl Cmos {
         regs[0x0F] = 0x00; // shutdown status
         regs[0x10] = 0x00; // floppy type
         regs[0x32] = 0x00; // century placeholder (BCD)
-        // Memory sizes (qemu hw/i386/pc.c), in the units each register expects:
-        //   0x17/0x18: extended memory (next 64 MiB) in KiB, clamped 0xffff
-        //   0x30/0x31: same value (duplicate)
-        //   0x34/0x35: memory 16MiB..4GiB in 64 KiB units
-        //   0x5b/0x5c: memory above 4 GiB in 64 KiB units  (0 here - we map no RAM above 4GiB)
-        let kib64 = if below_4g > 1 * 1024 * 1024 { ((below_4g - 1 * 1024 * 1024) / 1024).min(0xffff) } else { 0 };
+                           // Memory sizes (qemu hw/i386/pc.c), in the units each register expects:
+                           //   0x17/0x18: extended memory (next 64 MiB) in KiB, clamped 0xffff
+                           //   0x30/0x31: same value (duplicate)
+                           //   0x34/0x35: memory 16MiB..4GiB in 64 KiB units
+                           //   0x5b/0x5c: memory above 4 GiB in 64 KiB units  (0 here - we map no RAM above 4GiB)
+        let kib64 = if below_4g > 1 * 1024 * 1024 {
+            ((below_4g - 1 * 1024 * 1024) / 1024).min(0xffff)
+        } else {
+            0
+        };
         regs[0x17] = (kib64 & 0xff) as u8;
         regs[0x18] = ((kib64 >> 8) & 0xff) as u8;
         regs[0x30] = (kib64 & 0xff) as u8;
         regs[0x31] = ((kib64 >> 8) & 0xff) as u8;
-        let m16_4g = if below_4g > 16 * 1024 * 1024 { ((below_4g - 16 * 1024 * 1024) / (64 * 1024)).min(0xffff) } else { 0 };
+        let m16_4g = if below_4g > 16 * 1024 * 1024 {
+            ((below_4g - 16 * 1024 * 1024) / (64 * 1024)).min(0xffff)
+        } else {
+            0
+        };
         regs[0x34] = (m16_4g & 0xff) as u8;
         regs[0x35] = ((m16_4g >> 8) & 0xff) as u8;
         regs[0x5b] = 0; // above-4GiB mem / 64KiB = 0
@@ -61,12 +69,12 @@ impl Cmos {
         // a writable register D, OVMF's PcRtc wrote D=0 (clearing Vrt) and then RtcWaitToUpdate failed
         // with EFI_DEVICE_ERROR -> ASSERT [PcRtc] PcRtcEntry.c(181) -> the pc machine never reached BDS.
         match i {
-            0x00 => return bcd(self.rtc_now().1 as u32),  // seconds
-            0x02 => return bcd(self.rtc_now().2 as u32),  // minutes
-            0x04 => return bcd(self.rtc_now().3 as u32),  // hours (24h, register B bit1=1)
-            0x06 => return self.rtc_now().4,       // day of week (1..7)
-            0x07 => return bcd(self.rtc_now().5 as u32),  // day of month
-            0x08 => return bcd(self.rtc_now().6 as u32),  // month
+            0x00 => return bcd(self.rtc_now().1 as u32), // seconds
+            0x02 => return bcd(self.rtc_now().2 as u32), // minutes
+            0x04 => return bcd(self.rtc_now().3 as u32), // hours (24h, register B bit1=1)
+            0x06 => return self.rtc_now().4,             // day of week (1..7)
+            0x07 => return bcd(self.rtc_now().5 as u32), // day of month
+            0x08 => return bcd(self.rtc_now().6 as u32), // month
             0x09 => return bcd((self.rtc_now().0 % 100) as u32), // year (2-digit BCD)
             0x32 => return bcd((self.rtc_now().0 / 100) as u32), // century (2-digit BCD)
             // Register A: UIP (bit7) = 0 (never "update in progress"), DV=010, RS=0110.
@@ -82,7 +90,10 @@ impl Cmos {
     /// Current broken-down UTC time as (year, month, day, hour, minute, second, day_of_week).
     fn rtc_now(&self) -> (u32, u8, u8, u8, u8, u8, u8) {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
         civil_from_unix(secs)
     }
 
@@ -91,11 +102,14 @@ impl Cmos {
     pub fn write_data(&mut self, v: u8) {
         let i = (self.index & 0x7F) as usize;
         // Keep the memory-size registers authoritative even if the guest writes them.
-        if matches!(i, 0x17|0x18|0x30|0x31|0x34|0x35|0x5b|0x5c|0x15|0x16) {
+        if matches!(
+            i,
+            0x17 | 0x18 | 0x30 | 0x31 | 0x34 | 0x35 | 0x5b | 0x5c | 0x15 | 0x16
+        ) {
             return;
         }
         // RTC time registers are synthesized on read; ignore writes to them.
-        if matches!(i, 0x00|0x02|0x04|0x06|0x07|0x08|0x09|0x32) {
+        if matches!(i, 0x00 | 0x02 | 0x04 | 0x06 | 0x07 | 0x08 | 0x09 | 0x32) {
             return;
         }
         // Register D bit7 (Vrt) is read-only battery status; never let a write clear it.
@@ -145,7 +159,10 @@ fn civil_from_unix(secs: u64) -> (u32, u8, u8, u8, u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn rd(c: &mut Cmos, idx: u8) -> u8 { c.write_index(idx); c.read_data() }
+    fn rd(c: &mut Cmos, idx: u8) -> u8 {
+        c.write_index(idx);
+        c.read_data()
+    }
 
     #[test]
     fn extended_memory_kib_for_1gib() {

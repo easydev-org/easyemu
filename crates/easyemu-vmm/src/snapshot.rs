@@ -52,13 +52,21 @@ static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
 /// Ask the run loop to save a snapshot to `path`. Services on the run thread; result via `take_result`.
 pub fn request_save(path: &str, ram: (usize, u64)) {
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(Slot { req: Some(Req::Save(path.to_string())), result: None, ram });
+    *g = Some(Slot {
+        req: Some(Req::Save(path.to_string())),
+        result: None,
+        ram,
+    });
 }
 
 /// Ask the run loop to restore from `path`.
 pub fn request_load(path: &str, ram: (usize, u64)) {
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    *g = Some(Slot { req: Some(Req::Load(path.to_string())), result: None, ram });
+    *g = Some(Slot {
+        req: Some(Req::Load(path.to_string())),
+        result: None,
+        ram,
+    });
 }
 
 /// The result of the last requested snapshot op, if it has completed (clears it).
@@ -83,20 +91,34 @@ pub fn service(vcpu: &VcpuFd) {
         None => Ok(()),
     };
     let mut g = SLOT.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = g.as_mut() { s.result = Some(res); }
+    if let Some(s) = g.as_mut() {
+        s.result = Some(res);
+    }
 }
 
 fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<(), SnapshotError> {
     use std::io::Write;
-    let regs = vcpu.get_regs().map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let sregs = vcpu.get_sregs().map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let fpu = vcpu.get_fpu().map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    let lapic = vcpu.get_lapic().map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    let regs = vcpu
+        .get_regs()
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    let sregs = vcpu
+        .get_sregs()
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    let fpu = vcpu
+        .get_fpu()
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    let lapic = vcpu
+        .get_lapic()
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
     let xsave = vcpu.get_xsave().ok();
 
     let mut out = std::io::BufWriter::new(
-        std::fs::File::create(path).map_err(|e| SnapshotError::Io(e.to_string()))?);
-    let mut w = |b: &[u8]| out.write_all(b).map_err(|e| SnapshotError::Io(e.to_string()));
+        std::fs::File::create(path).map_err(|e| SnapshotError::Io(e.to_string()))?,
+    );
+    let mut w = |b: &[u8]| {
+        out.write_all(b)
+            .map_err(|e| SnapshotError::Io(e.to_string()))
+    };
     w(SNAP_MAGIC)?;
     w(&(ram_len).to_le_bytes())?;
     // regs
@@ -114,7 +136,9 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
             w(&(n as u32).to_le_bytes())?;
             w(b)?;
         }
-        None => { w(&0u32.to_le_bytes())?; }
+        None => {
+            w(&0u32.to_le_bytes())?;
+        }
     }
     // RAM
     if ram_host != 0 && ram_len > 0 {
@@ -135,12 +159,17 @@ fn save(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
 fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<(), SnapshotError> {
     use std::io::Read;
     let mut f = std::io::BufReader::new(
-        std::fs::File::open(path).map_err(|e| SnapshotError::Io(e.to_string()))?);
+        std::fs::File::open(path).map_err(|e| SnapshotError::Io(e.to_string()))?,
+    );
     let mut magic = [0u8; 8];
-    f.read_exact(&mut magic).map_err(|e| SnapshotError::Io(e.to_string()))?;
-    if &magic != SNAP_MAGIC { return Err(SnapshotError::Format("bad magic".into())); }
+    f.read_exact(&mut magic)
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
+    if &magic != SNAP_MAGIC {
+        return Err(SnapshotError::Format("bad magic".into()));
+    }
     let mut lb = [0u8; 8];
-    f.read_exact(&mut lb).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    f.read_exact(&mut lb)
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
     if u64::from_le_bytes(lb) != ram_len {
         return Err(SnapshotError::Format("RAM size mismatch".into()));
     }
@@ -149,18 +178,26 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
     let fpu: kvm_bindings::kvm_fpu = read_struct(&mut f)?;
     let lapic: kvm_bindings::kvm_lapic_state = read_struct(&mut f)?;
     let mut xl = [0u8; 4];
-    f.read_exact(&mut xl).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    f.read_exact(&mut xl)
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
     let xn = u32::from_le_bytes(xl) as usize;
     let xsave = if xn > 0 {
         let mut b = vec![0u8; xn];
-        f.read_exact(&mut b).map_err(|e| SnapshotError::Io(e.to_string()))?;
+        f.read_exact(&mut b)
+            .map_err(|e| SnapshotError::Io(e.to_string()))?;
         Some(b)
-    } else { None };
+    } else {
+        None
+    };
 
-    vcpu.set_sregs(&sregs).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    vcpu.set_regs(&regs).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    vcpu.set_fpu(&fpu).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
-    vcpu.set_lapic(&lapic).map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    vcpu.set_sregs(&sregs)
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    vcpu.set_regs(&regs)
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    vcpu.set_fpu(&fpu)
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
+    vcpu.set_lapic(&lapic)
+        .map_err(|e| SnapshotError::Kvm(e.to_string()))?;
     if let Some(b) = xsave {
         if b.len() == std::mem::size_of::<kvm_bindings::kvm_xsave>() {
             // SAFETY: `b` is exactly kvm_xsave-sized (checked) and initialized from the file.
@@ -176,7 +213,8 @@ fn load(vcpu: &VcpuFd, path: &str, (ram_host, ram_len): (usize, u64)) -> Result<
             let m = ((ram_len - off) as usize).min(RAM_CHUNK);
             // SAFETY: base+off..+m inside the owned guest-RAM mapping.
             let s = unsafe { std::slice::from_raw_parts_mut(base.add(off as usize), m) };
-            f.read_exact(s).map_err(|e| SnapshotError::Io(e.to_string()))?;
+            f.read_exact(s)
+                .map_err(|e| SnapshotError::Io(e.to_string()))?;
             off += m as u64;
         }
     }
@@ -200,16 +238,21 @@ fn write_struct_bytes<T: Copy>(v: &T) -> Vec<u8> {
 }
 fn read_struct<R: std::io::Read, T: Copy + Default>(r: &mut R) -> Result<T, SnapshotError> {
     let mut lb = [0u8; 4];
-    r.read_exact(&mut lb).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    r.read_exact(&mut lb)
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
     let n = u32::from_le_bytes(lb) as usize;
     if n != std::mem::size_of::<T>() {
-        return Err(SnapshotError::Format(format!("struct size {n} != expected {}", std::mem::size_of::<T>())));
+        return Err(SnapshotError::Format(format!(
+            "struct size {n} != expected {}",
+            std::mem::size_of::<T>()
+        )));
     }
     let mut out = T::default();
     let p = &mut out as *mut T as *mut u8;
     // SAFETY: `out` is `size_of::<T>()` bytes of POD; filling exactly that many bytes is sound.
     let buf = unsafe { std::slice::from_raw_parts_mut(p, n) };
-    r.read_exact(buf).map_err(|e| SnapshotError::Io(e.to_string()))?;
+    r.read_exact(buf)
+        .map_err(|e| SnapshotError::Io(e.to_string()))?;
     Ok(out)
 }
 

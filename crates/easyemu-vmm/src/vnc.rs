@@ -18,7 +18,11 @@ pub fn spawn(listen: &str, fb: SharedFb) -> std::io::Result<std::net::SocketAddr
     spawn_with_input(listen, fb, Arc::new(Mutex::new(VecDeque::new())))
 }
 
-pub fn spawn_with_input(listen: &str, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>) -> std::io::Result<std::net::SocketAddr> {
+pub fn spawn_with_input(
+    listen: &str,
+    fb: SharedFb,
+    input: Arc<Mutex<VecDeque<InputEvent>>>,
+) -> std::io::Result<std::net::SocketAddr> {
     let listener = TcpListener::bind(listen)?;
     let addr = listener.local_addr()?;
     std::thread::spawn(move || {
@@ -40,7 +44,11 @@ pub fn spawn_with_input(listen: &str, fb: SharedFb, input: Arc<Mutex<VecDeque<In
     Ok(addr)
 }
 
-fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>) -> std::io::Result<()> {
+fn serve(
+    mut s: TcpStream,
+    fb: SharedFb,
+    input: Arc<Mutex<VecDeque<InputEvent>>>,
+) -> std::io::Result<()> {
     // --- ProtocolVersion: offer 3.8 ---
     s.write_all(b"RFB 003.008\n")?;
     let mut ver = [0u8; 12];
@@ -82,7 +90,9 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
     let mut prev_buttons: u8 = 0;
     loop {
         let mut mtype = [0u8; 1];
-        if s.read_exact(&mut mtype).is_err() { return Ok(()); }
+        if s.read_exact(&mut mtype).is_err() {
+            return Ok(());
+        }
         match mtype[0] {
             0 => {
                 // SetPixelFormat: 3 pad + 16-byte PIXEL_FORMAT. We ignore it (we already sent ours and
@@ -130,7 +140,10 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
                 let mut p = [0u8; 5];
                 s.read_exact(&mut p)?;
                 let button_mask = p[0];
-                let (w, h) = { let f = fb.lock().unwrap(); (f.width.max(1), f.height.max(1)) };
+                let (w, h) = {
+                    let f = fb.lock().unwrap();
+                    (f.width.max(1), f.height.max(1))
+                };
                 let x = u16::from_be_bytes([p[1], p[2]]) as u32;
                 let y = u16::from_be_bytes([p[3], p[4]]) as u32;
                 let ax = (x.min(w - 1) * 32767) / (w - 1).max(1);
@@ -138,9 +151,9 @@ fn serve(mut s: TcpStream, fb: SharedFb, input: Arc<Mutex<VecDeque<InputEvent>>>
                 let mut q = input.lock().unwrap();
                 q.push_back(InputEvent::abs(0x00, ax)); // ABS_X
                 q.push_back(InputEvent::abs(0x01, ay)); // ABS_Y
-                // Emit only button STATE CHANGES. RFB bit0=left, bit1=middle, bit2=right; Linux
-                // BTN_LEFT=0x110, BTN_MIDDLE=0x112, BTN_RIGHT=0x111. A pure motion event carries the
-                // same mask as before, so nothing is emitted and the guest does not see phantom clicks.
+                                                        // Emit only button STATE CHANGES. RFB bit0=left, bit1=middle, bit2=right; Linux
+                                                        // BTN_LEFT=0x110, BTN_MIDDLE=0x112, BTN_RIGHT=0x111. A pure motion event carries the
+                                                        // same mask as before, so nothing is emitted and the guest does not see phantom clicks.
                 for (bit, code) in [(1u8, 0x110u16), (2u8, 0x112u16), (4u8, 0x111u16)] {
                     let now = button_mask & bit != 0;
                     let was = prev_buttons & bit != 0;
@@ -202,49 +215,93 @@ fn keysym_to_keycode(keysym: u32) -> Option<u16> {
     // The letter keycodes are NOT sequential: a=30,b=48,c=46,...,z=44 (the historical AT scancode
     // assignment). Assuming 30+(c-'a') scrambles every letter past 'a'. Use an explicit table.
     let code = match keysym {
-        0x61 => 30, 0x62 => 48, 0x63 => 46, 0x64 => 32, 0x65 => 18, 0x66 => 33, 0x67 => 34,
-        0x68 => 35, 0x69 => 23, 0x6a => 36, 0x6b => 37, 0x6c => 38, 0x6d => 50, 0x6e => 49,
-        0x6f => 24, 0x70 => 25, 0x71 => 16, 0x72 => 19, 0x73 => 31, 0x74 => 20, 0x75 => 22,
-        0x76 => 47, 0x77 => 17, 0x78 => 45, 0x79 => 21, 0x7a => 44,
+        0x61 => 30,
+        0x62 => 48,
+        0x63 => 46,
+        0x64 => 32,
+        0x65 => 18,
+        0x66 => 33,
+        0x67 => 34,
+        0x68 => 35,
+        0x69 => 23,
+        0x6a => 36,
+        0x6b => 37,
+        0x6c => 38,
+        0x6d => 50,
+        0x6e => 49,
+        0x6f => 24,
+        0x70 => 25,
+        0x71 => 16,
+        0x72 => 19,
+        0x73 => 31,
+        0x74 => 20,
+        0x75 => 22,
+        0x76 => 47,
+        0x77 => 17,
+        0x78 => 45,
+        0x79 => 21,
+        0x7a => 44,
         // uppercase keysyms arrive only if the client sends them; map to the same physical key.
-        0x41 => 30, 0x42 => 48, 0x43 => 46, 0x44 => 32, 0x45 => 18, 0x46 => 33, 0x47 => 34,
-        0x48 => 35, 0x49 => 23, 0x4a => 36, 0x4b => 37, 0x4c => 38, 0x4d => 50, 0x4e => 49,
-        0x4f => 24, 0x50 => 25, 0x51 => 16, 0x52 => 19, 0x53 => 31, 0x54 => 20, 0x55 => 22,
-        0x56 => 47, 0x57 => 17, 0x58 => 45, 0x59 => 21, 0x5a => 44,
+        0x41 => 30,
+        0x42 => 48,
+        0x43 => 46,
+        0x44 => 32,
+        0x45 => 18,
+        0x46 => 33,
+        0x47 => 34,
+        0x48 => 35,
+        0x49 => 23,
+        0x4a => 36,
+        0x4b => 37,
+        0x4c => 38,
+        0x4d => 50,
+        0x4e => 49,
+        0x4f => 24,
+        0x50 => 25,
+        0x51 => 16,
+        0x52 => 19,
+        0x53 => 31,
+        0x54 => 20,
+        0x55 => 22,
+        0x56 => 47,
+        0x57 => 17,
+        0x58 => 45,
+        0x59 => 21,
+        0x5a => 44,
         // digits 1..9,0 -> KEY_1..KEY_0 = 2..11 (these ARE sequential)
         0x31..=0x39 => 2 + (keysym - 0x31) as u16,
         0x30 => 11,
         // punctuation (US layout)
-        0x20 => 57, // space
-        0x0d => 28, // Return (ASCII CR keysym)
+        0x20 => 57,   // space
+        0x0d => 28,   // Return (ASCII CR keysym)
         0xff0d => 28, // XK_Return — what RFB clients actually send for the Enter key
         0xff8d => 96, // XK_KP_Enter (keypad Enter) -> KEY_KPENTER
         0xff0a => 28, // XK_Linefeed
-        0x09 => 15, // Tab (ASCII)
+        0x09 => 15,   // Tab (ASCII)
         0xff09 => 15, // XK_Tab
-        0x1b => 1,  // Esc (ASCII)
-        0xff1b => 1, // XK_Escape
-        0x08 => 14, // BackSpace (ASCII)
+        0x1b => 1,    // Esc (ASCII)
+        0xff1b => 1,  // XK_Escape
+        0x08 => 14,   // BackSpace (ASCII)
         0xff08 => 14, // XK_BackSpace
-        0x2d => 12, // minus
-        0x3d => 13, // equal
-        0x5b => 26, // bracketleft
-        0x5d => 27, // bracketright
-        0x5c => 43, // backslash
-        0x3b => 39, // semicolon
-        0x27 => 40, // apostrophe
-        0x60 => 41, // grave
-        0x2c => 51, // comma
-        0x2e => 52, // period
-        0x2f => 53, // slash
+        0x2d => 12,   // minus
+        0x3d => 13,   // equal
+        0x5b => 26,   // bracketleft
+        0x5d => 27,   // bracketright
+        0x5c => 43,   // backslash
+        0x3b => 39,   // semicolon
+        0x27 => 40,   // apostrophe
+        0x60 => 41,   // grave
+        0x2c => 51,   // comma
+        0x2e => 52,   // period
+        0x2f => 53,   // slash
         // modifiers / editing
-        0xffe1 => 42, // Shift_L
-        0xffe2 => 54, // Shift_R
-        0xffe3 => 29, // Control_L
-        0xffe4 => 97, // Control_R
-        0xffe9 => 56, // Alt_L
-        0xffea => 100,// Alt_R
-        0xffe5 => 58, // Caps_Lock
+        0xffe1 => 42,  // Shift_L
+        0xffe2 => 54,  // Shift_R
+        0xffe3 => 29,  // Control_L
+        0xffe4 => 97,  // Control_R
+        0xffe9 => 56,  // Alt_L
+        0xffea => 100, // Alt_R
+        0xffe5 => 58,  // Caps_Lock
         // Super/Meta (window-manager modifier on almost every Linux desktop). RFB sends Super_L as
         // the "Super_L" keysym; map it to KEY_LEFTMETA. i3/sway/GNOME keybindings are Super-based.
         0xffeb => 125, // Super_L -> KEY_LEFTMETA
@@ -252,8 +309,18 @@ fn keysym_to_keycode(keysym: u32) -> Option<u16> {
         0xffe7 => 125, // Meta_L (some clients use this)
         0xffe8 => 126, // Meta_R
         // Function keys F1..F12 -> KEY_F1(59)..KEY_F10(68), F11(87), F12(88)
-        0xffbe => 59, 0xffbf => 60, 0xffc0 => 61, 0xffc1 => 62, 0xffc2 => 63, 0xffc3 => 64,
-        0xffc4 => 65, 0xffc5 => 66, 0xffc6 => 67, 0xffc7 => 68, 0xffc8 => 87, 0xffc9 => 88,
+        0xffbe => 59,
+        0xffbf => 60,
+        0xffc0 => 61,
+        0xffc1 => 62,
+        0xffc2 => 63,
+        0xffc3 => 64,
+        0xffc4 => 65,
+        0xffc5 => 66,
+        0xffc6 => 67,
+        0xffc7 => 68,
+        0xffc8 => 87,
+        0xffc9 => 88,
         // arrows (keypad-style cursor keys)
         0xff51 => 105, // Left
         0xff52 => 103, // Up
@@ -278,7 +345,7 @@ mod tests {
         assert_eq!(keysym_to_keycode(0x61), Some(30)); // a -> KEY_A
         assert_eq!(keysym_to_keycode(0x7a), Some(44)); // z -> KEY_Z
         assert_eq!(keysym_to_keycode(0x62), Some(48)); // b -> KEY_B (not 31!)
-        assert_eq!(keysym_to_keycode(0x31), Some(2));  // 1 -> KEY_1
+        assert_eq!(keysym_to_keycode(0x31), Some(2)); // 1 -> KEY_1
         assert_eq!(keysym_to_keycode(0x30), Some(11)); // 0 -> KEY_0
         assert_eq!(keysym_to_keycode(0xffe1), Some(42)); // Shift_L
         assert_eq!(keysym_to_keycode(0xffe3), Some(29)); // Control_L
@@ -289,8 +356,8 @@ mod tests {
         // Super is the WM modifier on i3/sway/GNOME; without it no window action is possible.
         assert_eq!(keysym_to_keycode(0xffeb), Some(125)); // Super_L -> KEY_LEFTMETA
         assert_eq!(keysym_to_keycode(0xffec), Some(126)); // Super_R -> KEY_RIGHTMETA
-        assert_eq!(keysym_to_keycode(0xffbe), Some(59));  // F1
-        assert_eq!(keysym_to_keycode(0xffc9), Some(88));  // F12
+        assert_eq!(keysym_to_keycode(0xffbe), Some(59)); // F1
+        assert_eq!(keysym_to_keycode(0xffc9), Some(88)); // F12
     }
 
     #[test]
@@ -301,7 +368,7 @@ mod tests {
         assert_eq!(keysym_to_keycode(0xff8d), Some(96)); // KP_Enter
         assert_eq!(keysym_to_keycode(0xff09), Some(15)); // Tab
         assert_eq!(keysym_to_keycode(0xff08), Some(14)); // BackSpace
-        assert_eq!(keysym_to_keycode(0xff1b), Some(1));  // Escape
+        assert_eq!(keysym_to_keycode(0xff1b), Some(1)); // Escape
     }
 
     #[test]

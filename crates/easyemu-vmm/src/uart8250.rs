@@ -49,7 +49,10 @@ pub struct MutexFile(pub SharedSink);
 
 impl Write for MutexFile {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        let mut f = self.0.lock().map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+        let mut f = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
         // NO per-byte flush: a guest console write happens with IRQs off holding console_lock, so a
         // synchronous flush() on EVERY byte starves the guest (it spends all time in io_serial_out and
         // never reaches login — MEASURED). Write to the file buffer only; the OS flushes on its own.
@@ -57,7 +60,10 @@ impl Write for MutexFile {
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
-        let mut f = self.0.lock().map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
+        let mut f = self
+            .0
+            .lock()
+            .map_err(|_| std::io::Error::other("serial log mutex poisoned"))?;
         f.flush()
     }
 }
@@ -74,7 +80,10 @@ impl Uart8250 {
     pub fn new(sink: SharedSink) -> Self {
         let irq = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let trig = SerialTrigger { irq: irq.clone() };
-        Uart8250 { inner: Serial::new(trig, MutexFile(sink)), irq }
+        Uart8250 {
+            inner: Serial::new(trig, MutexFile(sink)),
+            irq,
+        }
     }
 
     /// Read a byte from bank `offset`. Returns the register value; reading RBR (offset 0, not DLAB)
@@ -120,12 +129,14 @@ pub fn null_sink() -> SharedSink {
         .open("/dev/null")
         .or_else(|_| {
             let p = std::env::temp_dir().join(format!("easyemu-null-{}.log", std::process::id()));
-            std::fs::OpenOptions::new().create(true).append(true).open(p)
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
         })
         .expect("a writable sink for the UART");
     Arc::new(Mutex::new(f))
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -160,7 +171,7 @@ mod tests {
         let s = sink();
         let mut u = Uart8250::new(s.clone());
         u.write(0, b'A'); // THR
-        // LSR.DR should be clear after no input queued.
+                          // LSR.DR should be clear after no input queued.
         let lsr = u.read(5);
         assert_eq!(lsr & 0x01, 0, "no data ready when RX FIFO empty");
         let s = s.lock().unwrap();

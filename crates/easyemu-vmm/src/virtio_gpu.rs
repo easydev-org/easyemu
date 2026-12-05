@@ -103,7 +103,12 @@ struct Desc {
 
 impl From<virtio_ring::Desc> for Desc {
     fn from(d: virtio_ring::Desc) -> Self {
-        Desc { addr: d.addr, len: d.len, flags: d.flags, next: d.next }
+        Desc {
+            addr: d.addr,
+            len: d.len,
+            flags: d.flags,
+            next: d.next,
+        }
     }
 }
 
@@ -185,7 +190,9 @@ impl GpuCore {
     }
 
     /// Share the framebuffer with a display backend (VNC).
-    pub fn shared_fb(&self) -> SharedFb { self.fb.clone() }
+    pub fn shared_fb(&self) -> SharedFb {
+        self.fb.clone()
+    }
 
     /// The current framebuffer (BGRA, fb_w*fb_h*4). A display backend (VNC) reads this.
     pub fn framebuffer(&self) -> (&[u8], u32, u32) {
@@ -226,7 +233,8 @@ impl GpuCore {
             .copy_from_slice(&self.events_read.to_le_bytes());
         c[CFG_NUM_SCANOUTS as usize..CFG_NUM_SCANOUTS as usize + 4]
             .copy_from_slice(&(MAX_SCANOUTS as u32).to_le_bytes());
-        c[CFG_NUM_CAPSETS as usize..CFG_NUM_CAPSETS as usize + 4].copy_from_slice(&0u32.to_le_bytes());
+        c[CFG_NUM_CAPSETS as usize..CFG_NUM_CAPSETS as usize + 4]
+            .copy_from_slice(&0u32.to_le_bytes());
         c
     }
 
@@ -267,7 +275,9 @@ impl GpuCore {
     }
 
     fn process_cursor(&mut self, mem: &GuestMemoryMmap) {
-        if self.queues[1].num == 0 { return; }
+        if self.queues[1].num == 0 {
+            return;
+        }
         let mut ring = std::mem::take(&mut self.queues[1]);
         let _ = ring.drain(mem, |_head, _chain| Some(0));
         self.queues[1] = ring;
@@ -276,9 +286,15 @@ impl GpuCore {
 
     fn process_control(&mut self, mem: &GuestMemoryMmap) {
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(ready = self.queues[0].ready, num = self.queues[0].num, "gpu ctrl entry");
+            tracing::debug!(
+                ready = self.queues[0].ready,
+                num = self.queues[0].num,
+                "gpu ctrl entry"
+            );
         }
-        if self.queues[0].num == 0 { return; }
+        if self.queues[0].num == 0 {
+            return;
+        }
         let mut ring = std::mem::take(&mut self.queues[0]);
         let _ = ring.drain(mem, |_head, chain| {
             let chain: Vec<Desc> = chain.iter().map(|d| Desc::from(*d)).collect();
@@ -345,10 +361,17 @@ impl GpuCore {
                     let h = virtio_ring::le_u32(&cmd, 36).unwrap_or(0);
                     let stride = w.saturating_mul(4);
                     let size = (stride as usize).saturating_mul(h as usize);
-                    self.resources.insert(rid, Resource2D {
-                        format: fmt, width: w, height: h, backing: Vec::new(),
-                        pixels: vec![0u8; size], stride,
-                    });
+                    self.resources.insert(
+                        rid,
+                        Resource2D {
+                            format: fmt,
+                            width: w,
+                            height: h,
+                            backing: Vec::new(),
+                            pixels: vec![0u8; size],
+                            stride,
+                        },
+                    );
                     RESP_OK_NODATA
                 } else {
                     RESP_ERR_INVALID_PARAMETER
@@ -361,7 +384,9 @@ impl GpuCore {
                     let mut backing = Vec::new();
                     for i in 0..nr {
                         let o = 24 + 8 + i * 16;
-                        if o + 12 > cmd.len() { break; }
+                        if o + 12 > cmd.len() {
+                            break;
+                        }
                         let addr = virtio_ring::le_u64(&cmd, o).unwrap_or(0);
                         let len = virtio_ring::le_u32(&cmd, o + 8).unwrap_or(0);
                         backing.push((addr, len));
@@ -391,7 +416,11 @@ impl GpuCore {
                     let rid = virtio_ring::le_u32(&cmd, 44).unwrap_or(0);
                     if scanout < MAX_SCANOUTS {
                         self.scanouts[scanout] = rid;
-                        if let Some((px, w, h)) = self.resources.get(&rid).map(|r| (r.pixels.clone(), r.width, r.height)) {
+                        if let Some((px, w, h)) = self
+                            .resources
+                            .get(&rid)
+                            .map(|r| (r.pixels.clone(), r.width, r.height))
+                        {
                             self.fb_w = w;
                             self.fb_h = h;
                             self.publish_fb(&px, w, h);
@@ -421,7 +450,11 @@ impl GpuCore {
                 if cmd.len() >= 44 {
                     let rid = virtio_ring::le_u32(&cmd, 40).unwrap_or(0);
                     if self.scanouts[0] == rid {
-                        if let Some((px, w, h)) = self.resources.get(&rid).map(|r| (r.pixels.clone(), r.width, r.height)) {
+                        if let Some((px, w, h)) = self
+                            .resources
+                            .get(&rid)
+                            .map(|r| (r.pixels.clone(), r.width, r.height))
+                        {
                             self.fb_w = w;
                             self.fb_h = h;
                             self.publish_fb(&px, w, h);
@@ -472,9 +505,14 @@ impl GpuCore {
 fn copy_backing_to_pixels(mem: &GuestMemoryMmap, r: &mut Resource2D) {
     let mut written = 0usize;
     for &(addr, len) in &r.backing {
-        if written >= r.pixels.len() { break; }
+        if written >= r.pixels.len() {
+            break;
+        }
         let n = (len as usize).min(r.pixels.len() - written);
-        if mem.read_slice(&mut r.pixels[written..written + n], GuestAddress(addr)).is_err() {
+        if mem
+            .read_slice(&mut r.pixels[written..written + n], GuestAddress(addr))
+            .is_err()
+        {
             break;
         }
         written += n;
@@ -489,7 +527,10 @@ pub struct VirtioGpuMmio {
 
 impl VirtioGpuMmio {
     pub fn new(gsi: u32) -> Self {
-        VirtioGpuMmio { core: GpuCore::new(), gsi }
+        VirtioGpuMmio {
+            core: GpuCore::new(),
+            gsi,
+        }
     }
 
     /// The current framebuffer (BGRA, fb_w*fb_h*4). A display backend (VNC) reads this.
@@ -535,19 +576,39 @@ impl VirtioGpuMmio {
         let q = (self.core.queue_sel as usize).min(1);
         match offset {
             DEVICE_FEATURES_SEL => self.core.device_features_sel = val,
-            DRIVER_FEATURES => self.core.set_driver_features(self.core.driver_features_sel, val),
+            DRIVER_FEATURES => self
+                .core
+                .set_driver_features(self.core.driver_features_sel, val),
             DRIVER_FEATURES_SEL => self.core.driver_features_sel = val,
             QUEUE_SEL => self.core.queue_sel = val,
             QUEUE_NUM => self.core.queues[q].set_num(val),
             QUEUE_READY => {
                 self.core.queues[q].set_ready(val != 0);
             }
-            QUEUE_DESC_LOW => { let d = &mut self.core.queues[q].desc; *d = (*d & !0xffff_ffff) | val as u64; }
-            QUEUE_DESC_HIGH => { let d = &mut self.core.queues[q].desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DRIVER_LOW => { let a = &mut self.core.queues[q].avail; *a = (*a & !0xffff_ffff) | val as u64; }
-            QUEUE_DRIVER_HIGH => { let a = &mut self.core.queues[q].avail; *a = (*a & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DEVICE_LOW => { let u = &mut self.core.queues[q].used; *u = (*u & !0xffff_ffff) | val as u64; }
-            QUEUE_DEVICE_HIGH => { let u = &mut self.core.queues[q].used; *u = (*u & 0xffff_ffff) | ((val as u64) << 32); }
+            QUEUE_DESC_LOW => {
+                let d = &mut self.core.queues[q].desc;
+                *d = (*d & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DESC_HIGH => {
+                let d = &mut self.core.queues[q].desc;
+                *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
+            }
+            QUEUE_DRIVER_LOW => {
+                let a = &mut self.core.queues[q].avail;
+                *a = (*a & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DRIVER_HIGH => {
+                let a = &mut self.core.queues[q].avail;
+                *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
+            }
+            QUEUE_DEVICE_LOW => {
+                let u = &mut self.core.queues[q].used;
+                *u = (*u & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DEVICE_HIGH => {
+                let u = &mut self.core.queues[q].used;
+                *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
+            }
             QUEUE_NOTIFY => {
                 self.core.notify(val, mem);
                 return true;
@@ -573,9 +634,17 @@ mod tests {
     use super::*;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
 
-    fn dev() -> VirtioGpuMmio { VirtioGpuMmio::new(14) }
-    fn mem() -> GuestMemoryMmap { GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap() }
-    fn rd(d: &VirtioGpuMmio, off: u64) -> u32 { let mut b=[0u8;4]; d.read(off,&mut b); u32::from_le_bytes(b) }
+    fn dev() -> VirtioGpuMmio {
+        VirtioGpuMmio::new(14)
+    }
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap()
+    }
+    fn rd(d: &VirtioGpuMmio, off: u64) -> u32 {
+        let mut b = [0u8; 4];
+        d.read(off, &mut b);
+        u32::from_le_bytes(b)
+    }
 
     #[test]
     fn probe_critical_registers() {
@@ -601,17 +670,24 @@ mod tests {
         let mut d = dev();
         let m = mem();
         d.write(DEVICE_FEATURES_SEL, &0u32.to_le_bytes(), &m);
-        assert_ne!(rd(&d, DEVICE_FEATURES) & (1 << GPU_F_EDID), 0, "EDID offered");
+        assert_ne!(
+            rd(&d, DEVICE_FEATURES) & (1 << GPU_F_EDID),
+            0,
+            "EDID offered"
+        );
         d.write(DEVICE_FEATURES_SEL, &1u32.to_le_bytes(), &m);
         assert_eq!(rd(&d, DEVICE_FEATURES), 1, "VIRTIO_F_VERSION_1");
     }
 
     fn run_cmd(d: &mut VirtioGpuMmio, m: &GuestMemoryMmap, cmd: &[u8]) -> Vec<u8> {
-        let desc = 0x1000u64; let avail = 0x2000u64; let used = 0x3000u64;
-        let cmd_addr = 0x4000u64; let resp_addr = 0x8000u64;
+        let desc = 0x1000u64;
+        let avail = 0x2000u64;
+        let used = 0x3000u64;
+        let cmd_addr = 0x4000u64;
+        let resp_addr = 0x8000u64;
         m.write_slice(cmd, GuestAddress(cmd_addr)).unwrap();
         let wd = |base: u64, a: u64, l: u32, f: u16, n: u16| {
-            let mut b = [0u8;16];
+            let mut b = [0u8; 16];
             b[0..8].copy_from_slice(&a.to_le_bytes());
             b[8..12].copy_from_slice(&l.to_le_bytes());
             b[12..14].copy_from_slice(&f.to_le_bytes());
@@ -619,11 +695,11 @@ mod tests {
             m.write_slice(&b, GuestAddress(base)).unwrap();
         };
         wd(desc, cmd_addr, cmd.len() as u32, VIRTQ_DESC_F_NEXT, 1);
-        wd(desc+16, resp_addr, 0x1000, VIRTQ_DESC_F_WRITE, 0);
+        wd(desc + 16, resp_addr, 0x1000, VIRTQ_DESC_F_WRITE, 0);
         m.write_obj(0u16, GuestAddress(avail)).unwrap();
-        m.write_obj(1u16, GuestAddress(avail+2)).unwrap();
-        m.write_obj(0u16, GuestAddress(avail+4)).unwrap();
-        m.write_obj(0u16, GuestAddress(used+2)).unwrap();
+        m.write_obj(1u16, GuestAddress(avail + 2)).unwrap();
+        m.write_obj(0u16, GuestAddress(avail + 4)).unwrap();
+        m.write_obj(0u16, GuestAddress(used + 2)).unwrap();
         d.write(QUEUE_SEL, &0u32.to_le_bytes(), m);
         d.write(QUEUE_READY, &0u32.to_le_bytes(), m);
         d.write(QUEUE_DESC_LOW, &(desc as u32).to_le_bytes(), m);
@@ -648,10 +724,23 @@ mod tests {
         let mut d = dev();
         let m = mem();
         let r = run_cmd(&mut d, &m, &hdr(CMD_GET_DISPLAY_INFO));
-        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_OK_DISPLAY_INFO);
-        assert_eq!(u32::from_le_bytes(r[24+16..24+20].try_into().unwrap()), 1, "scanout 0 enabled");
-        assert_eq!(u32::from_le_bytes(r[24+8..24+12].try_into().unwrap()), DEFAULT_W);
-        assert_eq!(u32::from_le_bytes(r[24+12..24+16].try_into().unwrap()), DEFAULT_H);
+        assert_eq!(
+            u32::from_le_bytes(r[0..4].try_into().unwrap()),
+            RESP_OK_DISPLAY_INFO
+        );
+        assert_eq!(
+            u32::from_le_bytes(r[24 + 16..24 + 20].try_into().unwrap()),
+            1,
+            "scanout 0 enabled"
+        );
+        assert_eq!(
+            u32::from_le_bytes(r[24 + 8..24 + 12].try_into().unwrap()),
+            DEFAULT_W
+        );
+        assert_eq!(
+            u32::from_le_bytes(r[24 + 12..24 + 16].try_into().unwrap()),
+            DEFAULT_H
+        );
     }
 
     #[test]
@@ -664,7 +753,10 @@ mod tests {
         c.extend_from_slice(&4u32.to_le_bytes());
         c.extend_from_slice(&4u32.to_le_bytes());
         let r = run_cmd(&mut d, &m, &c);
-        assert_eq!(u32::from_le_bytes(r[0..4].try_into().unwrap()), RESP_OK_NODATA);
+        assert_eq!(
+            u32::from_le_bytes(r[0..4].try_into().unwrap()),
+            RESP_OK_NODATA
+        );
 
         let mut a = hdr(CMD_RESOURCE_ATTACH_BACKING);
         a.extend_from_slice(&1u32.to_le_bytes());
@@ -677,20 +769,24 @@ mod tests {
         let pat: Vec<u8> = (0..64u8).collect();
         m.write_slice(&pat, GuestAddress(0x9000)).unwrap();
         let mut t = hdr(CMD_TRANSFER_TO_HOST_2D);
-        t.extend_from_slice(&[0u8;16]);
+        t.extend_from_slice(&[0u8; 16]);
         t.extend_from_slice(&0u64.to_le_bytes());
         t.extend_from_slice(&1u32.to_le_bytes());
         t.extend_from_slice(&0u32.to_le_bytes());
         let _ = run_cmd(&mut d, &m, &t);
 
         let mut s = hdr(CMD_SET_SCANOUT);
-        s.extend_from_slice(&[0u8;16]);
+        s.extend_from_slice(&[0u8; 16]);
         s.extend_from_slice(&0u32.to_le_bytes());
         s.extend_from_slice(&1u32.to_le_bytes());
         let _ = run_cmd(&mut d, &m, &s);
 
         let (fb, w, h) = d.core.snapshot();
         assert_eq!((w, h), (4, 4));
-        assert_eq!(&fb[..16], &pat[..16], "scanout framebuffer == transferred pixels");
+        assert_eq!(
+            &fb[..16],
+            &pat[..16],
+            "scanout framebuffer == transferred pixels"
+        );
     }
 }

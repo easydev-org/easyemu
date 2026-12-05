@@ -160,7 +160,9 @@ impl VirtioNetMmio {
 
     /// Override the NIC MAC (from config). Call before the guest runs; harmless if changed later but the
     /// guest only reads it at probe time.
-    pub fn set_mac(&mut self, mac: [u8; 6]) { self.mac = mac; }
+    pub fn set_mac(&mut self, mac: [u8; 6]) {
+        self.mac = mac;
+    }
 
     /// Attach a real TAP backend. TX frames are written to `tap`; a background reader thread (spawned
     /// by the caller with `spawn_tap_reader`) delivers received frames into `rx_inbox`. `mac` overrides
@@ -210,7 +212,8 @@ impl VirtioNetMmio {
                 if self.driver_features_sel == 0 {
                     self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
                 } else {
-                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
+                    self.driver_features =
+                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
                 }
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
@@ -219,12 +222,30 @@ impl VirtioNetMmio {
             QUEUE_READY => {
                 self.queues[q].set_ready(val != 0);
             }
-            QUEUE_DESC_LOW => { let d = &mut self.queues[q].desc; *d = (*d & !0xffff_ffff) | val as u64; }
-            QUEUE_DESC_HIGH => { let d = &mut self.queues[q].desc; *d = (*d & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DRIVER_LOW => { let a = &mut self.queues[q].avail; *a = (*a & !0xffff_ffff) | val as u64; }
-            QUEUE_DRIVER_HIGH => { let a = &mut self.queues[q].avail; *a = (*a & 0xffff_ffff) | ((val as u64) << 32); }
-            QUEUE_DEVICE_LOW => { let u = &mut self.queues[q].used; *u = (*u & !0xffff_ffff) | val as u64; }
-            QUEUE_DEVICE_HIGH => { let u = &mut self.queues[q].used; *u = (*u & 0xffff_ffff) | ((val as u64) << 32); }
+            QUEUE_DESC_LOW => {
+                let d = &mut self.queues[q].desc;
+                *d = (*d & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DESC_HIGH => {
+                let d = &mut self.queues[q].desc;
+                *d = (*d & 0xffff_ffff) | ((val as u64) << 32);
+            }
+            QUEUE_DRIVER_LOW => {
+                let a = &mut self.queues[q].avail;
+                *a = (*a & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DRIVER_HIGH => {
+                let a = &mut self.queues[q].avail;
+                *a = (*a & 0xffff_ffff) | ((val as u64) << 32);
+            }
+            QUEUE_DEVICE_LOW => {
+                let u = &mut self.queues[q].used;
+                *u = (*u & !0xffff_ffff) | val as u64;
+            }
+            QUEUE_DEVICE_HIGH => {
+                let u = &mut self.queues[q].used;
+                *u = (*u & 0xffff_ffff) | ((val as u64) << 32);
+            }
             QUEUE_NOTIFY => {
                 // queue 1 = transmit: consume frames from the TX ring and loop them back to RX.
                 if self.queue_sel == 1 {
@@ -268,8 +289,10 @@ impl VirtioNetMmio {
                     // LOOPBACK (slirp-like): the in-process responder parses raw frames and never needs
                     // real checksums, and the guest with no real link benefits from the same features
                     // qemu's user-mode net advertises.
-                    base | (1u32 << NET_F_CSUM) | (1u32 << NET_F_HOST_TSO4)
-                        | (1u32 << NET_F_HOST_TSO6) | (1u32 << NET_F_HOST_ECN)
+                    base | (1u32 << NET_F_CSUM)
+                        | (1u32 << NET_F_HOST_TSO4)
+                        | (1u32 << NET_F_HOST_TSO6)
+                        | (1u32 << NET_F_HOST_ECN)
                 }
             }
             1 => 1, // VIRTIO_F_VERSION_1
@@ -309,10 +332,20 @@ impl VirtioNetMmio {
                 }
             }
             if !frame.is_empty() {
-                crate::metrics::global().net_tx_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                crate::metrics::global()
+                    .net_tx_frames
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if tracing::enabled!(tracing::Level::DEBUG) {
-                    let et = if frame.len() >= 14 { u16::from_be_bytes([frame[12], frame[13]]) } else { 0 };
-                    tracing::debug!(len = frame.len(), ethertype = format!("{:#x}", et), "NET TX frame");
+                    let et = if frame.len() >= 14 {
+                        u16::from_be_bytes([frame[12], frame[13]])
+                    } else {
+                        0
+                    };
+                    tracing::debug!(
+                        len = frame.len(),
+                        ethertype = format!("{:#x}", et),
+                        "NET TX frame"
+                    );
                 }
                 if let Some(tap) = self.tap.as_ref() {
                     // REAL TAP: the host bridge is the wire. Send the frame out; the reader thread
@@ -349,25 +382,35 @@ impl VirtioNetMmio {
     /// is dropped (no NAT/forwarding).
     fn respond(&mut self, frame: &[u8]) -> Option<Vec<u8>> {
         // Need Ethernet(14) + IPv4(20) minimum for both ARP and DHCP.
-        if frame.len() < 14 { return None; }
+        if frame.len() < 14 {
+            return None;
+        }
         let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
         match ethertype {
-            0x0806 => self.arp_reply(frame),          // ARP
-            0x0800 => self.ipv4_reply(frame),         // IPv4 (DHCP)
+            0x0806 => self.arp_reply(frame),  // ARP
+            0x0800 => self.ipv4_reply(frame), // IPv4 (DHCP)
             _ => None,
         }
     }
 
     /// Answer ARP requests for the gateway/DNS addresses (and any address in 10.0.2.0/24) with our MAC.
     fn arp_reply(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        if frame.len() < 42 { return None; } // Ethernet(14)+ARP(28)
-        // ARP packet starts at Ethernet offset 14. Within it: htype(0..2), ptype(2..4), hlen(4),
-        // plen(5), opcode(6..8), SHA(8..14), SPA(14..18), THA(18..24), TPA(24..28).
+        if frame.len() < 42 {
+            return None;
+        } // Ethernet(14)+ARP(28)
+          // ARP packet starts at Ethernet offset 14. Within it: htype(0..2), ptype(2..4), hlen(4),
+          // plen(5), opcode(6..8), SHA(8..14), SPA(14..18), THA(18..24), TPA(24..28).
         let arp = &frame[14..];
-        if u16::from_be_bytes([arp[0], arp[1]]) != 0x0001 { return None; } // htype Ethernet
-        if u16::from_be_bytes([arp[2], arp[3]]) != 0x0800 { return None; } // ptype IPv4
-        if arp[6] != 0 || arp[7] != 1 { return None; } // opcode 1 = request
-        let sha = &arp[8..14];        // sender hardware (guest MAC)
+        if u16::from_be_bytes([arp[0], arp[1]]) != 0x0001 {
+            return None;
+        } // htype Ethernet
+        if u16::from_be_bytes([arp[2], arp[3]]) != 0x0800 {
+            return None;
+        } // ptype IPv4
+        if arp[6] != 0 || arp[7] != 1 {
+            return None;
+        } // opcode 1 = request
+        let sha = &arp[8..14]; // sender hardware (guest MAC)
         let spa = [arp[14], arp[15], arp[16], arp[17]]; // sender protocol (guest's configured IP)
         let tpa = [arp[24], arp[25], arp[26], arp[27]]; // target protocol (who it's asking about)
         if tracing::enabled!(tracing::Level::DEBUG) {
@@ -378,46 +421,71 @@ impl VirtioNetMmio {
             );
         }
         // Reply for any 10.0.2.x address the guest asks about (gateway, dns, etc).
-        if tpa[0..3] != NET_GUEST_IP[0..3] { return None; }
+        if tpa[0..3] != NET_GUEST_IP[0..3] {
+            return None;
+        }
         let mut r = vec![0u8; 42];
-        r[0..6].copy_from_slice(sha);          // dst = requester MAC
-        r[6..12].copy_from_slice(&self.mac);   // src = our MAC
-        r[12] = 0x08; r[13] = 0x06;            // ARP
-        r[14..16].copy_from_slice(&1u16.to_be_bytes());      // htype Ethernet
+        r[0..6].copy_from_slice(sha); // dst = requester MAC
+        r[6..12].copy_from_slice(&self.mac); // src = our MAC
+        r[12] = 0x08;
+        r[13] = 0x06; // ARP
+        r[14..16].copy_from_slice(&1u16.to_be_bytes()); // htype Ethernet
         r[16..18].copy_from_slice(&0x0800u16.to_be_bytes()); // ptype IPv4
-        r[18] = 6; r[19] = 4;                  // hlen, plen
-        r[20..22].copy_from_slice(&2u16.to_be_bytes());      // opcode 2 = reply
-        r[22..28].copy_from_slice(&self.mac);  // SHA = our MAC
-        r[28..32].copy_from_slice(&tpa);       // SPA = the address asked about
-        r[32..38].copy_from_slice(sha);        // THA = requester MAC
-        r[38..42].copy_from_slice(&spa);       // TPA = requester IP
+        r[18] = 6;
+        r[19] = 4; // hlen, plen
+        r[20..22].copy_from_slice(&2u16.to_be_bytes()); // opcode 2 = reply
+        r[22..28].copy_from_slice(&self.mac); // SHA = our MAC
+        r[28..32].copy_from_slice(&tpa); // SPA = the address asked about
+        r[32..38].copy_from_slice(sha); // THA = requester MAC
+        r[38..42].copy_from_slice(&spa); // TPA = requester IP
         Some(r)
     }
 
     /// Answer DHCP DISCOVER/REQUEST with OFFER/ACK, granting 10.0.2.15/24 + gateway + DNS (slirp-like).
     fn ipv4_reply(&self, frame: &[u8]) -> Option<Vec<u8>> {
-        if frame.len() < 14 + 20 + 8 + 240 { return None; } // eth+ip+udp+dhcp
+        if frame.len() < 14 + 20 + 8 + 240 {
+            return None;
+        } // eth+ip+udp+dhcp
         let ip = &frame[14..];
-        if ip[9] != 17 { return None; } // UDP
+        if ip[9] != 17 {
+            return None;
+        } // UDP
         let ihl = ((ip[0] & 0x0f) as usize) * 4;
-        if frame.len() < 14 + ihl + 8 + 240 { return None; }
+        if frame.len() < 14 + ihl + 8 + 240 {
+            return None;
+        }
         let udp = &frame[14 + ihl..];
         let dport = u16::from_be_bytes([udp[2], udp[3]]);
-        if dport != 67 { return None; } // DHCP server port
+        if dport != 67 {
+            return None;
+        } // DHCP server port
         let dhcp = &frame[14 + ihl + 8..];
-        if dhcp.len() < 240 { return None; }
+        if dhcp.len() < 240 {
+            return None;
+        }
         // BOOTP: op=1 request, xid at 4..8, chaddr at 28..34, magic cookie at 236..240.
-        if dhcp[0] != 1 { return None; }
-        if dhcp[236..240] != [0x63, 0x82, 0x53, 0x63] { return None; }
+        if dhcp[0] != 1 {
+            return None;
+        }
+        if dhcp[236..240] != [0x63, 0x82, 0x53, 0x63] {
+            return None;
+        }
         // Parse DHCP message type option (53) from options (starting at 240).
         let mut msg_type = 0u8;
         let mut i = 240;
         while i < dhcp.len() {
             let opt = dhcp[i];
-            if opt == 255 { break; }
-            if opt == 0 { i += 1; continue; }
+            if opt == 255 {
+                break;
+            }
+            if opt == 0 {
+                i += 1;
+                continue;
+            }
             let l = dhcp.get(i + 1).copied().unwrap_or(0) as usize;
-            if opt == 53 && l >= 1 { msg_type = dhcp.get(i + 2).copied().unwrap_or(0); }
+            if opt == 53 && l >= 1 {
+                msg_type = dhcp.get(i + 2).copied().unwrap_or(0);
+            }
             i += 2 + l;
         }
         let reply_type = match msg_type {
@@ -434,27 +502,41 @@ impl VirtioNetMmio {
         let chaddr = &req[28..34];
         f[0..6].copy_from_slice(chaddr);
         f[6..12].copy_from_slice(&self.mac);
-        f[12] = 0x08; f[13] = 0x00;
+        f[12] = 0x08;
+        f[13] = 0x00;
         // BOOTP/DHCP payload (240 bytes fixed + options).
         let mut dhcp = vec![0u8; 240];
         dhcp[0] = 2; // BOOTREPLY
         dhcp[1] = 1; // Ethernet
-        dhcp[2] = 6; dhcp[3] = 0;
+        dhcp[2] = 6;
+        dhcp[3] = 0;
         dhcp[4..8].copy_from_slice(xid);
         dhcp[10..12].copy_from_slice(&0x8000u16.to_be_bytes()); // broadcast flag
         dhcp[16..20].copy_from_slice(&NET_GUEST_IP); // yiaddr
         dhcp[20..24].copy_from_slice(&NET_GATEWAY_IP); // siaddr
         dhcp[28..34].copy_from_slice(chaddr); // chaddr
         dhcp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]); // magic cookie
-        // Options.
-        dhcp.push(53); dhcp.push(1); dhcp.push(msg_type);           // message type
-        dhcp.push(54); dhcp.push(4); dhcp.extend_from_slice(&NET_GATEWAY_IP); // server id
-        dhcp.push(51); dhcp.push(4); dhcp.extend_from_slice(&86400u32.to_be_bytes()); // lease time
-        dhcp.push(1); dhcp.push(4); dhcp.extend_from_slice(&NET_NETMASK);  // subnet mask
-        dhcp.push(3); dhcp.push(4); dhcp.extend_from_slice(&NET_GATEWAY_IP); // router
-        dhcp.push(6); dhcp.push(4); dhcp.extend_from_slice(&NET_DNS_IP);   // dns
+                                                                   // Options.
+        dhcp.push(53);
+        dhcp.push(1);
+        dhcp.push(msg_type); // message type
+        dhcp.push(54);
+        dhcp.push(4);
+        dhcp.extend_from_slice(&NET_GATEWAY_IP); // server id
+        dhcp.push(51);
+        dhcp.push(4);
+        dhcp.extend_from_slice(&86400u32.to_be_bytes()); // lease time
+        dhcp.push(1);
+        dhcp.push(4);
+        dhcp.extend_from_slice(&NET_NETMASK); // subnet mask
+        dhcp.push(3);
+        dhcp.push(4);
+        dhcp.extend_from_slice(&NET_GATEWAY_IP); // router
+        dhcp.push(6);
+        dhcp.push(4);
+        dhcp.extend_from_slice(&NET_DNS_IP); // dns
         dhcp.push(255); // end
-        // UDP header.
+                        // UDP header.
         let udp_len = 8 + dhcp.len();
         let mut udp = vec![0u8; 8];
         udp[0..2].copy_from_slice(&67u16.to_be_bytes()); // src port
@@ -479,7 +561,9 @@ impl VirtioNetMmio {
 
     /// Receive queue: hand queued frames to the guest buffers.
     fn process_rx(&mut self, mem: &GuestMemoryMmap) {
-        if self.queues[0].num == 0 || self.rx_pending.is_empty() { return; }
+        if self.queues[0].num == 0 || self.rx_pending.is_empty() {
+            return;
+        }
         let mut ring = std::mem::take(&mut self.queues[0]);
         // Serve AT MOST as many buffers as there are frames. Using the unbounded `drain` here consumed
         // every guest-posted RX buffer (up to 256) even when only a couple of frames existed, and then
@@ -487,8 +571,12 @@ impl VirtioNetMmio {
         // stalled after the first few packets. `drain_limited` leaves the surplus buffers in the ring.
         let limit = self.rx_pending.len();
         let _ = ring.drain_limited(mem, limit, |_head, chain| {
-            let Some(frame) = self.rx_pending.pop_front() else { return None; };
-            crate::metrics::global().net_rx_frames.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(frame) = self.rx_pending.pop_front() else {
+                return None;
+            };
+            crate::metrics::global()
+                .net_rx_frames
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             // Write the virtio-net header (all zero for a plain frame) then the frame into the
             // writable descriptors.
             let mut hdr = [0u8; NET_HDR_LEN];
@@ -497,7 +585,9 @@ impl VirtioNetMmio {
             // First writable descriptor gets header+frame.
             let mut placed_hdr = false;
             for d in chain {
-                if !d.write_only() { continue; }
+                if !d.write_only() {
+                    continue;
+                }
                 let mut off = 0usize;
                 if !placed_hdr {
                     let hl = NET_HDR_LEN.min(d.len as usize);
@@ -512,7 +602,9 @@ impl VirtioNetMmio {
                     let _ = mem.write_slice(&frame[..n], GuestAddress(d.addr + off as u64));
                     written += n as u32;
                 }
-                if written >= NET_HDR_LEN as u32 + frame.len() as u32 { break; }
+                if written >= NET_HDR_LEN as u32 + frame.len() as u32 {
+                    break;
+                }
             }
             Some(written)
         });
@@ -530,7 +622,9 @@ impl VirtioNetMmio {
         };
         let frames: Vec<Vec<u8>> = {
             let mut q = inbox.lock().unwrap();
-            if q.is_empty() { return false; }
+            if q.is_empty() {
+                return false;
+            }
             q.drain(..).collect()
         };
         for f in frames {
@@ -553,9 +647,17 @@ mod tests {
     use super::*;
     use vm_memory::{GuestAddress, GuestMemoryMmap};
 
-    fn dev() -> VirtioNetMmio { VirtioNetMmio::new(13) }
-    fn mem() -> GuestMemoryMmap { GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap() }
-    fn rd(d: &VirtioNetMmio, off: u64) -> u32 { let mut b=[0u8;4]; d.read(off,&mut b); u32::from_le_bytes(b) }
+    fn dev() -> VirtioNetMmio {
+        VirtioNetMmio::new(13)
+    }
+    fn mem() -> GuestMemoryMmap {
+        GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10_0000)]).unwrap()
+    }
+    fn rd(d: &VirtioNetMmio, off: u64) -> u32 {
+        let mut b = [0u8; 4];
+        d.read(off, &mut b);
+        u32::from_le_bytes(b)
+    }
 
     #[test]
     fn probe_critical_registers() {
@@ -606,10 +708,12 @@ mod tests {
         let mut f = vec![0u8; 14];
         f[0..6].copy_from_slice(&[0xff; 6]); // bcast dst
         f[6..12].copy_from_slice(&guest_mac);
-        f[12] = 0x08; f[13] = 0x00;
+        f[12] = 0x08;
+        f[13] = 0x00;
         // IPv4 (UDP) - contents largely ignored by responder except proto/ihl.
         let mut ip = vec![0u8; 20];
-        ip[0] = 0x45; ip[9] = 17;
+        ip[0] = 0x45;
+        ip[9] = 17;
         f.extend_from_slice(&ip);
         let mut udp = vec![0u8; 8];
         udp[0..2].copy_from_slice(&68u16.to_be_bytes()); // src 68
@@ -620,7 +724,9 @@ mod tests {
         dhcp[4..8].copy_from_slice(&0xdeadbeefu32.to_be_bytes()); // xid
         dhcp[28..34].copy_from_slice(&guest_mac); // chaddr
         dhcp[236..240].copy_from_slice(&[0x63, 0x82, 0x53, 0x63]);
-        dhcp.push(53); dhcp.push(1); dhcp.push(1); // DISCOVER
+        dhcp.push(53);
+        dhcp.push(1);
+        dhcp.push(1); // DISCOVER
         dhcp.push(255);
         f.extend_from_slice(&dhcp);
 
@@ -642,16 +748,20 @@ mod tests {
         let mut f = vec![0u8; 42];
         f[0..6].copy_from_slice(&[0xff; 6]);
         f[6..12].copy_from_slice(&guest_mac);
-        f[12] = 0x08; f[13] = 0x06;
+        f[12] = 0x08;
+        f[13] = 0x06;
         // ARP: htype=1, ptype=0x0800, hlen=6, plen=4, op=1, SHA, SPA=10.0.2.15, THA=0, TPA=10.0.2.2
         f[14..16].copy_from_slice(&1u16.to_be_bytes());
         f[16..18].copy_from_slice(&0x0800u16.to_be_bytes());
-        f[18] = 6; f[19] = 4;
+        f[18] = 6;
+        f[19] = 4;
         f[20..22].copy_from_slice(&1u16.to_be_bytes());
         f[22..28].copy_from_slice(&guest_mac);
         f[28..32].copy_from_slice(&NET_GUEST_IP);
         f[38..42].copy_from_slice(&NET_GATEWAY_IP);
-        let reply = d.respond(&f).expect("ARP request for gateway must be answered");
+        let reply = d
+            .respond(&f)
+            .expect("ARP request for gateway must be answered");
         // Reply: opcode=2, SHA=our MAC, SPA=gateway 10.0.2.2, TPA=sender 10.0.2.15.
         assert_eq!(u16::from_be_bytes([reply[20], reply[21]]), 2, "ARP reply");
         assert_eq!(&reply[6..12], &MAC, "src MAC is ours");
@@ -667,10 +777,15 @@ mod tests {
         let mem = mem();
         let mut d = dev();
         d.attach_tap(super::super::tap::Tap::dummy_for_test()); // sets rx_inbox
-        // program RX queue 0: num 8, addr table, one avail buffer
-        const DESC: u64 = 0x2000; const AVAIL: u64 = 0x3000; const USED: u64 = 0x4000; const BUF: u64 = 0x5000;
+                                                                // program RX queue 0: num 8, addr table, one avail buffer
+        const DESC: u64 = 0x2000;
+        const AVAIL: u64 = 0x3000;
+        const USED: u64 = 0x4000;
+        const BUF: u64 = 0x5000;
         d.queues[0].set_num(8);
-        d.queues[0].desc = DESC; d.queues[0].avail = AVAIL; d.queues[0].used = USED;
+        d.queues[0].desc = DESC;
+        d.queues[0].avail = AVAIL;
+        d.queues[0].used = USED;
         d.queues[0].set_ready(true);
         let buflen: u32 = 12 + 60;
         let mut desc = [0u8; 16];
@@ -679,12 +794,20 @@ mod tests {
         desc[12..14].copy_from_slice(&0x2u16.to_le_bytes()); // WRITE
         mem.write_slice(&desc, GuestAddress(DESC)).unwrap();
         // avail idx = 1, ring[0]=head 0 ; used idx = 0
-        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(AVAIL + 2u64)).unwrap();
-        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(AVAIL + 4)).unwrap();
-        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2)).unwrap();
+        mem.write_slice(&1u16.to_le_bytes(), GuestAddress(AVAIL + 2u64))
+            .unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(AVAIL + 4))
+            .unwrap();
+        mem.write_slice(&0u16.to_le_bytes(), GuestAddress(USED + 2))
+            .unwrap();
         // push a frame into the inbox
         let frame = vec![0xABu8; 60];
-        d.rx_inbox.as_ref().unwrap().lock().unwrap().push_back(frame.clone());
+        d.rx_inbox
+            .as_ref()
+            .unwrap()
+            .lock()
+            .unwrap()
+            .push_back(frame.clone());
         assert!(d.pump_tap_rx(&mem), "pump should report a delivered frame");
         // verify header (12 zero bytes) + frame in the guest buffer
         let mut got = vec![0u8; buflen as usize + 4];

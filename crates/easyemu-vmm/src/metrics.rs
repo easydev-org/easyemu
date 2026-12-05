@@ -77,20 +77,70 @@ impl Metrics {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
         let mut s = String::with_capacity(1024);
         let mut metric = |name: &str, help: &str, val: u64| {
-            s.push_str(&format!("# HELP {name} {help}\n# TYPE {name} counter\n{name} {val}\n"));
+            s.push_str(&format!(
+                "# HELP {name} {help}\n# TYPE {name} counter\n{name} {val}\n"
+            ));
         };
-        metric("easyemu_vcpu_exits_total", "Total vCPU exits (KVM_RUN returns)", g(&self.vcpu_exits));
-        metric("easyemu_vcpu_exit_io_in_total", "vCPU exits: PIO in", g(&self.exit_io_in));
-        metric("easyemu_vcpu_exit_io_out_total", "vCPU exits: PIO out", g(&self.exit_io_out));
-        metric("easyemu_vcpu_exit_mmio_read_total", "vCPU exits: MMIO read", g(&self.exit_mmio_read));
-        metric("easyemu_vcpu_exit_mmio_write_total", "vCPU exits: MMIO write", g(&self.exit_mmio_write));
-        metric("easyemu_vcpu_exit_hlt_total", "vCPU exits: HLT", g(&self.exit_hlt));
-        metric("easyemu_vcpu_exit_shutdown_total", "vCPU exits: shutdown/triple-fault", g(&self.exit_shutdown));
-        metric("easyemu_io_errors_total", "Device IO errors (logged, not fatal)", g(&self.io_errors));
-        metric("easyemu_serial_tx_bytes_total", "Serial bytes written by the guest", g(&self.serial_tx_bytes));
-        metric("easyemu_net_rx_frames_total", "Frames delivered to the guest RX queue", g(&self.net_rx_frames));
-        metric("easyemu_net_tx_frames_total", "Frames the guest transmitted", g(&self.net_tx_frames));
-        metric("easyemu_blk_requests_total", "virtio-blk requests served", g(&self.blk_requests));
+        metric(
+            "easyemu_vcpu_exits_total",
+            "Total vCPU exits (KVM_RUN returns)",
+            g(&self.vcpu_exits),
+        );
+        metric(
+            "easyemu_vcpu_exit_io_in_total",
+            "vCPU exits: PIO in",
+            g(&self.exit_io_in),
+        );
+        metric(
+            "easyemu_vcpu_exit_io_out_total",
+            "vCPU exits: PIO out",
+            g(&self.exit_io_out),
+        );
+        metric(
+            "easyemu_vcpu_exit_mmio_read_total",
+            "vCPU exits: MMIO read",
+            g(&self.exit_mmio_read),
+        );
+        metric(
+            "easyemu_vcpu_exit_mmio_write_total",
+            "vCPU exits: MMIO write",
+            g(&self.exit_mmio_write),
+        );
+        metric(
+            "easyemu_vcpu_exit_hlt_total",
+            "vCPU exits: HLT",
+            g(&self.exit_hlt),
+        );
+        metric(
+            "easyemu_vcpu_exit_shutdown_total",
+            "vCPU exits: shutdown/triple-fault",
+            g(&self.exit_shutdown),
+        );
+        metric(
+            "easyemu_io_errors_total",
+            "Device IO errors (logged, not fatal)",
+            g(&self.io_errors),
+        );
+        metric(
+            "easyemu_serial_tx_bytes_total",
+            "Serial bytes written by the guest",
+            g(&self.serial_tx_bytes),
+        );
+        metric(
+            "easyemu_net_rx_frames_total",
+            "Frames delivered to the guest RX queue",
+            g(&self.net_rx_frames),
+        );
+        metric(
+            "easyemu_net_tx_frames_total",
+            "Frames the guest transmitted",
+            g(&self.net_tx_frames),
+        );
+        metric(
+            "easyemu_blk_requests_total",
+            "virtio-blk requests served",
+            g(&self.blk_requests),
+        );
         // vcpu_run_ns is a gauge-like accumulated duration, not a counter.
         s.push_str(&format!(
             "# HELP easyemu_vcpu_run_nanoseconds Accumulated time vCPUs spent in KVM_RUN\n# TYPE easyemu_vcpu_run_nanoseconds counter\neasyemu_vcpu_run_nanoseconds {}\n",
@@ -114,10 +164,23 @@ impl Metrics {
     /// Reset all counters (tests).
     #[cfg(test)]
     pub fn reset(&self) {
-        for a in [&self.vcpu_exits, &self.exit_io_in, &self.exit_io_out, &self.exit_mmio_read,
-                  &self.exit_mmio_write, &self.exit_hlt, &self.exit_shutdown, &self.exit_intr,
-                  &self.exit_other, &self.io_errors, &self.vcpu_run_ns, &self.serial_tx_bytes,
-                  &self.net_rx_frames, &self.net_tx_frames, &self.blk_requests] {
+        for a in [
+            &self.vcpu_exits,
+            &self.exit_io_in,
+            &self.exit_io_out,
+            &self.exit_mmio_read,
+            &self.exit_mmio_write,
+            &self.exit_hlt,
+            &self.exit_shutdown,
+            &self.exit_intr,
+            &self.exit_other,
+            &self.io_errors,
+            &self.vcpu_run_ns,
+            &self.serial_tx_bytes,
+            &self.net_rx_frames,
+            &self.net_tx_frames,
+            &self.blk_requests,
+        ] {
             a.store(0, Ordering::Relaxed);
         }
     }

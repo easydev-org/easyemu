@@ -25,11 +25,11 @@ use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
-use easyemu_vmm::virtio_gpu::SharedFb;
-use easyemu_vmm::guest_agent::AgentClient;
-use easyemu_vmm::agent_reverse::{AgentListener, AgentSession};
-use easyemu_vmm::virtio_input::InputEvent;
 use easyemu_config::{MachineConfig, MachineKind};
+use easyemu_vmm::agent_reverse::{AgentListener, AgentSession};
+use easyemu_vmm::guest_agent::AgentClient;
+use easyemu_vmm::virtio_gpu::SharedFb;
+use easyemu_vmm::virtio_input::InputEvent;
 
 /// Shared control handles for one running VM. Cheap to clone into the HTTP threads.
 pub struct VmControl {
@@ -70,12 +70,21 @@ pub fn set_agent_listener(l: Option<Arc<AgentListener>>) {
     *AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = l;
 }
 fn agent_listener() -> Option<Arc<AgentListener>> {
-    AGENT_LISTENER.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    AGENT_LISTENER
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
 }
 
-fn set_current(c: Arc<VmControl>) { *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c); }
-fn current() -> Option<Arc<VmControl>> { CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone() }
-fn clear_current() { *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None; }
+fn set_current(c: Arc<VmControl>) {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = Some(c);
+}
+fn current() -> Option<Arc<VmControl>> {
+    CURRENT.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+fn clear_current() {
+    *CURRENT.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 impl Daemon {
     /// Start the control HTTP server on `listen`, driving `control`. Returns once the listener is bound;
@@ -83,7 +92,9 @@ impl Daemon {
     pub fn serve(listen: &str, control: Option<Arc<VmControl>>) -> std::io::Result<Daemon> {
         let listener = TcpListener::bind(listen)?;
         let addr = listener.local_addr()?;
-        if let Some(c) = &control { set_current(c.clone()); }
+        if let Some(c) = &control {
+            set_current(c.clone());
+        }
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 match stream {
@@ -108,8 +119,11 @@ impl Daemon {
 pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
     let mut vm = match config.machine {
         MachineKind::Pc => {
-            if config.kernel.is_some() { easyemu_vmm::MicroVm::create_pc_kernel(config)? }
-            else { easyemu_vmm::MicroVm::create_pc(config)? }
+            if config.kernel.is_some() {
+                easyemu_vmm::MicroVm::create_pc_kernel(config)?
+            } else {
+                easyemu_vmm::MicroVm::create_pc(config)?
+            }
         }
         MachineKind::Microvm => easyemu_vmm::MicroVm::create(config)?,
     };
@@ -125,7 +139,11 @@ pub fn spawn_vm(config: &MachineConfig) -> anyhow::Result<Arc<VmControl>> {
         running: running.clone(),
         started: std::time::SystemTime::now(),
         vnc: vnc.clone(),
-        ram: if ram_host != 0 { Some((ram_host, ram_len)) } else { None },
+        ram: if ram_host != 0 {
+            Some((ram_host, ram_len))
+        } else {
+            None
+        },
         agent: agent_listener(),
     });
     if let Some(disp) = &config.display {
@@ -154,12 +172,21 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     let mut buf = [0u8; 4096];
     loop {
         let n = s.read(&mut buf)?;
-        if n == 0 { return Ok(()); }
+        if n == 0 {
+            return Ok(());
+        }
         head.extend_from_slice(&buf[..n]);
-        if head.windows(4).any(|w| w == b"\r\n\r\n") { break; }
-        if head.len() > 1 << 20 { return respond(&mut s, 431, "text/plain", b"head too large"); }
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if head.len() > 1 << 20 {
+            return respond(&mut s, 431, "text/plain", b"head too large");
+        }
     }
-    let split = head.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(head.len());
+    let split = head
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .unwrap_or(head.len());
     let head_str = String::from_utf8_lossy(&head[..split]).to_string();
     let mut lines = head_str.split("\r\n");
     let req_line = lines.next().unwrap_or("");
@@ -169,7 +196,8 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     let path = target.split('?').next().unwrap_or("");
 
     // Body (Content-Length only; the daemon API uses small JSON bodies).
-    let clen = head_str.to_ascii_lowercase()
+    let clen = head_str
+        .to_ascii_lowercase()
         .split("content-length:")
         .nth(1)
         .and_then(|rest| rest.split("\r\n").next())
@@ -178,7 +206,9 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     let mut body = head[split + 4..].to_vec();
     while body.len() < clen {
         let n = s.read(&mut buf)?;
-        if n == 0 { break; }
+        if n == 0 {
+            break;
+        }
         body.extend_from_slice(&buf[..n]);
     }
     let body: &[u8] = &body[..body.len().min(clen)];
@@ -187,7 +217,10 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
     match (method, path) {
         ("GET", "/healthz") => respond(&mut s, 200, "text/plain", b"ok\n"),
         ("GET", "/api/state") | ("GET", "/api/status") => {
-            let st = match current() { Some(c) => state_json(&c), None => state_absent() };
+            let st = match current() {
+                Some(c) => state_json(&c),
+                None => state_absent(),
+            };
             respond(&mut s, 200, "application/json", st.as_bytes())
         }
         ("GET", "/api/screen.png") | ("GET", "/screen.png") => {
@@ -199,8 +232,14 @@ fn handle_conn(mut s: TcpStream) -> std::io::Result<()> {
         ("POST", "/api/command") | ("POST", "/api/state") => {
             let req = match serde_json::from_slice::<serde_json::Value>(body) {
                 Ok(v) => v,
-                Err(e) => return respond(&mut s, 400, "application/json",
-                    format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}").as_bytes()),
+                Err(e) => {
+                    return respond(
+                        &mut s,
+                        400,
+                        "application/json",
+                        format!("{{\"ok\":false,\"error\":\"bad json: {e}\"}}").as_bytes(),
+                    )
+                }
             };
             let resp = dispatch(current(), &req);
             respond(&mut s, 200, "application/json", resp.as_bytes())
@@ -231,11 +270,30 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
             let a = args[i];
             let next = args.get(i + 1).copied();
             match a {
-                "-kernel" => { kernel = next.map(|s| s.to_string()); i += 1; }
-                "-initrd" | "-initrd-file" => { initrd = next.map(|s| s.to_string()); i += 1; }
-                "-append" => { cmdline = next.map(|s| s.to_string()); i += 1; }
-                "-m" => { if let Some(v) = next { mem = v.trim_end_matches('M').trim_end_matches('m').parse().ok(); } i += 1; }
-                "-smp" => { if let Some(v) = next { vcpus = v.split(',').next().and_then(|n| n.parse().ok()).or(vcpus); } i += 1; }
+                "-kernel" => {
+                    kernel = next.map(|s| s.to_string());
+                    i += 1;
+                }
+                "-initrd" | "-initrd-file" => {
+                    initrd = next.map(|s| s.to_string());
+                    i += 1;
+                }
+                "-append" => {
+                    cmdline = next.map(|s| s.to_string());
+                    i += 1;
+                }
+                "-m" => {
+                    if let Some(v) = next {
+                        mem = v.trim_end_matches('M').trim_end_matches('m').parse().ok();
+                    }
+                    i += 1;
+                }
+                "-smp" => {
+                    if let Some(v) = next {
+                        vcpus = v.split(',').next().and_then(|n| n.parse().ok()).or(vcpus);
+                    }
+                    i += 1;
+                }
                 d if d.starts_with("-drive") || d == "-hda" => {
                     // -drive file=PATH,...  or -hda PATH
                     let spec = next.unwrap_or("").to_string();
@@ -244,7 +302,9 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
                     } else if d == "-hda" && !spec.is_empty() {
                         disk = Some(spec);
                     }
-                    if next.is_some() { i += 1; }
+                    if next.is_some() {
+                        i += 1;
+                    }
                 }
                 _ => {}
             }
@@ -255,8 +315,12 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     let mut toml = String::new();
     toml.push_str("machine = \"microvm\"\n");
     toml.push_str(&format!("kernel = {}\n", json_str(&kernel)));
-    if let Some(i) = &initrd { toml.push_str(&format!("initrd = {}\n", json_str(i))); }
-    if let Some(c) = &cmdline { toml.push_str(&format!("cmdline = {}\n", json_str(c))); }
+    if let Some(i) = &initrd {
+        toml.push_str(&format!("initrd = {}\n", json_str(i)));
+    }
+    if let Some(c) = &cmdline {
+        toml.push_str(&format!("cmdline = {}\n", json_str(c)));
+    }
     toml.push_str(&format!("memory_mib = {}\n", mem.unwrap_or(1024)));
     toml.push_str(&format!("vcpus = {}\n", vcpus.unwrap_or(1)));
     let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easyemu-daemon".into());
@@ -268,7 +332,10 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
         toml.push_str("acpi = false\nmptable = true\n");
     }
     if let Some(d) = &disk {
-        toml.push_str(&format!("[[disks]]\npath = {}\noverlay = true\n", json_str(d)));
+        toml.push_str(&format!(
+            "[[disks]]\npath = {}\noverlay = true\n",
+            json_str(d)
+        ));
     }
     if let Some(vnc) = s("vnc") {
         toml.push_str(&format!("[display]\nvnc = {}\n", json_str(&vnc)));
@@ -297,14 +364,19 @@ fn launch_vm(req: &serde_json::Value) -> String {
     if current().is_some() {
         easyemu_vmm::request_vm_stop();
         for _ in 0..50 {
-            if current().is_none_or(|c| !c.running.load(Ordering::SeqCst)) { break; }
+            if current().is_none_or(|c| !c.running.load(Ordering::SeqCst)) {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         clear_current();
     }
     easyemu_vmm::install_signal_handlers();
     match spawn_vm(&config) {
-        Ok(ctl) => { set_current(ctl); ok(",\"launched\":true") }
+        Ok(ctl) => {
+            set_current(ctl);
+            ok(",\"launched\":true")
+        }
         Err(e) => err(&format!("launch: {e:#}")),
     }
 }
@@ -315,7 +387,9 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
     let err = |m: &str| format!("{{\"ok\":false,\"error\":{}}}", json_str(m));
     // `launch` builds/replaces the VM slot, so it does NOT need a current VM. Handle it before the
     // "needs a VM" guard below.
-    if cmd == "launch" { return launch_vm(req); }
+    if cmd == "launch" {
+        return launch_vm(req);
+    }
     // The `agent` channel is a property of the DAEMON, not the guest: the listener is bound by
     // `serve --agent-listen` and the guest dials out to it. So `agent` works even when no VM slot is
     // populated (not_started) — dispatch it here before the "needs a VM" guard.
@@ -324,10 +398,26 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
     }
     // Commands that need a live VM. `ping`, `state`, `launch` work without one; everything else reports
     // "not started" if no VM is present, which is the state right after `serve` with no --config / launch.
-    let needs_vm = matches!(cmd,
-        "stop" | "shutdown" | "destroy" | "screenshot" | "key" | "type" | "click" | "double"
-        | "move" | "pause" | "resume" | "snapshot" | "restore" | "hotplug" | "add_disk"
-        | "hotunplug" | "remove_disk");
+    let needs_vm = matches!(
+        cmd,
+        "stop"
+            | "shutdown"
+            | "destroy"
+            | "screenshot"
+            | "key"
+            | "type"
+            | "click"
+            | "double"
+            | "move"
+            | "pause"
+            | "resume"
+            | "snapshot"
+            | "restore"
+            | "hotplug"
+            | "add_disk"
+            | "hotunplug"
+            | "remove_disk"
+    );
     if needs_vm && ctl_opt.is_none() {
         return err("no VM running (not started); POST launch first");
     }
@@ -342,7 +432,10 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
     };
     let ctl = &ctl_owned;
     match cmd {
-        "ping" => format!("{{\"ok\":true,\"pong\":true,\"state\":{}}}", state_json(ctl)),
+        "ping" => format!(
+            "{{\"ok\":true,\"pong\":true,\"state\":{}}}",
+            state_json(ctl)
+        ),
         "state" | "status" => format!("{{\"ok\":true,\"state\":{}}}", state_json(ctl)),
         "stop" | "shutdown" | "destroy" => {
             easyemu_vmm::request_vm_stop();
@@ -382,7 +475,10 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             ok("")
         }
         "click" | "double" => {
-            let (x, y) = match (req.get("x").and_then(|v| v.as_i64()), req.get("y").and_then(|v| v.as_i64())) {
+            let (x, y) = match (
+                req.get("x").and_then(|v| v.as_i64()),
+                req.get("y").and_then(|v| v.as_i64()),
+            ) {
                 (Some(x), Some(y)) => (x, y),
                 _ => return err("click needs x and y"),
             };
@@ -391,7 +487,10 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             ok("")
         }
         "move" => {
-            let (x, y) = match (req.get("x").and_then(|v| v.as_i64()), req.get("y").and_then(|v| v.as_i64())) {
+            let (x, y) = match (
+                req.get("x").and_then(|v| v.as_i64()),
+                req.get("y").and_then(|v| v.as_i64()),
+            ) {
                 (Some(x), Some(y)) => (x, y),
                 _ => return err("move needs x and y"),
             };
@@ -400,14 +499,18 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
         }
         "hotplug" | "add_disk" => {
             let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("");
-            if path.is_empty() { return err("hotplug needs path"); }
+            if path.is_empty() {
+                return err("hotplug needs path");
+            }
             easyemu_vmm::request_hotplug(path);
             // Guest-side rescan: Linux's virtio-mmio is not a hotplug bus, so the pre-declared slot-6
             // ACPI node (LNRO0005) starts with no driver and must be (re)bound after the device appears.
             // virtio-mmio binds devices in ACPI order, so the unbound node is the one without a driver —
             // we bind whichever LNRO node has no driver. This needs the guest agent reachable; if a
             // `guest` IP is given (or the daemon has one), do it and report the resulting device.
-            let guest = req.get("guest").and_then(|v| v.as_str())
+            let guest = req
+                .get("guest")
+                .and_then(|v| v.as_str())
                 .map(|s| s.to_string())
                 .or_else(|| ctl.agent_addr.clone());
             if let Some(g) = guest {
@@ -418,10 +521,20 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                               if [ ! -e $d/driver ]; then echo $(basename $d) > /sys/bus/platform/drivers/virtio-mmio/bind; fi; \
                               done; sleep 1; grep vdb /proc/partitions || true";
                     match c.exec_sh(sh, 30) {
-                        Ok(r) => return ok(&format!(",\"hotplug\":{},\"guest_rescan\":{}",
-                            json_str(path), json_str(r.stdout.trim()))),
-                        Err(e) => return ok(&format!(",\"hotplug\":{},\"rescan_error\":{}",
-                            json_str(path), json_str(&e.to_string()))),
+                        Ok(r) => {
+                            return ok(&format!(
+                                ",\"hotplug\":{},\"guest_rescan\":{}",
+                                json_str(path),
+                                json_str(r.stdout.trim())
+                            ))
+                        }
+                        Err(e) => {
+                            return ok(&format!(
+                                ",\"hotplug\":{},\"rescan_error\":{}",
+                                json_str(path),
+                                json_str(&e.to_string())
+                            ))
+                        }
                     }
                 }
             }
@@ -431,11 +544,22 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
             easyemu_vmm::request_hotplug("");
             ok(",\"hotunplug\":true")
         }
-        "pause" => { easyemu_vmm::pause_vm(); ok("") }
-        "resume" => { easyemu_vmm::resume_vm(); ok("") }
+        "pause" => {
+            easyemu_vmm::pause_vm();
+            ok("")
+        }
+        "resume" => {
+            easyemu_vmm::resume_vm();
+            ok("")
+        }
         "restore" => {
-            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/easyemu.snap");
-            let Some((host, len)) = ctl.ram.clone() else { return err("no RAM region to restore"); };
+            let path = req
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/tmp/easyemu.snap");
+            let Some((host, len)) = ctl.ram.clone() else {
+                return err("no RAM region to restore");
+            };
             easyemu_vmm::pause_vm();
             easyemu_vmm::snapshot::request_load(path, (host, len));
             let mut waited = 0;
@@ -447,14 +571,22 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                         Err(e) => err(&format!("restore: {e}")),
                     };
                 }
-                if waited >= 10000 { easyemu_vmm::resume_vm(); return err("restore timed out"); }
+                if waited >= 10000 {
+                    easyemu_vmm::resume_vm();
+                    return err("restore timed out");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 waited += 10;
             }
         }
         "snapshot" => {
-            let path = req.get("path").and_then(|v| v.as_str()).unwrap_or("/tmp/easyemu.snap");
-            let Some((host, len)) = ctl.ram.clone() else { return err("no RAM region to snapshot"); };
+            let path = req
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("/tmp/easyemu.snap");
+            let Some((host, len)) = ctl.ram.clone() else {
+                return err("no RAM region to snapshot");
+            };
             // Pause so the run loop leaves KVM_RUN; it then services request_save on its own thread
             // (which owns the vcpu). Poll for the result, then resume.
             easyemu_vmm::pause_vm();
@@ -468,7 +600,10 @@ fn dispatch(ctl_opt: Option<Arc<VmControl>>, req: &serde_json::Value) -> String 
                         Err(e) => err(&format!("snapshot: {e}")),
                     };
                 }
-                if waited >= 10000 { easyemu_vmm::resume_vm(); return err("snapshot timed out"); }
+                if waited >= 10000 {
+                    easyemu_vmm::resume_vm();
+                    return err("snapshot timed out");
+                }
                 std::thread::sleep(std::time::Duration::from_millis(10));
                 waited += 10;
             }
@@ -491,7 +626,11 @@ fn state_absent() -> String {
 fn state_json(ctl: &Arc<VmControl>) -> String {
     let running = ctl.running.load(Ordering::SeqCst);
     let status = if running { "running" } else { "finished" };
-    let started = ctl.started.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let started = ctl
+        .started
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
     let uptime = now_secs().saturating_sub(started);
     let mut fields = vec![
         format!("\"status\":\"{status}\""),
@@ -510,7 +649,10 @@ fn state_json(ctl: &Arc<VmControl>) -> String {
 
 fn fb_dims(ctl: &Arc<VmControl>) -> (u32, u32) {
     match &ctl.fb {
-        Some(fb) => { let f = fb.lock().unwrap_or_else(|e| e.into_inner()); (f.width, f.height) }
+        Some(fb) => {
+            let f = fb.lock().unwrap_or_else(|e| e.into_inner());
+            (f.width, f.height)
+        }
         None => (0, 0),
     }
 }
@@ -518,8 +660,13 @@ fn fb_dims(ctl: &Arc<VmControl>) -> (u32, u32) {
 /// Encode the current framebuffer (BGRA) as a PNG. None if no display.
 fn screenshot_png(ctl: &Arc<VmControl>) -> Option<Vec<u8>> {
     let fb = ctl.fb.as_ref()?;
-    let (px, w, h) = { let f = fb.lock().unwrap_or_else(|e| e.into_inner()); (f.pixels.clone(), f.width, f.height) };
-    if w == 0 || h == 0 { return None; }
+    let (px, w, h) = {
+        let f = fb.lock().unwrap_or_else(|e| e.into_inner());
+        (f.pixels.clone(), f.width, f.height)
+    };
+    if w == 0 || h == 0 {
+        return None;
+    }
     Some(encode_png_rgb(&px, w, h))
 }
 
@@ -539,15 +686,22 @@ fn key_to_keysym(spec: &str) -> Option<Vec<(u16, bool)>> {
             "super" | "meta" | "win" => Some(125),
             _ => None,
         };
-        if let Some(mc) = m { mods.push(mc); }
-        else { key = token_to_keycode(&p); }
+        if let Some(mc) = m {
+            mods.push(mc);
+        } else {
+            key = token_to_keycode(&p);
+        }
     }
     let kc = key?;
     let mut out: Vec<(u16, bool)> = Vec::new();
-    for mc in &mods { out.push((*mc, true)); }
+    for mc in &mods {
+        out.push((*mc, true));
+    }
     out.push((kc, true));
     out.push((kc, false));
-    for mc in mods.iter().rev() { out.push((*mc, false)); }
+    for mc in mods.iter().rev() {
+        out.push((*mc, false));
+    }
     Some(out)
 }
 
@@ -555,7 +709,35 @@ fn key_to_keysym(spec: &str) -> Option<Vec<(u16, bool)>> {
 fn token_to_keycode(tok: &str) -> Option<u16> {
     let one = |c: char| -> Option<u16> {
         match c {
-            'a'..='z' => Some(match c { 'a'=>30,'b'=>48,'c'=>46,'d'=>32,'e'=>18,'f'=>33,'g'=>34,'h'=>35,'i'=>23,'j'=>36,'k'=>37,'l'=>38,'m'=>50,'n'=>49,'o'=>24,'p'=>25,'q'=>16,'r'=>19,'s'=>31,'t'=>20,'u'=>22,'v'=>47,'w'=>17,'x'=>45,'y'=>21,'z'=>44, _=>return None }),
+            'a'..='z' => Some(match c {
+                'a' => 30,
+                'b' => 48,
+                'c' => 46,
+                'd' => 32,
+                'e' => 18,
+                'f' => 33,
+                'g' => 34,
+                'h' => 35,
+                'i' => 23,
+                'j' => 36,
+                'k' => 37,
+                'l' => 38,
+                'm' => 50,
+                'n' => 49,
+                'o' => 24,
+                'p' => 25,
+                'q' => 16,
+                'r' => 19,
+                's' => 31,
+                't' => 20,
+                'u' => 22,
+                'v' => 47,
+                'w' => 17,
+                'x' => 45,
+                'y' => 21,
+                'z' => 44,
+                _ => return None,
+            }),
             '1'..='9' => Some(2 + (c as u16 - '1' as u16)),
             '0' => Some(11),
             ' ' => Some(57),
@@ -569,8 +751,14 @@ fn token_to_keycode(tok: &str) -> Option<u16> {
         "space" => Some(57),
         "backspace" | "bs" => Some(14),
         "del" | "delete" => Some(111),
-        "up" => Some(103), "down" => Some(108), "left" => Some(105), "right" => Some(106),
-        "home" => Some(102), "end" => Some(107), "pageup" | "pgup" => Some(104), "pagedown" | "pgdn" => Some(109),
+        "up" => Some(103),
+        "down" => Some(108),
+        "left" => Some(105),
+        "right" => Some(106),
+        "home" => Some(102),
+        "end" => Some(107),
+        "pageup" | "pgup" => Some(104),
+        "pagedown" | "pgdn" => Some(109),
         _ if tok.chars().count() == 1 => one(tok.chars().next().unwrap()),
         _ => None,
     }
@@ -586,10 +774,14 @@ fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
             (token_to_keycode(&ch.to_string()), false)
         };
         let Some(code) = code else { continue };
-        if shift { q.push_back(InputEvent::key(42, true)); }
+        if shift {
+            q.push_back(InputEvent::key(42, true));
+        }
         q.push_back(InputEvent::key(code, true));
         q.push_back(InputEvent::key(code, false));
-        if shift { q.push_back(InputEvent::key(42, false)); }
+        if shift {
+            q.push_back(InputEvent::key(42, false));
+        }
         q.push_back(InputEvent::syn());
     }
 }
@@ -597,7 +789,8 @@ fn type_text(ctl: &Arc<VmControl>, text: &str, _gap_ms: u64) {
 fn click(ctl: &Arc<VmControl>, x: i64, y: i64, times: usize) {
     let (w, h) = fb_dims(ctl);
     let mut q = ctl.input.lock().unwrap_or_else(|e| e.into_inner());
-    let ax = scale(x, w); let ay = scale(y, h);
+    let ax = scale(x, w);
+    let ay = scale(y, h);
     for _ in 0..times {
         q.push_back(InputEvent::abs(0x00, ax));
         q.push_back(InputEvent::abs(0x01, ay));
@@ -635,9 +828,12 @@ fn scale(v: i64, dim: u32) -> u32 {
 /// the BODY in `agent_body` (JSON string) or `body` (JSON string or value → serialized), the timeout
 /// in `timeout_sec`. Returns (path, body, timeout_secs).
 fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
-    let path = req.get("text").and_then(|v| v.as_str())
+    let path = req
+        .get("text")
+        .and_then(|v| v.as_str())
         .or_else(|| req.get("agent_path").and_then(|v| v.as_str()))
-        .unwrap_or("").to_string();
+        .unwrap_or("")
+        .to_string();
     let body = if let Some(s) = req.get("agent_body").and_then(|v| v.as_str()) {
         s.to_string()
     } else {
@@ -647,7 +843,10 @@ fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
             _ => String::new(),
         }
     };
-    let timeout = req.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(120);
+    let timeout = req
+        .get("timeout_sec")
+        .and_then(|v| v.as_u64())
+        .unwrap_or(120);
     (path, body, timeout)
 }
 
@@ -666,7 +865,9 @@ fn agent_cmd_standalone(req: &serde_json::Value) -> String {
     }
 }
 
-fn err_json(m: &str) -> String { format!("{{\"ok\":false,\"error\":{}}}", json_str(m)) }
+fn err_json(m: &str) -> String {
+    format!("{{\"ok\":false,\"error\":{}}}", json_str(m))
+}
 
 /// Map the easyvm `/api` agent path onto a protocol-v2 op over the reverse session. Returns
 /// `(output, status)` where `status` is the exec exit code (or 200 for non-exec ops), matching how
@@ -677,7 +878,11 @@ fn agent_reverse_dispatch(
     body: &str,
     timeout_secs: u64,
 ) -> Result<(String, i32), String> {
-    let path = if path.starts_with('/') { path.to_string() } else { format!("/{path}") };
+    let path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
     let t = std::time::Duration::from_secs(timeout_secs.max(1));
     match path.as_str() {
         "/healthz" => { sess.ping().map_err(|e| e.to_string())?; Ok((r#"{"ok":true}"#.to_string(), 200)) }
@@ -704,11 +909,21 @@ fn agent_reverse_dispatch(
 
 /// Parse an `/exec` body: `{"sh":"..."}` or `{"argv":["prog",...]}` (exactly one).
 fn parse_exec_body(body: &str) -> Result<(String, Vec<String>), String> {
-    let v: serde_json::Value = serde_json::from_str(body)
-        .map_err(|e| format!("the /exec body is not JSON: {e}"))?;
-    let sh = v.get("sh").and_then(|s| s.as_str()).unwrap_or("").to_string();
-    let argv: Vec<String> = v.get("argv").and_then(|a| a.as_array())
-        .map(|a| a.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
+    let v: serde_json::Value =
+        serde_json::from_str(body).map_err(|e| format!("the /exec body is not JSON: {e}"))?;
+    let sh = v
+        .get("sh")
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .to_string();
+    let argv: Vec<String> = v
+        .get("argv")
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                .collect()
+        })
         .unwrap_or_default();
     if sh.is_empty() && argv.is_empty() {
         return Err("`/exec` needs `sh` or `argv`".into());
@@ -725,8 +940,14 @@ fn encode_png_rgb(bgra: &[u8], w: u32, h: u32) -> Vec<u8> {
         raw.push(0u8); // filter: none
         for x in 0..w as usize {
             let o = (y * w as usize + x) * 4;
-            let (b, g, r) = if o + 2 < bgra.len() { (bgra[o], bgra[o+1], bgra[o+2]) } else { (0, 0, 0) };
-            raw.push(r); raw.push(g); raw.push(b);
+            let (b, g, r) = if o + 2 < bgra.len() {
+                (bgra[o], bgra[o + 1], bgra[o + 2])
+            } else {
+                (0, 0, 0)
+            };
+            raw.push(r);
+            raw.push(g);
+            raw.push(b);
         }
     }
     let idat = zlib_store(&raw);
@@ -770,11 +991,16 @@ fn zlib_store(data: &[u8]) -> Vec<u8> {
 
 fn adler32(data: &[u8]) -> u32 {
     let (mut a, mut b) = (1u32, 0u32);
-    for &x in data { a = (a + x as u32) % 65521; b = (b + a) % 65521; }
+    for &x in data {
+        a = (a + x as u32) % 65521;
+        b = (b + a) % 65521;
+    }
     (b << 16) | a
 }
 
-fn crc32(data: &[u8]) -> u32 { crc32_update(0xffff_ffff, data) }
+fn crc32(data: &[u8]) -> u32 {
+    crc32_update(0xffff_ffff, data)
+}
 fn crc32_update(crc: u32, data: &[u8]) -> u32 {
     let mut c = crc;
     for &byte in data {
@@ -809,25 +1035,46 @@ fn json_str(s: &str) -> String {
 }
 
 fn now_secs() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
 }
 
 fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut o = String::with_capacity((data.len() + 2) / 3 * 4);
     for chunk in data.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
         let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
         o.push(T[((n >> 18) & 63) as usize] as char);
         o.push(T[((n >> 12) & 63) as usize] as char);
-        o.push(if chunk.len() > 1 { T[((n >> 6) & 63) as usize] as char } else { '=' });
-        o.push(if chunk.len() > 2 { T[(n & 63) as usize] as char } else { '=' });
+        o.push(if chunk.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        o.push(if chunk.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
     }
     o
 }
 
 fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
-    let reason = match status { 200=>"OK",400=>"Bad Request",404=>"Not Found",431=>"Request Header Fields Too Large",_=>"OK" };
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        404 => "Not Found",
+        431 => "Request Header Fields Too Large",
+        _ => "OK",
+    };
     let head = format!("HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
     s.write_all(head.as_bytes())?;
     s.write_all(body)?;
@@ -841,7 +1088,10 @@ mod tests {
     fn png_has_signature_and_chunks() {
         let px = vec![0u8; 4 * 4 * 4]; // 4x4 BGRA
         let png = encode_png_rgb(&px, 4, 4);
-        assert_eq!(&png[0..8], &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]);
+        assert_eq!(
+            &png[0..8],
+            &[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]
+        );
         assert!(png.windows(4).any(|w| w == b"IHDR"));
         assert!(png.windows(4).any(|w| w == b"IDAT"));
         assert!(png.windows(4).any(|w| w == b"IEND"));

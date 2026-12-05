@@ -65,12 +65,25 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     while let Some(a) = it.next() {
         match a.as_str() {
             "--config" => config_path = it.next(),
-            "--listen" => listen = it.next().ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?,
+            "--listen" => {
+                listen = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--listen needs a value"))?
+            }
             // Reverse agent listener: bind this (usually the bridge IP, e.g. 172.30.0.1:47590) so the
             // guest's `easyvm-agent -connect` can dial OUT to us. Optional; without it the `agent`
             // command falls back to the forward HTTP client.
-            "--agent-listen" => agent_listen = Some(it.next().ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?),
-            "--agent-token" => agent_token = it.next().ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?,
+            "--agent-listen" => {
+                agent_listen = Some(
+                    it.next()
+                        .ok_or_else(|| anyhow::anyhow!("--agent-listen needs a value"))?,
+                )
+            }
+            "--agent-token" => {
+                agent_token = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--agent-token needs a value"))?
+            }
             other => anyhow::bail!("unknown flag {other:?}"),
         }
     }
@@ -95,14 +108,17 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
             Some(c)
         }
         None => {
-            tracing::info!("serve: no --config; starting with no VM (state=not_started; use POST launch)");
+            tracing::info!(
+                "serve: no --config; starting with no VM (state=not_started; use POST launch)"
+            );
             None
         }
     };
     easyemu_vmm::install_signal_handlers();
     if let Some(config) = &config {
         if config.machine != easyemu_config::MachineKind::Microvm
-            && config.machine != easyemu_config::MachineKind::Pc {
+            && config.machine != easyemu_config::MachineKind::Pc
+        {
             anyhow::bail!("unsupported machine");
         }
     }
@@ -114,7 +130,9 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // control handles (shared with the daemon).
     let control = match &config {
         Some(c) => {
-            if !easyemu_vmm::kvm_available() { anyhow::bail!("KVM is not available (/dev/kvm missing)"); }
+            if !easyemu_vmm::kvm_available() {
+                anyhow::bail!("KVM is not available (/dev/kvm missing)");
+            }
             let mut ctl = daemon::spawn_vm(c)?;
             // Share the reverse listener with the VM's control so the `agent` command can use it.
             if let Some(l) = &agent_listener {
@@ -127,7 +145,11 @@ fn serve(args: Vec<String>) -> anyhow::Result<()> {
     // The daemon-wide listener, so a VM started later by `launch` also gets the agent channel.
     daemon::set_agent_listener(agent_listener.clone());
     // Periodic metrics snapshot for a log-scraping supervisor.
-    if let Some(secs) = config.as_ref().and_then(|c| c.metrics_interval_secs).filter(|s| *s > 0) {
+    if let Some(secs) = config
+        .as_ref()
+        .and_then(|c| c.metrics_interval_secs)
+        .filter(|s| *s > 0)
+    {
         std::thread::spawn(move || loop {
             std::thread::sleep(std::time::Duration::from_secs(secs));
             tracing::info!(status = %easyemu_vmm::metrics::global().render_status().trim_end(), "metrics");
@@ -167,22 +189,48 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
     let mut it = args.into_iter();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--host" => host = it.next().ok_or_else(|| anyhow::anyhow!("--host needs a value"))?,
-            "--port" => port = it.next().ok_or_else(|| anyhow::anyhow!("--port needs a value"))?.parse()?,
-            "--token" => token = it.next().ok_or_else(|| anyhow::anyhow!("--token needs a value"))?,
-            other => { rest.push(other.to_string()); rest.extend(it); break; }
+            "--host" => {
+                host = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--host needs a value"))?
+            }
+            "--port" => {
+                port = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--port needs a value"))?
+                    .parse()?
+            }
+            "--token" => {
+                token = it
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("--token needs a value"))?
+            }
+            other => {
+                rest.push(other.to_string());
+                rest.extend(it);
+                break;
+            }
         }
     }
-    if host.is_empty() { anyhow::bail!("--host <guest-ip> is required"); }
+    if host.is_empty() {
+        anyhow::bail!("--host <guest-ip> is required");
+    }
     let sub = rest.first().map(|s| s.as_str()).unwrap_or("");
     let mut client = AgentClient::new(&host, port)?;
-    if !token.is_empty() { client = client.with_token(token); }
+    if !token.is_empty() {
+        client = client.with_token(token);
+    }
     match sub {
         "health" => {
             let wait = rest.get(1).and_then(|s| s.parse().ok()).unwrap_or(30u64);
-            client.wait_ready(Duration::from_secs(wait)).map_err(|e| anyhow::anyhow!("{e}"))?;
+            client
+                .wait_ready(Duration::from_secs(wait))
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             match client.health() {
-                Ok(h) => println!("agent at {host} reachable: root={} version={}", h.root, h.version),
+                Ok(h) => println!(
+                    "agent at {host} reachable: root={} version={}",
+                    h.root, h.version
+                ),
                 Err(_) => println!("agent at {host} reachable"),
             }
             Ok(0)
@@ -191,32 +239,52 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
             // after "exec": either "--sh <line>" or "--" argv...
             let mut i = 1;
             let (code, out, err) = if rest.get(i).map(|s| s.as_str()) == Some("--sh") {
-                let sh = rest.get(i + 1).ok_or_else(|| anyhow::anyhow!("--sh needs a line"))?;
-                let r = client.exec_sh(sh, 3600).map_err(|e| anyhow::anyhow!("{e}"))?;
+                let sh = rest
+                    .get(i + 1)
+                    .ok_or_else(|| anyhow::anyhow!("--sh needs a line"))?;
+                let r = client
+                    .exec_sh(sh, 3600)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 (r.code, r.stdout, r.stderr)
             } else {
-                if rest.get(i).map(|s| s.as_str()) == Some("--") { i += 1; }
+                if rest.get(i).map(|s| s.as_str()) == Some("--") {
+                    i += 1;
+                }
                 let argv: Vec<&str> = rest[i..].iter().map(|s| s.as_str()).collect();
-                if argv.is_empty() { anyhow::bail!("exec needs a command (or --sh <line>)"); }
-                let r = client.exec_argv(&argv, 3600).map_err(|e| anyhow::anyhow!("{e}"))?;
+                if argv.is_empty() {
+                    anyhow::bail!("exec needs a command (or --sh <line>)");
+                }
+                let r = client
+                    .exec_argv(&argv, 3600)
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
                 (r.code, r.stdout, r.stderr)
             };
             print!("{out}");
-            if !err.is_empty() { eprint!("{err}"); }
+            if !err.is_empty() {
+                eprint!("{err}");
+            }
             Ok(code)
         }
         "get" => {
-            let path = rest.get(1).ok_or_else(|| anyhow::anyhow!("get needs a guest path"))?;
+            let path = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("get needs a guest path"))?;
             let data = client.read_file(path).map_err(|e| anyhow::anyhow!("{e}"))?;
             use std::io::Write;
             std::io::stdout().write_all(&data)?;
             Ok(0)
         }
         "put" => {
-            let gpath = rest.get(1).ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
-            let lpath = rest.get(2).ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
+            let gpath = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
+            let lpath = rest
+                .get(2)
+                .ok_or_else(|| anyhow::anyhow!("put needs <guest-path> <local-file>"))?;
             let data = std::fs::read(lpath)?;
-            client.write_file(gpath, &data).map_err(|e| anyhow::anyhow!("{e}"))?;
+            client
+                .write_file(gpath, &data)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             eprintln!("wrote {} bytes to {gpath}", data.len());
             Ok(0)
         }
@@ -224,14 +292,24 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
             let path = rest.get(1).map(|s| s.as_str()).unwrap_or("/");
             let entries = client.list_dir(path).map_err(|e| anyhow::anyhow!("{e}"))?;
             for e in entries {
-                let kind = if e.is_dir { "d" } else if e.symlink { "l" } else { "-" };
+                let kind = if e.is_dir {
+                    "d"
+                } else if e.symlink {
+                    "l"
+                } else {
+                    "-"
+                };
                 println!("{kind} {:>12}  {}", e.size, e.name);
             }
             Ok(0)
         }
         "rm" => {
-            let path = rest.get(1).ok_or_else(|| anyhow::anyhow!("rm needs a guest path"))?;
-            client.delete_file(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+            let path = rest
+                .get(1)
+                .ok_or_else(|| anyhow::anyhow!("rm needs a guest path"))?;
+            client
+                .delete_file(path)
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
             Ok(0)
         }
         "shutdown" => {
@@ -239,7 +317,9 @@ fn agent(args: Vec<String>) -> anyhow::Result<i32> {
             eprintln!("agent at {host}: shutdown requested");
             Ok(0)
         }
-        other => anyhow::bail!("unknown agent subcommand {other:?} (exec|get|put|ls|rm|shutdown|health)"),
+        other => {
+            anyhow::bail!("unknown agent subcommand {other:?} (exec|get|put|ls|rm|shutdown|health)")
+        }
     }
 }
 
@@ -284,17 +364,24 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
         }
         easyemu_config::MachineKind::Microvm => easyemu_vmm::MicroVm::create(&config)?,
     };
-    tracing::info!("guest created; running until it halts (serial -> {:?})", config.serial_log);
+    tracing::info!(
+        "guest created; running until it halts (serial -> {:?})",
+        config.serial_log
+    );
     if no_boot {
         // Hold the fully-built VMM idle without running the vCPU, so its own memory footprint can be
         // measured with the guest RAM still untouched (lazy mmap). Sleeps forever.
         tracing::info!("--no-boot: VM built, vCPU not started; idling for footprint measurement");
-        loop { std::thread::sleep(std::time::Duration::from_secs(3600)); }
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(3600));
+        }
     }
     if let Some(disp) = &config.display {
         match vm.display_fb() {
             Some(fb) => match easyemu_vmm::vnc::spawn_with_input(&disp.vnc, fb, vm.input_queue()) {
-                Ok(addr) => tracing::info!(vnc = %addr, "built-in VNC server listening (with input)"),
+                Ok(addr) => {
+                    tracing::info!(vnc = %addr, "built-in VNC server listening (with input)")
+                }
                 Err(e) => tracing::warn!(err = %e, listen = %disp.vnc, "VNC bind failed"),
             },
             None => tracing::warn!("display configured but no virtio-gpu framebuffer is available"),
@@ -311,7 +398,9 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
     // /healthz regardless of the directory), pointed at the work_dir.
     if let Some(m) = &config.metrics {
         match easyemu_vmm::share::spawn(&m.listen, std::path::PathBuf::from(&config.work_dir)) {
-            Ok(addr) => tracing::info!(metrics = %addr, "metrics endpoint listening (/metrics, /status)"),
+            Ok(addr) => {
+                tracing::info!(metrics = %addr, "metrics endpoint listening (/metrics, /status)")
+            }
             Err(e) => tracing::warn!(err = %e, listen = %m.listen, "metrics bind failed"),
         }
     }

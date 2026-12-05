@@ -68,7 +68,8 @@ impl FwCfg {
         // that (until it parses the file directory) it places above our RAM, so the transfer fails and
         // firmware deadloops. Without the DMA bit OVMF uses the classic selector/data ports (0x510/0x511)
         // for every fw_cfg item, which we fully implement - the robust path.
-        f.items.insert(FW_CFG_ID, (FW_CFG_VERSION).to_le_bytes().to_vec());
+        f.items
+            .insert(FW_CFG_ID, (FW_CFG_VERSION).to_le_bytes().to_vec());
         f.items.insert(FW_CFG_NB_CPUS, 1u16.to_le_bytes().to_vec());
         f
     }
@@ -86,7 +87,8 @@ impl FwCfg {
     /// `!enable_graphics` (hw/nvram/fw_cfg.c). We set it when the machine has no display so OVMF's
     /// boot messages are visible on COM1 (matching qemu -nographic).
     pub fn set_nographic(&mut self, nographic: bool) {
-        self.items.insert(0x04, (nographic as u16).to_le_bytes().to_vec());
+        self.items
+            .insert(0x04, (nographic as u16).to_le_bytes().to_vec());
     }
 
     /// Add a plain keyed item (e.g. E820 is exposed as file "etc/e820" via add_file, but the
@@ -99,7 +101,8 @@ impl FwCfg {
     pub fn add_file(&mut self, name: &str, data: Vec<u8>) -> u16 {
         let key = FW_CFG_FILE_FIRST + self.files.len() as u16;
         self.items.insert(key, data);
-        self.files.push((name.to_string(), key, data_len(&self.items, key)));
+        self.files
+            .push((name.to_string(), key, data_len(&self.items, key)));
         key
     }
 
@@ -122,18 +125,33 @@ impl FwCfg {
 
     /// Read the data port (0x511): next byte of the selected item, or 0 past the end.
     pub fn read_data(&mut self) -> u8 {
-        let b = self.items.get(&self.cur_key).and_then(|v| v.get(self.cur_offset)).copied().unwrap_or(0);
+        let b = self
+            .items
+            .get(&self.cur_key)
+            .and_then(|v| v.get(self.cur_offset))
+            .copied()
+            .unwrap_or(0);
         self.cur_offset += 1;
         b
     }
 
-    pub fn cur_key(&self) -> u16 { self.cur_key }
-    pub fn cur_offset(&self) -> usize { self.cur_offset }
-    pub fn write_dma(&mut self, addr: u64) { self.dma_addr = addr; }
-    pub fn read_dma(&self) -> u64 { self.dma_addr }
+    pub fn cur_key(&self) -> u16 {
+        self.cur_key
+    }
+    pub fn cur_offset(&self) -> usize {
+        self.cur_offset
+    }
+    pub fn write_dma(&mut self, addr: u64) {
+        self.dma_addr = addr;
+    }
+    pub fn read_dma(&self) -> u64 {
+        self.dma_addr
+    }
 
     /// Set the high 32 bits of the DMA address register (write to 0x514, 4-byte access).
-    pub fn set_dma_high(&mut self, high: u32) { self.dma_addr = (high as u64) << 32; }
+    pub fn set_dma_high(&mut self, high: u32) {
+        self.dma_addr = (high as u64) << 32;
+    }
 
     /// Set the low 32 bits and return the complete address (write to 0x518 triggers the transfer).
     pub fn set_dma_low(&mut self, low: u32) -> u64 {
@@ -154,25 +172,39 @@ impl FwCfg {
         let mut hdr = [0u8; 16];
         if mem.read_slice(&mut hdr, GuestAddress(dma_addr)).is_err() {
             // Cannot read the descriptor: report ERROR at control.
-            tracing::warn!(dma_addr = format!("{:#x}", dma_addr), "fw_cfg DMA: cannot read descriptor");
+            tracing::warn!(
+                dma_addr = format!("{:#x}", dma_addr),
+                "fw_cfg DMA: cannot read descriptor"
+            );
             let ctl = DMA_CTL_ERROR.to_be_bytes();
             let _ = mem.write_slice(&ctl, GuestAddress(dma_addr));
             return DMA_CTL_ERROR;
         }
         let mut control = u32::from_be_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]);
         let mut length = u32::from_be_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-        let address = u64::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15]]);
+        let address = u64::from_be_bytes([
+            hdr[8], hdr[9], hdr[10], hdr[11], hdr[12], hdr[13], hdr[14], hdr[15],
+        ]);
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(dma_addr = format!("{:#x}", dma_addr), control = format!("{:#x}", control),
-                length, address = format!("{:#x}", address), "fw_cfg DMA DESC");
+            tracing::debug!(
+                dma_addr = format!("{:#x}", dma_addr),
+                control = format!("{:#x}", control),
+                length,
+                address = format!("{:#x}", address),
+                "fw_cfg DMA DESC"
+            );
         }
 
         if control & DMA_CTL_SELECT != 0 {
             self.write_selector((control >> 16) as u16);
         }
         if tracing::enabled!(tracing::Level::DEBUG) {
-            tracing::debug!(key = format!("{:#x}", self.cur_key), len = length,
-                ctl = format!("{:#x}", control), "fw_cfg DMA");
+            tracing::debug!(
+                key = format!("{:#x}", self.cur_key),
+                len = length,
+                ctl = format!("{:#x}", control),
+                "fw_cfg DMA"
+            );
         }
         let is_read = control & DMA_CTL_READ != 0;
         let is_write = control & DMA_CTL_WRITE != 0;
@@ -270,8 +302,13 @@ pub const DMA_SIGNATURE: u64 = 0x5145_4d55_2043_4647; // "QEMU CFG"
 // Keep DMA_* referenced so the constants document the protocol even before the DMA transfer loop is
 // wired into the machine; the classic port interface above is what OVMF's early boot uses.
 #[allow(dead_code)]
-const _DMA_BITS: (u32, u32, u32, u32, u64) =
-    (DMA_CTL_ERROR, DMA_CTL_READ, DMA_CTL_SELECT, DMA_CTL_WRITE, DMA_ADDR_MASK);
+const _DMA_BITS: (u32, u32, u32, u32, u64) = (
+    DMA_CTL_ERROR,
+    DMA_CTL_READ,
+    DMA_CTL_SELECT,
+    DMA_CTL_WRITE,
+    DMA_ADDR_MASK,
+);
 
 #[cfg(test)]
 mod tests {
@@ -292,12 +329,16 @@ mod tests {
         f.write_selector(FW_CFG_FILE_DIR);
         let mut dir = Vec::new();
         // count is u32 big-endian at the start
-        for _ in 0..4 { dir.push(f.read_data_keyed()); }
+        for _ in 0..4 {
+            dir.push(f.read_data_keyed());
+        }
         let count = u32::from_be_bytes([dir[0], dir[1], dir[2], dir[3]]);
         assert_eq!(count, 1, "one file (etc/e820)");
         // first entry: size(be u32) select(be u16) reserved(be u16) name[56]
         let mut ent = Vec::new();
-        for _ in 0..64 { ent.push(f.read_data_keyed()); }
+        for _ in 0..64 {
+            ent.push(f.read_data_keyed());
+        }
         let size = u32::from_be_bytes([ent[0], ent[1], ent[2], ent[3]]);
         assert_eq!(size, 2 * 20, "two 20-byte e820 entries");
         let name = &ent[8..8 + 9];
@@ -312,7 +353,9 @@ mod tests {
         // Find the e820 key via FILE_DIR.
         f.write_selector(FW_CFG_FILE_DIR);
         let mut ent = Vec::new();
-        for _ in 0..(4 + 64) { ent.push(f.read_data_keyed()); }
+        for _ in 0..(4 + 64) {
+            ent.push(f.read_data_keyed());
+        }
         let key = u16::from_be_bytes([ent[4 + 4], ent[4 + 5]]);
         f.write_selector(key);
         let m = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
@@ -340,11 +383,15 @@ mod tests {
         // find the file's key from the dir, then read its bytes
         f.write_selector(FW_CFG_FILE_DIR);
         let mut ent = Vec::new();
-        for _ in 0..(4 + 64) { ent.push(f.read_data_keyed()); }
+        for _ in 0..(4 + 64) {
+            ent.push(f.read_data_keyed());
+        }
         let key = u16::from_be_bytes([ent[4 + 4], ent[4 + 5]]);
         f.write_selector(key);
         let mut e = Vec::new();
-        for _ in 0..20 { e.push(f.read_data()); }
+        for _ in 0..20 {
+            e.push(f.read_data());
+        }
         assert_eq!(u64::from_le_bytes(e[0..8].try_into().unwrap()), 0);
         assert_eq!(u64::from_le_bytes(e[8..16].try_into().unwrap()), 0x9fc00);
         assert_eq!(u32::from_le_bytes(e[16..20].try_into().unwrap()), 1);
@@ -361,13 +408,20 @@ mod dir_dump_test {
         f.add_file("etc/acpi/tables", vec![0u8; 200]);
         f.add_file("etc/acpi/rsdp", vec![0u8; 36]);
         let d = f.file_dir_bytes();
-        eprintln!("DIR len={} count={}", d.len(), u32::from_be_bytes([d[0],d[1],d[2],d[3]]));
+        eprintln!(
+            "DIR len={} count={}",
+            d.len(),
+            u32::from_be_bytes([d[0], d[1], d[2], d[3]])
+        );
         let mut off = 4;
         for i in 0..3 {
-            let size = u32::from_be_bytes([d[off],d[off+1],d[off+2],d[off+3]]);
-            let sel = u16::from_be_bytes([d[off+4],d[off+5]]);
-            let name = &d[off+8..off+64];
-            eprintln!("entry {i}: size={size} sel={sel:#x} name={:?}", String::from_utf8_lossy(name));
+            let size = u32::from_be_bytes([d[off], d[off + 1], d[off + 2], d[off + 3]]);
+            let sel = u16::from_be_bytes([d[off + 4], d[off + 5]]);
+            let name = &d[off + 8..off + 64];
+            eprintln!(
+                "entry {i}: size={size} sel={sel:#x} name={:?}",
+                String::from_utf8_lossy(name)
+            );
             off += 64;
         }
     }

@@ -36,7 +36,12 @@ pub struct AcpiPm {
 
 impl AcpiPm {
     pub fn new() -> Self {
-        AcpiPm { evt_sts: 0, evt_en: 0, cnt: 0, power_off: false }
+        AcpiPm {
+            evt_sts: 0,
+            evt_en: 0,
+            cnt: 0,
+            power_off: false,
+        }
     }
 
     /// True if `port` is in the PM block we model (PM1a_EVT 0x600..0x603, PM1a_CNT 0x604..0x605).
@@ -95,11 +100,17 @@ impl AcpiPm {
 
     /// Set the power-button status (SCI event) - used if a display/power event needs injecting.
     #[allow(dead_code)]
-    pub fn set_power_button(&mut self) { self.evt_sts |= STS_POWER_BUTTON; }
+    pub fn set_power_button(&mut self) {
+        self.evt_sts |= STS_POWER_BUTTON;
+    }
     #[allow(dead_code)]
-    pub fn clear_global_lock(&mut self) { self.evt_sts &= !STS_GLOBAL_LOCK; }
+    pub fn clear_global_lock(&mut self) {
+        self.evt_sts &= !STS_GLOBAL_LOCK;
+    }
     #[allow(dead_code)]
-    pub fn sci_enabled(&self) -> bool { self.cnt & CNT_SCI_EN != 0 }
+    pub fn sci_enabled(&self) -> bool {
+        self.cnt & CNT_SCI_EN != 0
+    }
 
     /// Handle a write to the ACPI SMI command port (0xB2): ACPI_ENABLE sets SCI_EN on PM1_CNT so the
     /// OS's acpi_enable() read-back sees ACPI enabled (qemu models this). ACPI_DISABLE clears it.

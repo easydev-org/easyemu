@@ -17,17 +17,17 @@
 //!   5. RIP = kernel_load + 0x200 (the 64-bit entry point), RSI = 0x7000 (boot_params), RFLAGS.IF=0.
 pub mod acpi;
 pub mod acpi_pm;
-pub mod mptable;
 pub mod ahci;
-pub mod nvme;
 pub mod cmos;
 pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod ged;
 pub mod ioapic;
-pub mod pit_pic;
+pub mod mptable;
+pub mod nvme;
 pub mod pci;
+pub mod pit_pic;
 pub mod smbios;
 pub mod virtio_pci_blk;
 pub mod virtio_pci_gpu;
@@ -35,24 +35,24 @@ pub mod virtio_pci_net;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;
 
+pub mod agent_reverse;
+pub mod bus;
+pub mod disk;
+pub mod guest_agent;
+pub mod metrics;
+pub mod multiboot;
+pub mod share;
+pub mod snapshot;
+pub mod tap;
+pub mod tpm_tis;
 pub mod uart8250;
-pub mod virtio_ring;
-pub mod virtio_input;
+pub mod virtio_balloon;
 pub mod virtio_blk;
 pub mod virtio_gpu;
-pub mod vnc;
+pub mod virtio_input;
 pub mod virtio_net;
-pub mod tap;
-pub mod bus;
-pub mod multiboot;
-pub mod snapshot;
-pub mod disk;
-pub mod metrics;
-pub mod virtio_balloon;
-pub mod tpm_tis;
-pub mod share;
-pub mod guest_agent;
-pub mod agent_reverse;
+pub mod virtio_ring;
+pub mod vnc;
 
 use std::io::Write;
 use std::sync::Arc;
@@ -62,8 +62,8 @@ use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use easyemu_config::{MachineConfig, MachineKind};
 use virtio_blk::VirtioBlkMmio;
-use virtio_net::VirtioNetMmio;
 use virtio_gpu::VirtioGpuMmio;
+use virtio_net::VirtioNetMmio;
 
 // Linux boot protocol memory layout (the addresses Cloud Hypervisor and Firecracker use).
 const KERNEL_LOAD_ADDR: u64 = 0x10_0000; // 1 MiB
@@ -81,9 +81,9 @@ const BOOT_STACK_POINTER: u64 = 0x8FF0;
 // include/hw/xen/start_info.h and qemu's pvh_main.c. Nothing is loaded at physical 0, so these low
 // addresses are free: we place the start_info, its memmap table and the kernel command line below
 // 1 MiB (where the CPU's first fetch and the 16-bit->32-bit path can reach them).
-const PVH_START_INFO_ADDR: u64 = 0x6000;   // hvm_start_info struct
-const PVH_MEMMAP_ADDR: u64 = 0x7000;       // hvm_memmap_table_entry array
-const PVH_CMDLINE_ADDR: u64 = 0x2_0000;    // zero-terminated command line (same slot as bzImage's)
+const PVH_START_INFO_ADDR: u64 = 0x6000; // hvm_start_info struct
+const PVH_MEMMAP_ADDR: u64 = 0x7000; // hvm_memmap_table_entry array
+const PVH_CMDLINE_ADDR: u64 = 0x2_0000; // zero-terminated command line (same slot as bzImage's)
 const XEN_HVM_START_MAGIC_VALUE: u32 = 0x336e_c578;
 const E820_RAM: u32 = 1;
 const E820_RESERVED: u32 = 2;
@@ -141,12 +141,13 @@ const X86_CR4_PAE: u64 = 1 << 5;
 const EFER_LME: u64 = 1 << 8;
 const EFER_LMA: u64 = 1 << 10;
 
-
 #[derive(Debug, thiserror::Error)]
 pub enum VmmError {
     #[error("KVM is not available: {0}")]
     Kvm(String),
-    #[error("only the microvm machine boots via the Linux boot protocol; {0:?} is a UEFI/pc machine")]
+    #[error(
+        "only the microvm machine boots via the Linux boot protocol; {0:?} is a UEFI/pc machine"
+    )]
     NotMicrovm(MachineKind),
     #[error("kernel load failed: {0}")]
     Load(String),
@@ -172,74 +173,18 @@ static BSP_ENTERED_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// Result of servicing one vCPU exit.
 #[derive(PartialEq, Eq, Clone, Copy)]
-enum ExitAction { Continue, Stop }
+enum ExitAction {
+    Continue,
+    Stop,
+}
 
 fn now_millis() -> u64 {
-    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
-/// = AP -> BSP IO FORWARDING ==================================================================
-///
-/// The BSP thread owns ALL device state (`self`), so only it can correctly service an MMIO/PIO
-/// access. An AP that hits an IO exit must NOT answer from a fake stub (returning 0/0xff rejected the
-/// guest's virtio-blk with "Wrong magic 0x0" and broke root mount). Instead the AP enqueues the access,
-/// kicks the BSP out of KVM_RUN, and blocks until the BSP has performed it against the real device.
-/// This keeps every device single-threaded (no data races, no hot-path locks) while giving the AP the
-/// SAME device view as the BSP — the essential property Cloud Hypervisor gets from a shared Bus.
-struct IoReq {
-    mmio: bool,
-    write: bool,
-    addr: u64,
-    data: Vec<u8>,
-    /// Result: (bytes out, stop-flag), filled by the servicer.
-    result: std::sync::Arc<std::sync::Mutex<Option<(Vec<u8>, bool)>>>,
-}
-static IO_QUEUE: std::sync::Mutex<Vec<IoReq>> = std::sync::Mutex::new(Vec::new());
-
-/// BSP loop: drain AP IO requests and service them via `service` (real device on `&mut self`).
-fn drain_ap_io<F: FnMut(bool, bool, u64, &mut [u8]) -> bool>(mut service: F) -> bool {
-    let mut stop_any = false;
-    loop {
-        let req = match IO_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).pop() {
-            Some(r) => r,
-            None => break,
-        };
-        let mut data = req.data;
-        let stop = service(req.mmio, req.write, req.addr, &mut data);
-        if stop { stop_any = true; }
-        *req.result.lock().unwrap_or_else(|e| e.into_inner()) = Some((data, stop));
-    }
-    stop_any
-}
-
-/// AP thread: forward one IO access to the BSP and block for the result. Returns (data, stop).
-fn forward_io_to_bsp(mmio: bool, write: bool, addr: u64, data: &[u8]) -> (Vec<u8>, bool) {
-    let result = std::sync::Arc::new(std::sync::Mutex::new(None));
-    IO_QUEUE.lock().unwrap_or_else(|e| e.into_inner()).push(IoReq {
-        mmio, write, addr, data: data.to_vec(), result: result.clone(),
-    });
-    // The BSP services the queue every loop iteration; kick it out of KVM_RUN. Re-kick periodically so a
-    // wake that landed while the BSP was mid-service is not lost. We must NOT return stale input data on
-    // a short timeout — a device read that times out gives the guest garbage (a real source of early-boot
-    // flakiness), so we keep waiting; only give up after a generous budget (and then only because the VM
-    // is being torn down). Sleep briefly between checks so this host thread does not starve the BSP's.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
-    let mut last_kick = std::time::Instant::now();
-    loop {
-        if let Some(v) = result.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            return v;
-        }
-        if last_kick.elapsed() >= std::time::Duration::from_millis(1) {
-            notify_wake();
-            last_kick = std::time::Instant::now();
-        }
-        if std::time::Instant::now() > deadline {
-            // Tear-down / shutdown: return the input buffer unchanged rather than hang the AP forever.
-            return (data.to_vec(), false);
-        }
-        std::thread::sleep(std::time::Duration::from_micros(50));
-    }
-}
 /// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
@@ -267,12 +212,16 @@ pub fn notify_wake() {
     if let Some(&fd) = WAKE_FD.get() {
         let one = 1u64.to_ne_bytes();
         // SAFETY: fd is a valid eventfd owned by the process; write of 8 bytes is the eventfd protocol.
-        unsafe { libc::write(fd, one.as_ptr() as *const _, 8); }
+        unsafe {
+            libc::write(fd, one.as_ptr() as *const _, 8);
+        }
     }
 }
 
 /// Dispatch to notify_wake (used by the input queue from VNC etc.).
-pub fn wake() { notify_wake(); }
+pub fn wake() {
+    notify_wake();
+}
 
 /// Ask the run loop to hot-add a disk at the spare slot (empty path = hot-remove).
 pub fn request_hotplug(path: &str) {
@@ -283,7 +232,9 @@ pub fn request_hotplug(path: &str) {
 fn parse_mac(s: &str) -> Option<[u8; 6]> {
     let mut out = [0u8; 6];
     let parts: Vec<&str> = s.split(':').collect();
-    if parts.len() != 6 { return None; }
+    if parts.len() != 6 {
+        return None;
+    }
     for (i, p) in parts.iter().enumerate() {
         out[i] = u8::from_str_radix(p, 16).ok()?;
     }
@@ -307,7 +258,10 @@ fn derive_mac(tap: &str) -> [u8; 6] {
 }
 
 fn format_mac(m: &[u8; 6]) -> String {
-    format!("{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}", m[0], m[1], m[2], m[3], m[4], m[5])
+    format!(
+        "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+        m[0], m[1], m[2], m[3], m[4], m[5]
+    )
 }
 
 /// Wake the BSP vCPU out of KVM_RUN (so the run loop re-enters and drains device queues). Used by the
@@ -329,7 +283,9 @@ extern "C" fn sigterm_handler(_sig: libc::c_int) {
     if t != 0 {
         // SAFETY: `t` is a pthread_t the run loop stored from its own pthread_self(); pthread_kill only
         // sends a signal to that thread and takes no user pointer.
-        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
     }
 }
 
@@ -343,21 +299,37 @@ fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -
     let v2p = |va: u64| -> Option<u64> {
         let cr3 = cr3 & !0xfff;
         let e1 = read8(cr3 + (((va >> 39) & 0x1ff) * 8))?;
-        if e1 & 1 == 0 { return None; }
+        if e1 & 1 == 0 {
+            return None;
+        }
         let e2 = read8((e1 & 0x000f_ffff_ffff_f000) + (((va >> 30) & 0x1ff) * 8))?;
-        if e2 & 1 == 0 { return None; }
-        if e2 & 0x80 != 0 { return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff)); }
+        if e2 & 1 == 0 {
+            return None;
+        }
+        if e2 & 0x80 != 0 {
+            return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff));
+        }
         let e3 = read8((e2 & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) * 8))?;
-        if e3 & 1 == 0 { return None; }
-        if e3 & 0x80 != 0 { return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff)); }
+        if e3 & 1 == 0 {
+            return None;
+        }
+        if e3 & 0x80 != 0 {
+            return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff));
+        }
         let e4 = read8((e3 & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) * 8))?;
-        if e4 & 1 == 0 { return None; }
+        if e4 & 1 == 0 {
+            return None;
+        }
         Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
     };
     let mut words = Vec::new();
     for i in 0..40u64 {
         let va = rsp.wrapping_add(i * 8);
-        if let Some(pa) = v2p(va) { if let Some(w) = read8(pa) { words.push(format!("{:x}", w)); } }
+        if let Some(pa) = v2p(va) {
+            if let Some(w) = read8(pa) {
+                words.push(format!("{:x}", w));
+            }
+        }
     }
     Some(words.join(" "))
 }
@@ -375,12 +347,10 @@ enum KernelFormat {
     Uefi,
 }
 
-pub struct MicroVm {
-    _kvm: Kvm,
-    vm: kvm_ioctls::VmFd,
-    memory: Arc<GuestMemoryMmap>,
-    /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
-    _fw_memory: Option<Arc<GuestMemoryMmap>>,
+/// The set of emulated devices plus their transient state. Everything an MMIO/PIO exit can touch
+/// lives here, behind the `MicroVm::devices` mutex, so ALL vCPUs (BSP and APs) service their own exits
+/// against the same instance — Cloud Hypervisor's shared-`Bus` model, without cross-vCPU forwarding.
+pub struct Devices {
     /// QEMU fw_cfg (firmware config) for the pc/UEFI machine; None for microvm.
     fw_cfg: Option<fw_cfg::FwCfg>,
     /// CMOS/RTC at 0x70/0x71 (memory-size regs that UEFI/SeaBIOS read at boot).
@@ -397,7 +367,6 @@ pub struct MicroVm {
     /// MMIO below; drives GSI 0-23 (PIT timer GSI2, GED GSI9, ...). Always present but only read/written
     /// when split is enabled (otherwise KVM's in-kernel IOAPIC handles it).
     ioapic0: ioapic::IoApic2,
-    split_irqchip: bool,
     /// Last time we injected a split-mode GSI2 (8254) tick via IOAPIC0's RTE.
     split_last_tick: std::time::Instant,
     /// Userspace i8254 PIT + i8259 PIC for split-irqchip mode (KVM's are not in the kernel under
@@ -406,9 +375,6 @@ pub struct MicroVm {
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
     virtio_msi_latch: [bool; 7],
-    /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
-    /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
-    virtio_irq_base: u32,
     serial: Option<uart8250::SharedSink>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -427,16 +393,12 @@ pub struct MicroVm {
     /// A block device hot-added at runtime on slot 6 (machine.hotplug reserves the ACPI slot).
     hot_blk: Option<VirtioBlkMmio>,
     /// Shared queue of VNC input events (key/pointer) drained into the input devices each loop.
-    input_events: std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
+    input_events:
+        std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>,
     /// Shared framebuffer of the display device (mmio or pci), for the built-in VNC backend.
     display_fb: Option<virtio_gpu::SharedFb>,
     /// PCI host bridge (q35 prerequisite), with legacy config ports + ECAM. Present when EASYEMU_PCI.
     pci: Option<pci::PciBridge>,
-    /// The ECAM (MMCONFIG) base address the machine advertises in MCFG, so the MMIO handler decodes
-    /// the same window the guest was told about (microvm: 0xB0000000, pc: 0xE0000000).
-    ecam_base: u64,
-    /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
-    serial_path_for_tick: Option<String>,
     /// The eventfd registered on the virtio GSI; writing it raises the virtio IRQ (KVM_IRQFD).
     blk_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     net_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
@@ -444,16 +406,1317 @@ pub struct MicroVm {
     pci_irqfd: Option<vmm_sys_util::eventfd::EventFd>,
     /// Bytes typed into COM1 (a fifo/file read by a background thread). Guest reads RBR (0x3F8) from it.
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
+    /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
+    uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+}
+
+/// Immutable context a device-manager method needs. Cheap to `Clone` (two `Arc` bumps) so an AP
+/// thread can own its own copy.
+#[derive(Clone)]
+pub struct DevCtx {
+    pub vm: std::sync::Arc<kvm_ioctls::VmFd>,
+    pub memory: std::sync::Arc<GuestMemoryMmap>,
+    pub split_irqchip: bool,
+    pub virtio_irq_base: u32,
+    pub ecam_base: u64,
+    pub serial_path_for_tick: Option<String>,
+}
+
+impl Devices {
+    /// Deliver any MSI a PCI device raised (e.g. NVMe completing a command) by injecting it into the
+    /// guest via KVM's signal_msi. This models the device's MSI interrupt without needing ACPI _PRT or
+    /// a level-triggered GSI wire: the driver programmed the MSI address (LAPIC) + data (vector) into
+    /// the device's MSI capability, and we reproduce exactly that message.
+    fn drain_pci_msi(&mut self, ctx: &DevCtx) {
+        let mut msgs: Vec<(u64, u32)> = Vec::new();
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                if let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
+                    msgs.push((addr, data));
+                }
+            }
+        }
+        for (addr, data) in msgs {
+            let msi = kvm_bindings::kvm_msi {
+                address_lo: (addr & 0xffff_ffff) as u32,
+                address_hi: (addr >> 32) as u32,
+                data,
+                flags: 0,
+                devid: 0,
+                pad: [0; 12],
+            };
+            match ctx.vm.signal_msi(msi) {
+                Ok(_) => {}
+                Err(e) => tracing::warn!(err = %e, "signal_msi failed"),
+            }
+        }
+    }
+
+    /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
+    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> {
+        self.display_fb.clone()
+    }
+
+    /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
+    /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
+    /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
+    pub fn request_balloon(&mut self, pages: u32) {
+        if let Some(b) = self.balloon.as_mut() {
+            b.request_inflate(pages);
+        }
+    }
+
+    /// Pages the guest has currently ballooned (returned to the host).
+    pub fn balloon_actual(&self) -> u32 {
+        self.balloon.as_ref().map(|b| b.actual_pages()).unwrap_or(0)
+    }
+
+    /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
+    /// The guest's virtio-mmio driver discovers the new device on its next bus scan / GED event. Returns
+    /// an error if hotplug wasn't reserved at boot or a device is already attached.
+    pub fn hotplug_disk(
+        &mut self,
+        ctx: &DevCtx,
+        path: &str,
+        work_dir: &str,
+    ) -> Result<(), VmmError> {
+        if self.hot_blk.is_some() {
+            return Err(VmmError::Load("hotplug slot 6 already occupied".into()));
+        }
+        let file = open_disk(path, false, work_dir)
+            .map_err(|e| VmmError::Load(format!("hotplug open {path}: {e}")))?;
+        let dev = VirtioBlkMmio::new(file, ctx.virtio_irq_base + 6)
+            .map_err(|e| VmmError::Load(format!("hotplug blk: {e}")))?;
+        self.hot_blk = Some(dev);
+        // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
+        // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
+        self.ged.set_event(1 << 2);
+        let _ = ctx.vm.set_irq_line(9, true);
+        tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
+        Ok(())
+    }
+
+    /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
+    /// next MMIO access to the slot returns all-ones as an absent device would).
+    pub fn hotunplug_disk(&mut self, ctx: &DevCtx) -> bool {
+        if self.hot_blk.take().is_some() {
+            self.ged.set_event(1 << 2);
+            let _ = ctx.vm.set_irq_line(9, true);
+            tracing::info!("hotplug: virtio-blk at slot 6 removed");
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Shared queue that the VNC backend pushes keyboard/pointer events into; the run loop drains it
+    /// into the virtio-input devices. Returned even when input is disabled (pushes are then ignored).
+    pub fn input_queue(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>
+    {
+        self.input_events.clone()
+    }
+
+    /// Service one vCPU exit against the devices. Called with `&mut self` (the shared machine) from
+    /// the vCPU thread that took the exit — the Firecracker/Cloud Hypervisor model: every vCPU thread
+    /// services its OWN MMIO/PIO exits against the same devices, no forwarding to another thread.
+    fn handle_exit(&mut self, ex: VcpuExit, ctx: &DevCtx) -> ExitAction {
+        match ex {
+            VcpuExit::IoOut(_a, _d) if tracing::enabled!(tracing::Level::DEBUG) => {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                    tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
+                }
+            }
+            VcpuExit::IoOut(addr, data) => {
+                // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
+                if addr == 0x402 {
+                    if let Some(arc) = self.serial.as_ref() {
+                        if let Ok(mut f) = arc.lock() {
+                            let _ = f.write_all(data);
+                            let _ = f.flush();
+                        }
+                    }
+                    return ExitAction::Continue;
+                }
+                if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
+                    tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
+                }
+                // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
+                if acpi_pm::AcpiPm::owns(addr) {
+                    if data.len() >= 2 && (addr == 0x600 || addr == 0x602 || addr == 0x604) {
+                        // 16-bit write at the register base.
+                        let v = u16::from_le_bytes([data[0], data[1]]);
+                        match addr {
+                            0x600 => {
+                                self.acpi_pm.write(0x600, v as u8);
+                                self.acpi_pm.write(0x601, (v >> 8) as u8);
+                            }
+                            0x602 => {
+                                self.acpi_pm.write(0x602, v as u8);
+                                self.acpi_pm.write(0x603, (v >> 8) as u8);
+                            }
+                            0x604 => self.acpi_pm.write_cnt(v),
+                            _ => {}
+                        }
+                    } else {
+                        for (i, &b) in data.iter().enumerate() {
+                            self.acpi_pm.write(addr + i as u16, b);
+                        }
+                    }
+                    if self.acpi_pm.power_off {
+                        tracing::info!("guest requested ACPI S5 poweroff");
+                        return ExitAction::Stop;
+                    }
+                    return ExitAction::Continue;
+                }
+                // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
+                if addr == 0xB2 {
+                    if let Some(&b) = data.first() {
+                        self.acpi_pm.smi_command(b);
+                    }
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(val = ?data, "SMI_CMD 0xB2");
+                    }
+                    return ExitAction::Continue;
+                }
+                // = Port 0x92 (A20 / fast reset): accept silently ======================
+                if addr == 0x92 {
+                    return ExitAction::Continue;
+                }
+                // = ISA DMA controller (8237) ==========================================
+                if dma::Dma8237::owns(addr) {
+                    for &b in data {
+                        self.dma.write(addr, b);
+                    }
+                    return ExitAction::Continue;
+                }
+                // = CMOS/RTC index (0x70) / data (0x71) =================================
+                if addr == 0x70 {
+                    if let Some(&b) = data.first() {
+                        self.cmos.write_index(b);
+                    }
+                    return ExitAction::Continue;
+                }
+                if addr == 0x71 {
+                    if let Some(&b) = data.first() {
+                        self.cmos.write_data(b);
+                    }
+                    return ExitAction::Continue;
+                }
+                // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
+                // little-endian (LSB first). Parse LE, not BE. ==========================
+                if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
+                    let mut v = 0u16;
+                    for (i, &b) in data.iter().take(2).enumerate() {
+                        v |= (b as u16) << (8 * i);
+                    }
+                    self.fw_cfg.as_mut().unwrap().write_selector(v);
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
+                    }
+                    return ExitAction::Continue;
+                }
+                // = fw_cfg DMA address register (0x514..0x51b) =========================
+                // Firmware writes the HIGH dword to 0x514, then the LOW dword to 0x518, which
+                // triggers the transfer. Support the split (two 4-byte) and single 8-byte forms.
+                if self.fw_cfg.is_some() && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+                {
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(
+                            addr = format!("{:#x}", addr),
+                            len = data.len(),
+                            "fw_cfg DMA WR"
+                        );
+                    }
+                    if data.len() >= 8 && addr == fw_cfg::DMA_PORT {
+                        let mut v = 0u64;
+                        for (i, &b) in data.iter().take(8).enumerate() {
+                            v |= (b as u64) << (8 * i);
+                        }
+                        let fa = self.fw_cfg.as_mut().unwrap();
+                        fa.write_dma(v);
+                        fa.dma_transfer(&ctx.memory);
+                    } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
+                        let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)");
+                        }
+                        self.fw_cfg.as_mut().unwrap().set_dma_high(v);
+                    } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
+                        let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)");
+                        }
+                        let fa = self.fw_cfg.as_mut().unwrap();
+                        fa.set_dma_low(v);
+                        fa.dma_transfer(&ctx.memory);
+                    }
+                    return ExitAction::Continue;
+                }
+                // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
+                if let Some(br) = self.pci.as_mut() {
+                    if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
+                        br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
+                        }
+                        return ExitAction::Continue;
+                    }
+                    if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
+                        let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                        if en {
+                            // Fold the byte lane (0xCFC..0xCFF) into the config offset and shift
+                            // the written value into place, so `outw 0xCFE` targets DeviceID etc.
+                            let lane = (addr - pci::CONFIG_DATA) as u8;
+                            let coff = reg.wrapping_add(lane);
+                            let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            let val = raw << (8 * lane.min(3) as u32);
+                            br.write_config(bus, dev, func, coff, data.len(), val);
+                        }
+                        return ExitAction::Continue;
+                    }
+                }
+                // = i8254 PIT + i8259 PIC (userspace, split-irqchip) ====================
+                if pit_pic::PitPic::owns(addr) {
+                    self.pit_pic.write(addr, data.first().copied().unwrap_or(0));
+                    return ExitAction::Continue;
+                }
+                // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
+                // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
+                // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
+                // sees a consistent chip.
+                if let Some(off) = uart8250::port_offset(addr) {
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
+                        // driver that would use IRQs onto pure polling (IER always reads 0).
+                        if off == 0 {
+                            if let Some(arc) = self.serial.as_ref() {
+                                if let Ok(mut f) = arc.lock() {
+                                    use std::io::Write;
+                                    let _ = f.write_all(&data);
+                                    let _ = f.flush();
+                                }
+                            }
+                        }
+                    } else {
+                        for &b in data {
+                            self.uart
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .write(off, b);
+                        }
+                    }
+                } else {
+                    // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
+                    // legacy ones); we only warn, throttled, so a silent model gap is visible.
+                    warn_unmodeled_io("out", addr);
+                }
+            }
+            VcpuExit::IoIn(addr, data) if tracing::enabled!(tracing::Level::DEBUG) => {
+                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                    tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
+                }
+                let v = match addr {
+                    0x3f8 => self
+                        .serial_rx
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .pop_front()
+                        .unwrap_or(0),
+                    0x3fd => {
+                        let dr = if self
+                            .serial_rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .is_empty()
+                        {
+                            0u8
+                        } else {
+                            1
+                        };
+                        0x60 | dr
+                    }
+                    0x3f8..=0x3ff => 0x60,
+                    _ => 0xff,
+                };
+                for b in data.iter_mut() {
+                    *b = v;
+                }
+            }
+            VcpuExit::IoIn(addr, data) => {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n % 400000 == 0 {
+                        tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
+                    }
+                }
+                // = ACPI PM block (0x600-0x60f) debug =================================
+                if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
+                    tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
+                }
+                // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
+                if acpi_pm::AcpiPm::owns(addr) {
+                    // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
+                    let overflow = {
+                        use std::sync::OnceLock;
+                        static START: OnceLock<std::time::Instant> = OnceLock::new();
+                        let t0 = START.get_or_init(std::time::Instant::now);
+                        let ns = t0.elapsed().as_nanos() as u64;
+                        let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
+                        ticks & (1 << 23) != 0
+                    };
+                    for (i, b) in data.iter_mut().enumerate() {
+                        *b = self.acpi_pm.read(addr + i as u16, overflow);
+                    }
+                    return ExitAction::Continue;
+                }
+                // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
+                if addr == 0x608 {
+                    use std::sync::OnceLock;
+                    static START: OnceLock<std::time::Instant> = OnceLock::new();
+                    let t0 = START.get_or_init(std::time::Instant::now);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    // PM timer counts at 3.579545 MHz = 3579545 ticks/s. It is a 24-bit
+                    // register (qemu acpi_pm_tmr_get(): `return d & 0xffffff`); returning the
+                    // full 32-bit counter makes OVMF's MicroSecondDelay arithmetic see a wrapped
+                    // value above bit 23 and never terminate its delay loop (measured).
+                    let ticks = ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF;
+
+                    let bytes = ticks.to_le_bytes();
+                    for (i, b) in data.iter_mut().enumerate() {
+                        *b = bytes.get(i).copied().unwrap_or(0);
+                    }
+                    return ExitAction::Continue;
+                }
+                // = ISA DMA controller (8237) read =====================================
+                if dma::Dma8237::owns(addr) {
+                    // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
+                    // port twice and needs the two reads to differ. Return a free-running counter
+                    // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
+                    if addr == 0x0 && tracing::enabled!(tracing::Level::DEBUG) {
+                        static CTR: std::sync::atomic::AtomicU8 =
+                            std::sync::atomic::AtomicU8::new(0);
+                        let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        for b in data.iter_mut() {
+                            *b = v;
+                        }
+                        return ExitAction::Continue;
+                    }
+                    let v = self.dma.read(addr);
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                    return ExitAction::Continue;
+                }
+                // = CMOS/RTC data read (0x71) ==========================================
+                if addr == 0x71 {
+                    let v = self.cmos.read_data();
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                    return ExitAction::Continue;
+                }
+                // = fw_cfg data port (0x511): next byte of the selected item ============
+                if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
+                    for b in data.iter_mut() {
+                        *b = self.fw_cfg.as_mut().unwrap().read_data_keyed();
+                    }
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let (k, off) = {
+                            let f = self.fw_cfg.as_ref().unwrap();
+                            (f.cur_key(), f.cur_offset())
+                        };
+                        tracing::info!(
+                            key = format!("{:#x}", k),
+                            off,
+                            len = data.len(),
+                            "fw_cfg data RD"
+                        );
+                    }
+                    return ExitAction::Continue;
+                }
+                // = fw_cfg DMA signature read (0x514..0x51b): "QEMU CFG" ================
+                if self.fw_cfg.is_some() && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+                {
+                    let rel = (addr - fw_cfg::DMA_PORT) as usize;
+                    let sig = fw_cfg::DMA_SIGNATURE.to_be_bytes(); // bytes as laid out in memory
+                    for (k, b) in data.iter_mut().enumerate() {
+                        *b = sig.get(rel + k).copied().unwrap_or(0);
+                    }
+                    return ExitAction::Continue;
+                }
+                // = PCI legacy config data read (0xCFC..0xCFF) ==========================
+                if let Some(br) = self.pci.as_mut() {
+                    if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
+                        let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                        // The port address within 0xCFC..0xCFF selects the byte lane inside the
+                        // 32-bit config DWORD. OVMF reads the DeviceID with `inw 0xCFE` (lane 2);
+                        // ignoring the lane returned the VendorID instead (measured: it looped
+                        // reading 0x8086 as the device id). Fold the lane into the config offset.
+                        let lane = (addr - pci::CONFIG_DATA) as u8;
+                        let coff = reg.wrapping_add(lane);
+                        let v = if en {
+                            br.read_config(bus, dev, func, coff, data.len())
+                        } else {
+                            0xFFFF_FFFF
+                        };
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::info!(
+                                b = bus,
+                                d = dev,
+                                f = func,
+                                off = format!("{:#x}", coff),
+                                val = format!("{:#x}", v),
+                                "CFC RD"
+                            );
+                        }
+                        for (i, b) in data.iter_mut().enumerate() {
+                            *b = (v >> (8 * i)) as u8;
+                        }
+                        return ExitAction::Continue;
+                    }
+                }
+                // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
+                // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
+                // returns 0xFF ("nothing there") - the honest value of an absent device - and we
+                // warn (throttled) so a model gap is observable instead of a silent stall.
+                // i8254 PIT + i8259 PIC reads (userspace, split-irqchip): service via the model.
+                if pit_pic::PitPic::owns(addr) {
+                    let v = self.pit_pic.read(addr);
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                    return ExitAction::Continue;
+                }
+                if let Some(off) = uart8250::port_offset(addr) {
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
+                        // IIR(2)=no-int; else 0.
+                        let rxbyte = self
+                            .serial_rx
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .pop_front();
+                        let v = match off {
+                            0 => rxbyte.unwrap_or(0),
+                            1 => 0,
+                            2 => 0x01,
+                            5 => {
+                                if rxbyte.is_some() {
+                                    0x61
+                                } else {
+                                    0x60
+                                }
+                            }
+                            _ => 0,
+                        };
+                        for b in data.iter_mut() {
+                            *b = v;
+                        }
+                        return ExitAction::Continue;
+                    }
+                    // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
+                    // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
+                    let incoming: Vec<u8> = {
+                        let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
+                        if q.is_empty() {
+                            Vec::new()
+                        } else {
+                            q.drain(..).collect()
+                        }
+                    };
+                    let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+                    if !incoming.is_empty() {
+                        u.enqueue_input(&incoming);
+                    }
+                    let v = u.read(off);
+                    // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
+                    // so the level-triggered GSI4 can be re-raised on the next event.
+                    if off == 2 {
+                        u.irq.store(false, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    for b in data.iter_mut() {
+                        *b = v;
+                    }
+                } else {
+                    warn_unmodeled_io("in", addr);
+                    for b in data.iter_mut() {
+                        *b = 0xff;
+                    }
+                }
+            }
+            VcpuExit::MmioRead(addr, data) => {
+                // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
+                if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
+                    if let Some(br) = self.pci.as_mut() {
+                        let o = addr - ctx.ecam_base;
+                        let bus = ((o >> 20) & 0xff) as u8;
+                        let dev = ((o >> 15) & 0x1f) as u8;
+                        let func = ((o >> 12) & 0x7) as u8;
+                        // The config-space byte offset is the low 12 bits. Do NOT mask to 0xFC:
+                        // firmware reads the 3-byte ClassCode at offset 0x09 (NvmExpressDxe's
+                        // Supported()), and a 3-byte read at 0x09 must return pi/sub/cls. Masking
+                        // to 0xFC turned 0x09 into 0x08 and returned rev/pi/sub, making the NVMe
+                        // class code wrong -> the driver returned UNSUPPORTED and never bound.
+                        let reg = (o & 0xfff) as u8;
+                        let v = br.read_config(bus, dev, func, reg, data.len());
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::info!(
+                                b = bus,
+                                d = dev,
+                                f = func,
+                                off = format!("{:#x}", reg),
+                                val = format!("{:#x}", v),
+                                "ECAM RD"
+                            );
+                        }
+                        for (i, b) in data.iter_mut().enumerate() {
+                            *b = (v >> (8 * i)) as u8;
+                        }
+                    } else {
+                        for b in data.iter_mut() {
+                            *b = 0xff;
+                        }
+                    }
+                    return ExitAction::Continue;
+                }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(
+                        addr = format!("{:#x}", addr),
+                        len = data.len(),
+                        "MMIO READ (all)"
+                    );
+                }
+                // = PCI MMIO BAR read =================================================
+                let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
+                if let Some((si, bar, off)) = mmio_hit {
+                    if let Some(pb) = self.pci.as_mut() {
+                        pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
+                    }
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(
+                            bar,
+                            off = format!("{:#x}", off),
+                            len = data.len(),
+                            "BAR RD"
+                        );
+                    }
+                    return ExitAction::Continue;
+                }
+                // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
+                if ged::Ged::owns(addr) {
+                    self.ged.read(addr, &mut data[..]);
+                    return ExitAction::Continue;
+                }
+                // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
+                if ioapic::IoApic2::owns(addr) {
+                    self.ioapic2.read(addr, &mut data[..]);
+                    return ExitAction::Continue;
+                }
+                // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
+                // KVM's split irqchip has no in-kernel IOAPIC0, so the guest's IOAPIC0 MMIO would
+                // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
+                // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
+                if ctx.split_irqchip && self.ioapic0.owns_addr(addr) {
+                    self.ioapic0.read(addr, &mut data[..]);
+                    return ExitAction::Continue;
+                }
+                // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
+                let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+                if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
+                    if let Some(t) = self.tpm.as_mut() {
+                        t.read(tpm_off, data);
+                    }
+                    return ExitAction::Continue;
+                }
+                let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
+                let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+                let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+                let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+                let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+                let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
+                if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+                    if let Some(g) = self.gpu.as_ref() {
+                        g.read(gpu_off, data);
+                    }
+                } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+                    if let Some(k) = self.input_kbd.as_ref() {
+                        k.read(kbd_off, data);
+                    }
+                } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+                    if let Some(t) = self.input_tab.as_ref() {
+                        t.read(tab_off, data);
+                    }
+                } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+                    if let Some(b) = self.balloon.as_ref() {
+                        b.read(balloon_off, data);
+                    }
+                } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+                    if let Some(b) = self.hot_blk.as_ref() {
+                        b.read(hot_off, data);
+                    }
+                } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                    if let Some(n) = self.net.as_ref() {
+                        n.read(net_off, data);
+                    }
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(
+                            off = format!("{:#x}", net_off),
+                            val = format!(
+                                "{:#x}",
+                                data.iter().rev().fold(0u32, |a, &b| (a << 8) | b as u32)
+                            ),
+                            "NET RD"
+                        );
+                    }
+                } else if blk_off < VIRTIO_MMIO_LEN {
+                    if let Some(blk) = self.blk.as_ref() {
+                        blk.read(blk_off, data);
+                    } else {
+                        for b in data.iter_mut() {
+                            *b = 0;
+                        }
+                    }
+                } else {
+                    for b in data.iter_mut() {
+                        *b = 0xff;
+                    }
+                }
+            }
+            VcpuExit::MmioWrite(addr, data) => {
+                // = PCI ECAM window write =============================================
+                if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
+                    if let Some(br) = self.pci.as_mut() {
+                        let o = addr - ctx.ecam_base;
+                        let bus = ((o >> 20) & 0xff) as u8;
+                        let dev = ((o >> 15) & 0x1f) as u8;
+                        let func = ((o >> 12) & 0x7) as u8;
+                        // Keep the exact byte offset (see the read path); masking to 0xFC broke
+                        // 3-byte ClassCode accesses (NvmExpressDxe Supported()).
+                        let reg = (o & 0xfff) as u8;
+                        let mut v = [0u8; 4];
+                        for (i, b) in data.iter().take(4).enumerate() {
+                            v[i] = *b;
+                        }
+                        if tracing::enabled!(tracing::Level::DEBUG) {
+                            tracing::info!(
+                                d = dev,
+                                off = format!("{:#x}", reg),
+                                val = format!("{:#x}", u32::from_le_bytes(v)),
+                                "ECAM WR"
+                            );
+                        }
+                        br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
+                    }
+                    return ExitAction::Continue;
+                }
+                // = PCI MMIO BAR access (device registers) =============================
+                let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
+                if let Some((si, bar, off)) = mmio_hit {
+                    if let Some(pb) = self.pci.as_mut() {
+                        pb.slots[si].dev_obj.mmio_write(bar, off, data, &ctx.memory);
+                    }
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
+                    }
+                    // A BAR write can complete a device command and raise an MSI (e.g. NVMe
+                    // doorbell -> command done). Inject it now.
+                    self.drain_pci_msi(ctx);
+                    return ExitAction::Continue;
+                }
+                // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
+                if ged::Ged::owns(addr) {
+                    self.ged.write(addr, data);
+                    if self.ged.power_off {
+                        tracing::info!("guest requested poweroff via ACPI GED");
+                        return ExitAction::Stop;
+                    }
+                    if self.ged.reset {
+                        tracing::info!("guest requested reset via ACPI GED (unsupported)");
+                        self.ged.reset = false;
+                    }
+                    return ExitAction::Continue;
+                }
+                // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
+                if ioapic::IoApic2::owns(addr) {
+                    self.ioapic2.write(addr, data);
+                    return ExitAction::Continue;
+                }
+                // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
+                if ctx.split_irqchip && self.ioapic0.owns_addr(addr) {
+                    self.ioapic0.write(addr, data);
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let v = data
+                            .iter()
+                            .take(4)
+                            .enumerate()
+                            .fold(0u32, |a, (i, b)| a | ((*b as u32) << (8 * i)));
+                        tracing::info!(
+                            addr = format!("{:#x}", addr),
+                            val = format!("{:#x}", v),
+                            sel = self.ioapic0.sel(),
+                            "IOAPIC0 WR"
+                        );
+                    }
+                    return ExitAction::Continue;
+                }
+                // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
+                let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+                if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
+                    if let Some(t) = self.tpm.as_mut() {
+                        t.write(tpm_off, data);
+                    }
+                    return ExitAction::Continue;
+                }
+                let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
+                let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+                let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+                let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+                let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+                let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+                let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
+                if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        let v = if data.len() >= 4 {
+                            u32::from_le_bytes([data[0], data[1], data[2], data[3]])
+                        } else {
+                            data[0] as u32
+                        };
+                        tracing::info!(
+                            off = format!("{:#x}", gpu_off),
+                            val = format!("{:#x}", v),
+                            "GPU WR"
+                        );
+                    }
+                    if let Some(g) = self.gpu.as_mut() {
+                        g.write(gpu_off, data, &ctx.memory);
+                    }
+                } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+                    if let Some(k) = self.input_kbd.as_mut() {
+                        k.write(kbd_off, data, &ctx.memory);
+                    }
+                } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+                    if let Some(t) = self.input_tab.as_mut() {
+                        t.write(tab_off, data, &ctx.memory);
+                    }
+                } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+                    if let Some(b) = self.balloon.as_mut() {
+                        b.write(balloon_off, data, &ctx.memory);
+                    }
+                } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+                    if let Some(b) = self.hot_blk.as_mut() {
+                        b.write(hot_off, data, &ctx.memory);
+                    }
+                } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                    if let Some(n) = self.net.as_mut() {
+                        n.write(net_off, data, &ctx.memory);
+                    }
+                } else if blk_off < VIRTIO_MMIO_LEN {
+                    if let Some(b) = self.blk.as_mut() {
+                        b.write(blk_off, data, &ctx.memory);
+                    }
+                }
+            }
+            VcpuExit::Shutdown => {
+                tracing::warn!("guest shutdown (triple fault)");
+                return ExitAction::Stop;
+            }
+            VcpuExit::Hlt => {
+                // KVM normally blocks a HLT-ed vCPU in-kernel (kvm_vcpu_block) and wakes it on the next
+                // interrupt; a userspace HLT exit is the rare case where it returned instead. Cloud
+                // Hypervisor treats this as "KVM should handle it" and does NOT stop the guest. We must
+                // NOT stop either: re-enter KVM_RUN so the interrupt (timer/IPI) that is due can be
+                // delivered and the guest resumes. Stopping here froze any guest that HLT-ed at "clk:".
+                tracing::debug!("guest HLT exit; re-entering KVM_RUN");
+            }
+            VcpuExit::Debug(_) => {
+                // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
+                // this exit should not occur; if it does, just continue.
+            }
+            VcpuExit::IrqWindowOpen => {
+                tracing::debug!("irq window open");
+            }
+            VcpuExit::Intr => {
+                tracing::debug!("guest interrupt window");
+            }
+            other => {
+                let _ = &other;
+            }
+        }
+        ExitAction::Continue
+    }
+
+    /// Apply pending assert/deassert actions for every interrupt-capable device to the KVM irq lines.
+    /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
+    /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
+    fn drive_irq_lines(&mut self, ctx: &DevCtx) {
+        // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off). Driven before
+        // the virtio-mmio block below, which may `return` early on the ioapic2 layout.
+        if let Some(t) = self.tpm.as_mut() {
+            if std::mem::take(&mut t.deassert) {
+                let _ = ctx.vm.set_irq_line(TPM_TIS_GSI, false);
+            } else if t.irq_pending {
+                let _ = ctx.vm.set_irq_line(TPM_TIS_GSI, true);
+            }
+        }
+        // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
+        if let Some(path) = HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let wd = ctx
+                .serial_path_for_tick
+                .clone()
+                .and_then(|p| {
+                    std::path::Path::new(&p)
+                        .parent()
+                        .map(|d| d.to_string_lossy().into_owned())
+                })
+                .unwrap_or_else(|| "/tmp".into());
+            if path.is_empty() {
+                self.hotunplug_disk(ctx);
+            } else if let Err(e) = self.hotplug_disk(ctx, &path, &wd) {
+                tracing::warn!(err = %e, "hotplug failed");
+            }
+        }
+        // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
+        // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
+        // there is no tap backend this is a cheap no-op.
+        if self.net.is_some() {
+            let mem = ctx.memory.clone();
+            if let Some(n) = self.net.as_mut() {
+                if n.pump_tap_rx(&mem) {
+                    n.irq_pending = true;
+                }
+            }
+        }
+        // Drain VNC input events into the virtio-input devices and deliver them to the guest.
+        if self.input_kbd.is_some() || self.input_tab.is_some() {
+            let evs: Vec<virtio_input::InputEvent> = {
+                let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
+                q.drain(..).collect()
+            };
+            for ev in evs {
+                // Pointer/ABS events go to the tablet; key events to the keyboard.
+                if ev.type_ == 0x03 /* EV_ABS */ || ev.type_ == 0x02
+                /* EV_REL */
+                {
+                    if let Some(t) = self.input_tab.as_mut() {
+                        t.pending.push_back(ev);
+                    }
+                    if let Some(k) = self.input_kbd.as_mut() {
+                        k.pending.push_back(ev);
+                    }
+                } else {
+                    if let Some(k) = self.input_kbd.as_mut() {
+                        k.pending.push_back(ev);
+                    }
+                    if let Some(t) = self.input_tab.as_mut() {
+                        t.pending.push_back(ev);
+                    }
+                }
+            }
+            let mem = ctx.memory.clone();
+            let mut kbd_irq = false;
+            let mut tab_irq = false;
+            if let Some(k) = self.input_kbd.as_mut() {
+                kbd_irq = k.flush_events(&mem);
+            }
+            if let Some(t) = self.input_tab.as_mut() {
+                tab_irq = t.flush_events(&mem);
+            }
+            // Deliver a level interrupt on the input GSIs. GSI<24 (acpi=off, in-kernel IOAPIC0) uses
+            // KVM_IRQ_LINE; GSI>=24 (ACPI-on, our ioapic2) must be injected as an MSI through the
+            // guest-programmed IOAPIC2 redirection entry, exactly like blk/net/gpu — KVM's in-kernel
+            // irqchip has no route for those. The latch avoids re-injecting while the level is high.
+            let kbd_gsi = ctx.virtio_irq_base + 3;
+            let tab_gsi = ctx.virtio_irq_base + 4;
+            if kbd_irq {
+                if kbd_gsi >= 24 {
+                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(kbd_gsi, true) {
+                        let msi = kvm_bindings::kvm_msi {
+                            address_lo: (addr & 0xffff_ffff) as u32,
+                            address_hi: (addr >> 32) as u32,
+                            data,
+                            flags: 0,
+                            devid: 0,
+                            pad: [0; 12],
+                        };
+                        if ctx.vm.signal_msi(msi).is_ok() {
+                            self.virtio_msi_latch[3] = true;
+                        }
+                    }
+                } else {
+                    let _ = ctx.vm.set_irq_line(kbd_gsi, true);
+                }
+            }
+            if tab_irq {
+                if tab_gsi >= 24 {
+                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(tab_gsi, true) {
+                        let msi = kvm_bindings::kvm_msi {
+                            address_lo: (addr & 0xffff_ffff) as u32,
+                            address_hi: (addr >> 32) as u32,
+                            data,
+                            flags: 0,
+                            devid: 0,
+                            pad: [0; 12],
+                        };
+                        if ctx.vm.signal_msi(msi).is_ok() {
+                            self.virtio_msi_latch[4] = true;
+                        }
+                    }
+                } else {
+                    let _ = ctx.vm.set_irq_line(tab_gsi, true);
+                }
+            }
+            if self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false) {
+                if kbd_gsi >= 24 {
+                    self.virtio_msi_latch[3] = false;
+                } else {
+                    let _ = ctx.vm.set_irq_line(kbd_gsi, false);
+                }
+                if let Some(k) = self.input_kbd.as_mut() {
+                    k.deassert = false;
+                }
+            }
+            if self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false) {
+                if tab_gsi >= 24 {
+                    self.virtio_msi_latch[4] = false;
+                } else {
+                    let _ = ctx.vm.set_irq_line(tab_gsi, false);
+                }
+                if let Some(t) = self.input_tab.as_mut() {
+                    t.deassert = false;
+                }
+                if let Some(t) = self.input_tab.as_mut() {
+                    t.deassert = false;
+                }
+            }
+        }
+        // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
+        // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
+        // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
+        {
+            static SER_IRQ: std::sync::atomic::AtomicBool =
+                std::sync::atomic::AtomicBool::new(false);
+            let want = self
+                .uart
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .irq
+                .load(std::sync::atomic::Ordering::SeqCst);
+            let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
+            if want != had {
+                if ctx.split_irqchip {
+                    // No in-kernel IOAPIC0 under split, so KVM_IRQ_LINE(4) is a no-op. Route the serial
+                    // IRQ through the guest-programmed userspace IOAPIC0 RTE + KVM_SIGNAL_MSI (edge on
+                    // assert). Without this, userspace console I/O (systemd/agetty) blocks — the kernel
+                    // console is polled and kept working, but userspace tty I/O needs IRQ4.
+                    if want {
+                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(4, true) {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: (addr & 0xffff_ffff) as u32,
+                                address_hi: (addr >> 32) as u32,
+                                data,
+                                flags: 0,
+                                devid: 0,
+                                pad: [0; 12],
+                            };
+                            let _ = ctx.vm.signal_msi(msi);
+                        }
+                    }
+                } else {
+                    let _ = ctx.vm.set_irq_line(4, want);
+                }
+            }
+        }
+
+        // (The userspace i8254 PIT / i8259 PIC tick is serviced in the run loop, not here, so it can
+        // inject a real IRQ0 via signal_msi and wake an idle vCPU — see the PIT block before vcpu.run().)
+
+        // microvm + ioapic2 (ACPI-on): virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel
+        // irqchip can't route those, so translate the device's level assert into an MSI via the
+        // guest-programmed IOAPIC2 RTE and inject with KVM_SIGNAL_MSI.
+        if ctx.virtio_irq_base >= 24 {
+            // Enter whenever ANY virtio-mmio device is present — NOT only when blk is. A diskless boot
+            // (initrd-only, or a net-only guest) still has virtio-net/virtio-gpu IRQs to deliver, and
+            // gating this on blk made net RX unreachable on the ioapic2 layout.
+            if self.blk.is_some()
+                || self.net.is_some()
+                || self.gpu.is_some()
+                || self.balloon.is_some()
+                || self.hot_blk.is_some()
+            {
+                let balloon_gsi = ctx.virtio_irq_base + 5;
+                let hot_gsi = ctx.virtio_irq_base + 6;
+                let devs: [(usize, u32, bool, bool); 5] = [
+                    (
+                        0,
+                        VIRTIO_GSI,
+                        self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false),
+                    ),
+                    (
+                        1,
+                        VIRTIO_NET_GSI,
+                        self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
+                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false),
+                    ),
+                    (
+                        2,
+                        VIRTIO_GPU_GSI,
+                        self.gpu
+                            .as_ref()
+                            .map(|g| g.core.irq_pending)
+                            .unwrap_or(false),
+                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false),
+                    ),
+                    (
+                        3,
+                        balloon_gsi,
+                        self.balloon
+                            .as_ref()
+                            .map(|b| b.irq_pending)
+                            .unwrap_or(false),
+                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false),
+                    ),
+                    (
+                        4,
+                        hot_gsi,
+                        self.hot_blk
+                            .as_ref()
+                            .map(|b| b.irq_pending)
+                            .unwrap_or(false),
+                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false),
+                    ),
+                ];
+                if let Some(b) = self.blk.as_mut() {
+                    std::mem::take(&mut b.deassert);
+                }
+                if let Some(n) = self.net.as_mut() {
+                    std::mem::take(&mut n.deassert);
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    std::mem::take(&mut g.core.deassert);
+                }
+                if let Some(b) = self.balloon.as_mut() {
+                    std::mem::take(&mut b.deassert);
+                }
+                if let Some(b) = self.hot_blk.as_mut() {
+                    std::mem::take(&mut b.deassert);
+                }
+                for (i, gsi, pending, deassert) in devs {
+                    if deassert {
+                        self.virtio_msi_latch[i] = false;
+                    }
+                    if pending && !deassert && !self.virtio_msi_latch[i] {
+                        if let Some((addr, data)) = self.ioapic2.msi_for_gsi(gsi, true) {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: (addr & 0xffff_ffff) as u32,
+                                address_hi: (addr >> 32) as u32,
+                                data,
+                                flags: 0,
+                                devid: 0,
+                                pad: [0; 12],
+                            };
+                            let _ = ctx.vm.signal_msi(msi);
+                            self.virtio_msi_latch[i] = true;
+                        }
+                    }
+                }
+                return;
+            }
+        } else if ctx.split_irqchip {
+            // SPLIT-IRQCHIP + virtio on GSI 5..7: there is NO in-kernel IOAPIC0, so neither the irqfd
+            // nor KVM_IRQ_LINE reaches the guest (the completion is silently dropped — the guest then
+            // hangs on its first virtio-blk read, right after "clk:", waiting to mount root). Deliver
+            // the completion through the USERSPACE IOAPIC0 the guest programs: read its RTE for this GSI
+            // and KVM_SIGNAL_MSI the vector. Edge-latched so a level assert injects once per completion.
+            if self.blk.is_some()
+                || self.net.is_some()
+                || self.gpu.is_some()
+                || self.balloon.is_some()
+                || self.hot_blk.is_some()
+            {
+                let base = ctx.virtio_irq_base;
+                let devs: [(usize, u32, bool, bool); 5] = [
+                    (
+                        0,
+                        base,
+                        self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false),
+                    ),
+                    (
+                        1,
+                        base + 1,
+                        self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
+                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false),
+                    ),
+                    (
+                        2,
+                        base + 2,
+                        self.gpu
+                            .as_ref()
+                            .map(|g| g.core.irq_pending)
+                            .unwrap_or(false),
+                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false),
+                    ),
+                    (
+                        3,
+                        base + 5,
+                        self.balloon
+                            .as_ref()
+                            .map(|b| b.irq_pending)
+                            .unwrap_or(false),
+                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false),
+                    ),
+                    (
+                        4,
+                        base + 6,
+                        self.hot_blk
+                            .as_ref()
+                            .map(|b| b.irq_pending)
+                            .unwrap_or(false),
+                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false),
+                    ),
+                ];
+                if let Some(b) = self.blk.as_mut() {
+                    std::mem::take(&mut b.deassert);
+                }
+                if let Some(n) = self.net.as_mut() {
+                    std::mem::take(&mut n.deassert);
+                }
+                if let Some(g) = self.gpu.as_mut() {
+                    std::mem::take(&mut g.core.deassert);
+                }
+                if let Some(b) = self.balloon.as_mut() {
+                    std::mem::take(&mut b.deassert);
+                }
+                if let Some(b) = self.hot_blk.as_mut() {
+                    std::mem::take(&mut b.deassert);
+                }
+                for (i, gsi, pending, deassert) in devs {
+                    if deassert {
+                        self.virtio_msi_latch[i] = false;
+                    }
+                    if pending && !deassert && !self.virtio_msi_latch[i] {
+                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(gsi, true) {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: (addr & 0xffff_ffff) as u32,
+                                address_hi: (addr >> 32) as u32,
+                                data,
+                                flags: 0,
+                                devid: 0,
+                                pad: [0; 12],
+                            };
+                            let _ = ctx.vm.signal_msi(msi);
+                            self.virtio_msi_latch[i] = true;
+                        }
+                    }
+                }
+                return;
+            }
+        } else {
+            // virtio on GSI 5..7 (in-kernel IOAPIC0): drive the level lines via KVM_IRQ_LINE as a
+            // belt-and-suspenders alongside the irqfd completion signals (both target the same GSI; the
+            // kernel coalesces). balloon/hotplug have no irqfd and rely on this path alone.
+            if let Some(b) = self.blk.as_mut() {
+                if std::mem::take(&mut b.deassert) {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base, false);
+                } else if b.irq_pending {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base, true);
+                }
+            }
+            if let Some(net) = self.net.as_mut() {
+                if std::mem::take(&mut net.deassert) {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 1, false);
+                } else if net.irq_pending {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 1, true);
+                }
+            }
+            if let Some(gpu) = self.gpu.as_mut() {
+                if std::mem::take(&mut gpu.core.deassert) {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 2, false);
+                } else if gpu.core.irq_pending {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 2, true);
+                }
+            }
+            if let Some(balloon) = self.balloon.as_mut() {
+                if std::mem::take(&mut balloon.deassert) {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 5, false);
+                } else if balloon.irq_pending {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 5, true);
+                }
+            }
+            if let Some(h) = self.hot_blk.as_mut() {
+                if std::mem::take(&mut h.deassert) {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 6, false);
+                } else if h.irq_pending {
+                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 6, true);
+                }
+            }
+            if self.blk.is_some() {
+                return;
+            }
+        }
+        if let Some(net) = self.net.as_mut() {
+            if std::mem::take(&mut net.deassert) {
+                let _ = ctx.vm.set_irq_line(VIRTIO_NET_GSI, false);
+            } else if net.irq_pending {
+                let _ = ctx.vm.set_irq_line(VIRTIO_NET_GSI, true);
+            }
+        }
+        if let Some(gpu) = self.gpu.as_mut() {
+            if std::mem::take(&mut gpu.core.deassert) {
+                let _ = ctx.vm.set_irq_line(VIRTIO_GPU_GSI, false);
+            } else if gpu.core.irq_pending {
+                let _ = ctx.vm.set_irq_line(VIRTIO_GPU_GSI, true);
+            }
+        }
+        if let Some(br) = self.pci.as_mut() {
+            for slot in br.slots.iter_mut() {
+                let (assert, deassert) = slot.dev_obj.irq_actions();
+                let gsi = slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI);
+                if deassert {
+                    let _ = ctx.vm.set_irq_line(gsi, false);
+                } else if assert {
+                    let _ = ctx.vm.set_irq_line(gsi, true);
+                }
+            }
+        }
+    }
+}
+
+pub struct MicroVm {
+    _kvm: Kvm,
+    vm: std::sync::Arc<kvm_ioctls::VmFd>,
+    memory: Arc<GuestMemoryMmap>,
+    /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
+    _fw_memory: Option<Arc<GuestMemoryMmap>>,
+    split_irqchip: bool,
+    /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
+    /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
+    virtio_irq_base: u32,
+    /// The ECAM (MMCONFIG) base address the machine advertises in MCFG, so the MMIO handler decodes
+    /// the same window the guest was told about (microvm: 0xB0000000, pc: 0xE0000000).
+    ecam_base: u64,
+    /// The console log path, so the paced-PIT thread can wait until systemd is up before pulsing.
+    serial_path_for_tick: Option<String>,
     /// Which boot protocol the loaded kernel uses; the run loop picks the entry point accordingly.
     kernel_format: KernelFormat,
     /// The RIP the vCPU must start at (bzImage 64-bit entry, or the PVH 32-bit entry).
     entry_rip: u64,
-    /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
-    uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
     /// Number of vCPUs to run (BSP + APs). APs are spawned as bare KVM_RUN threads.
     vcpus: u8,
     /// Bring up secondary vCPUs (APIC INIT/SIPI). From `machine.smp`.
     smp: bool,
+    /// The devices and their shared state (CH-style DeviceManager): every vCPU services its own
+    /// MMIO/PIO exits against this set under a short lock, so an AP never forwards to the BSP.
+    devices: std::sync::Arc<std::sync::Mutex<Devices>>,
+    /// Immutable context the device manager needs (vm fd, memory, IRQ layout).
+    ctx: DevCtx,
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -463,7 +1726,9 @@ fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segmen
         | ((entry & 0x0000_0000_FFFF_0000) >> 16);
     let mut limit = (((entry & 0x000F_0000_0000_0000) >> 32) | (entry & 0xFFFF)) as u32;
     let g = ((entry >> 55) & 1) as u8;
-    if g == 1 { limit = (limit << 12) | 0xFFF; }
+    if g == 1 {
+        limit = (limit << 12) | 0xFFF;
+    }
     let p = ((entry >> 47) & 1) as u8;
     kvm_bindings::kvm_segment {
         base,
@@ -493,150 +1758,167 @@ fn gdt_entry(flags: u16, base: u32, limit: u32) -> u64 {
 /// Set up the in-kernel irqchip, x2APIC caps, PIT and GSI routing. Shared by the microvm and pc
 /// constructors. MEASURED: the PIT is required (the kernel calibrates TSC against it) and GSI routing
 /// is required (without it IRQFD/IRQ_LINE go nowhere).
-fn setup_irqchip(vm: &kvm_ioctls::VmFd, max_vcpu_id: u64, cfg: &MachineConfig) -> Result<(), VmmError> {
+fn setup_irqchip(
+    vm: &kvm_ioctls::VmFd,
+    max_vcpu_id: u64,
+    cfg: &MachineConfig,
+) -> Result<(), VmmError> {
     let use_split = cfg.irqchip == easyemu_config::Irqchip::Split;
-// in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
-// stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
-// and never reaches userspace - it needs a timer to calibrate the TSC.
-if true {
-    // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
-    // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
-    // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
-    // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
-    if use_split {
-        // ORDER MATTERS (Cloud Hypervisor create_hypervisor_vm does identity-map -> tss -> split in that
-        // order): set the identity-map and real-mode TSS addresses BEFORE enabling split-irqchip. With
-        // split-irqchip KVM keeps the realmode/BIOS INT emulation, which needs the TSS page; setting
-        // them after the split cap (as we did) could leave that path unconfigured. Same constants as
-        // qemu/CH (KVM_IDENTITY_MAP_START=0xfffbc000, KVM_TSS_START=0xfffbd000).
-        let identity: u64 = 0xfffbc000;
-        let tss: u64 = 0xfffbd000;
-        let _ = vm.set_identity_map_address(identity);
-        let _ = vm.set_tss_address(tss as usize);
-        // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
-        let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
-        caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
-        caps.args[0] = 24;
-        vm.enable_cap(&caps).map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
-        tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
-    } else {
-        vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
-    }
-    // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
-    // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
-    // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
-    // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
-    {
-        let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
-        cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
-        // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
-        cap.args[0] = 0b11;
-        if std::env::var("EASYEMU_NO_X2APIC").is_ok() {
-            tracing::warn!("KVM_CAP_X2APIC_API SKIPPED (exp)");
+    // in-kernel irqchip + IOAPIC + PIT. THE PIT IS NOT OPTIONAL: MEASURED, without it the kernel
+    // stalls at `tsc: Unable to calibrate against PIT` / `No reference (HPET/PMTIMER) available`
+    // and never reaches userspace - it needs a timer to calibrate the TSC.
+    if true {
+        // KVM_CAP_SPLIT_IRQCHIP (userspace PIC/IOAPIC + in-kernel LAPIC) is an ALTERNATIVE to
+        // KVM_CREATE_IRQCHIP — enabling it after create_irq_chip returns EEXIST. qemu microvm uses this by
+        // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
+        // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
+        if use_split {
+            // ORDER MATTERS (Cloud Hypervisor create_hypervisor_vm does identity-map -> tss -> split in that
+            // order): set the identity-map and real-mode TSS addresses BEFORE enabling split-irqchip. With
+            // split-irqchip KVM keeps the realmode/BIOS INT emulation, which needs the TSS page; setting
+            // them after the split cap (as we did) could leave that path unconfigured. Same constants as
+            // qemu/CH (KVM_IDENTITY_MAP_START=0xfffbc000, KVM_TSS_START=0xfffbd000).
+            let identity: u64 = 0xfffbc000;
+            let tss: u64 = 0xfffbd000;
+            let _ = vm.set_identity_map_address(identity);
+            let _ = vm.set_tss_address(tss as usize);
+            // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
+            let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
+            caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
+            caps.args[0] = 24;
+            vm.enable_cap(&caps)
+                .map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
+            tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
         } else {
-        match vm.enable_cap(&cap) {
-            Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
-            Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+            vm.create_irq_chip()
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
         }
-        }
-        let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
-        cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
-        // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: capping this at 1 made
-        // create_vcpu(1) fail with EINVAL for the AP thread (SMP). Raise it to the highest vCPU id.
-        cap2.args[0] = max_vcpu_id.max(1);
-        match vm.enable_cap(&cap2) {
-            Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
-            Err(e) => tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed"),
-        }
-        // TSC-DEADLINE TIMER: a modern per-vCPU clock event on x2APIC + TSC guests. KVM exposes it as a
-        // plain capability (checked on the VM fd) — NOT an enable-cap. MEASURED: calling
-        // enable_cap(KVM_CAP_TSC_DEADLINE_TIMER) returns EINVAL, so TSC_DEADLINE was never advertised
-        // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
-        // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
-        // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-            && std::env::var("EASYEMU_NO_TSD").is_err()
+        // = MODERN x2APIC ONLY: no legacy xAPIC/MMIO path =============================
+        // easyemu targets only the modern interrupt model. Enable KVM's x2APIC API with 32-bit
+        // IDs so the guest's `x2apic enabled` mode is fully supported, and pin the max APIC id
+        // to our single vCPU (id 0) so CPUID, MADT and the vCPUs all agree.
         {
-            tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
-            TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+            let mut cap: kvm_bindings::kvm_enable_cap = Default::default();
+            cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
+            // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
+            cap.args[0] = 0b11;
+            if std::env::var("EASYEMU_NO_X2APIC").is_ok() {
+                tracing::warn!("KVM_CAP_X2APIC_API SKIPPED (exp)");
+            } else {
+                match vm.enable_cap(&cap) {
+                    Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
+                    Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+                }
+            }
+            let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
+            cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
+            // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: capping this at 1 made
+            // create_vcpu(1) fail with EINVAL for the AP thread (SMP). Raise it to the highest vCPU id.
+            cap2.args[0] = max_vcpu_id.max(1);
+            match vm.enable_cap(&cap2) {
+                Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
+                Err(e) => {
+                    tracing::warn!(max_vcpu_id = cap2.args[0], err = %e, "KVM_CAP_MAX_VCPU_ID enable failed")
+                }
+            }
+            // TSC-DEADLINE TIMER: a modern per-vCPU clock event on x2APIC + TSC guests. KVM exposes it as a
+            // plain capability (checked on the VM fd) — NOT an enable-cap. MEASURED: calling
+            // enable_cap(KVM_CAP_TSC_DEADLINE_TIMER) returns EINVAL, so TSC_DEADLINE was never advertised
+            // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
+            // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
+            // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
+            if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
+                && std::env::var("EASYEMU_NO_TSD").is_err()
+            {
+                tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
+                TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
+            }
+        }
+        // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
+        // initializes KVM's in-kernel clock subsystem early; skipping it can leave the LAPIC/timer clock
+        // base uninitialized so an idle (HLT) vCPU's one-shot timer never fires. Do the same.
+        {
+            let _ = vm.get_clock();
+        }
+        // PIT is required on the in-kernel irqchip path (TSC calibration). With SPLIT_IRQCHIP the in-kernel
+        // PIT can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
+        if cfg.pit && !use_split {
+            // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
+            // during timer setup; without this flag that write becomes a VM exit we must handle,
+            // and the timer calibration stalls. Firecracker sets exactly this.
+            let mut pit = kvm_bindings::kvm_pit_config::default();
+            pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
+            vm.create_pit2(pit)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+        }
+        // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
+        // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
+        // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
+        // (the userspace IOAPIC would service GSIs 0-23 instead).
+        if !use_split {
+            const IOAPIC: u32 = 2;
+            let mut routes: Vec<(u32, u32, u32)> = Vec::new();
+            // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
+            // IRQ0 timer to via the MADT ISO override (IRQ0->GSI2). The previous version skipped GSI2
+            // (`i != 2`) and added GSI0 twice (PIC + IOAPIC) — a malformed table that left the guest's
+            // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
+            // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
+            // routes are needed here (no separate PIC pin routes for the same GSI).
+            for i in 0..24u32 {
+                routes.push((i, IOAPIC, i));
+            }
+            let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len())
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
+                slot.gsi = gsi;
+                slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
+                slot.flags = 0;
+                slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
+                    irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
+                };
+            }
+            vm.set_gsi_routing(&routing)
+                .map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
+            tracing::info!(count = routes.len(), "gsi routing installed");
         } else {
-            tracing::warn!("KVM_CAP_TSC_DEADLINE_TIMER NOT available");
+            // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
+            // each pointing at the BSP LAPIC — because the userspace IOAPIC raises a GSI by SIGNALING that
+            // route (KVM_SIGNAL_MSI), and the kernel needs the route to exist to deliver it to a LAPIC
+            // (kvm_arch_init_irq_routing "reserve MSI routes for signaling interrupts to the local apics").
+            // Without these, a userspace-IOAPIC-delivered interrupt (timer GSI2, serial GSI4, ...) has no
+            // route and is dropped, which is how the 2-vCPU boot wedges. We build MSI routes for GSI 0..23.
+            let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::new();
+            for gsi in 0..24u32 {
+                let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
+                e.gsi = gsi;
+                e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
+                e.flags = 0;
+                // qemu sets the reserved split MSI routes with address_lo=0/data=0 (a pure reservation;
+                // the real address/vector is supplied per-call to KVM_SIGNAL_MSI). Match it.
+                e.u.msi = kvm_bindings::kvm_irq_routing_msi {
+                    address_lo: 0,
+                    address_hi: 0,
+                    data: 0,
+                    ..Default::default()
+                };
+                entries.push(e);
+            }
+            let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len())
+                .map_err(|e| VmmError::Kvm(e.to_string()))?;
+            for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
+                *slot = *ent;
+            }
+            if std::env::var("EASYEMU_NO_SPLIT_ROUTING").is_ok() {
+                tracing::info!("split gsi routing SKIPPED (exp)");
+            } else {
+                vm.set_gsi_routing(&routing)
+                    .map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
+                tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
+            }
         }
     }
-    // qemu always reads the KVM clock after creating the irqchip (kvmclock_create + get_clock). It
-    // initializes KVM's in-kernel clock subsystem early; skipping it can leave the LAPIC/timer clock
-    // base uninitialized so an idle (HLT) vCPU's one-shot timer never fires. Do the same.
-    {
-        let _ = vm.get_clock();
-    }
-    // PIT is required on the in-kernel irqchip path (TSC calibration). With SPLIT_IRQCHIP the in-kernel
-    // PIT can't be created (it needs the in-kernel PIC/IOAPIC) -> create_pit2 returns ENOENT.
-    if cfg.pit && !use_split {
-        // KVM_PIT_SPEAKER_DUMMY: port 0x61 (the PC speaker control) is written by the kernel
-        // during timer setup; without this flag that write becomes a VM exit we must handle,
-        // and the timer calibration stalls. Firecracker sets exactly this.
-        let mut pit = kvm_bindings::kvm_pit_config::default();
-        pit.flags = kvm_bindings::KVM_PIT_SPEAKER_DUMMY;
-        vm.create_pit2(pit).map_err(|e| VmmError::Kvm(e.to_string()))?;
-    }
-    // GSI routing (needed with in-kernel irqchip so GSI0/1/2 and the IOAPIC pins are wired):
-    // qemu installs this; without it a GSI may have no route and IRQFD/IRQ_LINE go nowhere.
-    // With SPLIT_IRQCHIP the PIC/IOAPIC are in userspace, so IRQCHIP routing returns ENOENT — skip it
-    // (the userspace IOAPIC would service GSIs 0-23 instead).
-    if !use_split {
-        const IOAPIC: u32 = 2;
-        let mut routes: Vec<(u32,u32,u32)> = Vec::new();
-        // Every GSI 0..23 -> IOAPIC pin i. This EXACTLY includes GSI2, which the guest routes its
-        // IRQ0 timer to via the MADT ISO override (IRQ0->GSI2). The previous version skipped GSI2
-        // (`i != 2`) and added GSI0 twice (PIC + IOAPIC) — a malformed table that left the guest's
-        // timer line (GSI2) with NO route, so the 8254/PIT tick never reached the guest and its
-        // clockevent stopped. A modern x2APIC guest programs the IOAPIC itself; only the IOAPIC
-        // routes are needed here (no separate PIC pin routes for the same GSI).
-        for i in 0..24u32 { routes.push((i, IOAPIC, i)); }
-        let mut routing = kvm_bindings::KvmIrqRouting::new(routes.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
-        for (slot, &(gsi, chip, pin)) in routing.as_mut_slice().iter_mut().zip(routes.iter()) {
-            slot.gsi = gsi;
-            slot.type_ = kvm_bindings::KVM_IRQ_ROUTING_IRQCHIP;
-            slot.flags = 0;
-            slot.u = kvm_bindings::kvm_irq_routing_entry__bindgen_ty_1 {
-                irqchip: kvm_bindings::kvm_irq_routing_irqchip { irqchip: chip, pin },
-            };
-        }
-        vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing: {e}")))?;
-        tracing::info!(count = routes.len(), "gsi routing installed");
-    } else {
-        // SPLIT IRQCHIP: qemu still installs GSI routing — one MSI route per IOAPIC pin (GSI 0..23),
-        // each pointing at the BSP LAPIC — because the userspace IOAPIC raises a GSI by SIGNALING that
-        // route (KVM_SIGNAL_MSI), and the kernel needs the route to exist to deliver it to a LAPIC
-        // (kvm_arch_init_irq_routing "reserve MSI routes for signaling interrupts to the local apics").
-        // Without these, a userspace-IOAPIC-delivered interrupt (timer GSI2, serial GSI4, ...) has no
-        // route and is dropped, which is how the 2-vCPU boot wedges. We build MSI routes for GSI 0..23.
-        let mut entries: Vec<kvm_bindings::kvm_irq_routing_entry> = Vec::new();
-        for gsi in 0..24u32 {
-            let mut e: kvm_bindings::kvm_irq_routing_entry = Default::default();
-            e.gsi = gsi;
-            e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
-            e.flags = 0;
-            // qemu sets the reserved split MSI routes with address_lo=0/data=0 (a pure reservation;
-            // the real address/vector is supplied per-call to KVM_SIGNAL_MSI). Match it.
-            e.u.msi = kvm_bindings::kvm_irq_routing_msi {
-                address_lo: 0,
-                address_hi: 0,
-                data: 0,
-                ..Default::default()
-            };
-            entries.push(e);
-        }
-        let mut routing = kvm_bindings::KvmIrqRouting::new(entries.len()).map_err(|e| VmmError::Kvm(e.to_string()))?;
-        for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) { *slot = *ent; }
-        if std::env::var("EASYEMU_NO_SPLIT_ROUTING").is_ok() {
-            tracing::info!("split gsi routing SKIPPED (exp)");
-        } else {
-            vm.set_gsi_routing(&routing).map_err(|e| VmmError::Kvm(format!("set_gsi_routing(split): {e}")))?;
-            tracing::info!("split gsi routing installed (24 MSI routes to LAPIC)");
-        }
-    }
-}
     Ok(())
 }
 
@@ -646,7 +1928,10 @@ if true {
 /// previously opened the source read+write directly, so repeated boots dirtied/shrunk the base image.
 fn open_disk_file(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<std::fs::File> {
     if !overlay {
-        return std::fs::OpenOptions::new().read(true).write(true).open(path);
+        return std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path);
     }
     let base = std::path::Path::new(path)
         .file_name()
@@ -657,7 +1942,11 @@ fn open_disk_file(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<
     // (Re)create the overlay each boot so it starts from the pristine source.
     let _ = std::fs::remove_file(&ov);
     let src = std::fs::File::open(path)?;
-    let dst = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&ov)?;
+    let dst = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&ov)?;
 
     // 1. REFLINK (best): an O(1) copy-on-write clone on btrfs/XFS(reflink). Costs no data copy.
     use std::os::unix::io::AsRawFd;
@@ -692,7 +1981,11 @@ fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<
     use std::os::unix::io::AsRawFd;
     let mut s = std::fs::File::open(src)?;
     let size = s.metadata()?.len();
-    let mut d = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(dst)?;
+    let mut d = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(dst)?;
     let sfd = s.as_raw_fd();
     let dfd = d.as_raw_fd();
     let mut off: i64 = 0;
@@ -706,27 +1999,46 @@ fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<
         let data = unsafe { libc::lseek(sfd, off, libc::SEEK_DATA) };
         if data < 0 {
             let e = std::io::Error::last_os_error();
-            if e.raw_os_error() == Some(libc::ENXIO) { break; } // no more data: rest is hole
+            if e.raw_os_error() == Some(libc::ENXIO) {
+                break;
+            } // no more data: rest is hole
             return Err(e);
         }
-        if data >= end { break; }
+        if data >= end {
+            break;
+        }
         // SAFETY: same as above; SEEK_HOLE finds the end of this data run.
         let hole = unsafe { libc::lseek(sfd, data, libc::SEEK_HOLE) };
-        if hole < 0 { return Err(std::io::Error::last_os_error()); }
+        if hole < 0 {
+            return Err(std::io::Error::last_os_error());
+        }
         let run_end = hole.min(end);
         let mut pos = data;
         while pos < run_end {
             let want = ((run_end - pos) as usize).min(CHUNK);
             // SAFETY: pread/pwrite with valid fds and a buffer of `want` <= buf.len() bytes.
             let n = unsafe { libc::pread(sfd, buf.as_mut_ptr() as *mut _, want, pos) };
-            if n < 0 { return Err(std::io::Error::last_os_error()); }
-            if n == 0 { break; }
+            if n < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if n == 0 {
+                break;
+            }
             let mut written = 0i64;
             while written < n as i64 {
                 // SAFETY: pwrite with a valid dst fd and a source pointer+len that stay inside `buf`
                 // (offset `written` in [0, n), length n-written), at a valid file offset.
-                let w = unsafe { libc::pwrite(dfd, buf.as_ptr().add(written as usize) as *const _, (n as i64 - written) as usize, pos + written) };
-                if w < 0 { return Err(std::io::Error::last_os_error()); }
+                let w = unsafe {
+                    libc::pwrite(
+                        dfd,
+                        buf.as_ptr().add(written as usize) as *const _,
+                        (n as i64 - written) as usize,
+                        pos + written,
+                    )
+                };
+                if w < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 written += w as i64;
             }
             pos += n as i64;
@@ -744,7 +2056,11 @@ fn sparse_copy(src: &std::path::Path, dst: &std::path::Path) -> std::io::Result<
 
 /// Open a disk as a `Disk` backend: qcow2 by magic (needs no overlay copy — its own COW is the
 /// overlay), otherwise a raw file (optionally reflinked/sparse-copied for `overlay`).
-fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<Box<dyn crate::disk::Disk>> {
+fn open_disk(
+    path: &str,
+    overlay: bool,
+    work_dir: &str,
+) -> std::io::Result<Box<dyn crate::disk::Disk>> {
     // Sniff the first 4 bytes: qcow2 starts with "QFI\xfb" (0x51 0x46 0x49 0xfb).
     let mut magic = [0u8; 4];
     if let Ok(mut f) = std::fs::File::open(path) {
@@ -756,7 +2072,10 @@ fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<Box<d
             // A qcow2 is already copy-on-write; a reflink/copy overlay would multiply it. Use it directly.
             tracing::info!(path = %path, "qcow2 disk (overlay handled by the format)");
         }
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(path)?;
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)?;
         return Ok(Box::new(crate::disk::Qcow2Disk::open(f)?));
     }
     let f = open_disk_file(path, overlay, work_dir)?;
@@ -764,6 +2083,23 @@ fn open_disk(path: &str, overlay: bool, work_dir: &str) -> std::io::Result<Box<d
 }
 
 impl MicroVm {
+    /// Shared VNC input queue (delegates to the device set).
+    pub fn input_queue(
+        &self,
+    ) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>>
+    {
+        self.devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .input_queue()
+    }
+    /// Shared display framebuffer (delegates to the device set).
+    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> {
+        self.devices
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .display_fb()
+    }
     /// Build the VM and load+boot-prep the kernel for a `microvm`. The `pc` machine is rejected here — it is a UEFI
     /// machine that grows its own constructor.
     pub fn create(config: &MachineConfig) -> Result<Self, VmmError> {
@@ -787,7 +2123,8 @@ impl MicroVm {
         tracing::info!(
             max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
             max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
-            "KVM caps");
+            "KVM caps"
+        );
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
         setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
@@ -798,7 +2135,10 @@ impl MicroVm {
             flags: 0,
         };
         // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
-        unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+        unsafe {
+            vm.set_user_memory_region(region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
 
         // = IRQ TOPOLOGY / ACPI MODE (matches qemu hw/i386/microvm.c) ======================
         // With ioapic2 (ACPI-on) virtio-mmio IRQs are on GSIs 24..47; WITHOUT ioapic2 (acpi=off — the
@@ -827,13 +2167,15 @@ impl MicroVm {
         let mut magic = [0u8; 4];
         {
             use std::io::Read;
-            image.read_exact(&mut magic)
+            image
+                .read_exact(&mut magic)
                 .map_err(|e| VmmError::Load(format!("read {kernel} magic: {e}")))?;
         }
         // Rewind so the loader reads the whole file from the start.
         {
             use std::io::Seek;
-            image.seek(std::io::SeekFrom::Start(0))
+            image
+                .seek(std::io::SeekFrom::Start(0))
                 .map_err(|e| VmmError::Load(format!("seek {kernel}: {e}")))?;
         }
         let is_elf = magic == [0x7f, b'E', b'L', b'F'];
@@ -846,8 +2188,14 @@ impl MicroVm {
             let _ = image.seek(std::io::SeekFrom::Start(0));
             let _ = image.read_to_end(&mut all);
             let _ = image.seek(std::io::SeekFrom::Start(0));
-            if multiboot::find_header(&all).is_ok() { Some(all) } else { None }
-        } else { None };
+            if multiboot::find_header(&all).is_ok() {
+                Some(all)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let (kernel_format, setup_header, pvh_entry) = if is_elf && mb_header.is_some() {
             // MULTIBOOT: load PT_LOAD segments (ELF32/64) and build multiboot_info.
@@ -860,17 +2208,33 @@ impl MicroVm {
                     .map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
                 let size = initrd.len() as u64;
                 if size > 0 {
-                    let addr = ((mem_size.saturating_sub(size).saturating_sub(0x10_0000)) & !0xFFFu64) & 0xFFFF_FFFFu64;
+                    let addr = ((mem_size.saturating_sub(size).saturating_sub(0x10_0000))
+                        & !0xFFFu64)
+                        & 0xFFFF_FFFFu64;
                     mem.write_slice(&initrd, GuestAddress(addr))
                         .map_err(|e| VmmError::Memory(e.to_string()))?;
-                    tracing::info!(addr = format!("{:#x}", addr), size, "loaded multiboot initrd module");
+                    tracing::info!(
+                        addr = format!("{:#x}", addr),
+                        size,
+                        "loaded multiboot initrd module"
+                    );
                     initrd_loc = Some((addr, size));
                 }
             }
-            let entry = multiboot::load(&mem, all, config.cmdline.as_deref().unwrap_or(""), mem_size, initrd_loc)
-                .map_err(|e| VmmError::Load(format!("multiboot: {e}")))?;
-            tracing::info!(entry = format!("{:#x}", entry),
-                info = format!("{:#x}", multiboot::MB_INFO_ADDR), mods = initrd_loc.is_some(), "loaded Multiboot kernel");
+            let entry = multiboot::load(
+                &mem,
+                all,
+                config.cmdline.as_deref().unwrap_or(""),
+                mem_size,
+                initrd_loc,
+            )
+            .map_err(|e| VmmError::Load(format!("multiboot: {e}")))?;
+            tracing::info!(
+                entry = format!("{:#x}", entry),
+                info = format!("{:#x}", multiboot::MB_INFO_ADDR),
+                mods = initrd_loc.is_some(),
+                "loaded Multiboot kernel"
+            );
             (KernelFormat::Multiboot, None, Some(entry))
         } else if is_elf {
             // Detect ELFCLASS32 up front: linux-loader's Elf::load requires ELF64 and rejects ELF32
@@ -894,52 +2258,67 @@ impl MicroVm {
                 tracing::info!(pvh_entry = format!("{:#x}", e), "loaded ELF32/PVH kernel");
                 e
             } else {
-            // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
-            // 32-bit entry point parsed from the ELF note.
-            let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
-                .map_err(|e| VmmError::Load(format!("Elf::load: {e:?}")))?;
-            let entry = match loaded.pvh_boot_cap {
+                // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
+                // 32-bit entry point parsed from the ELF note.
+                let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
+                    .map_err(|e| VmmError::Load(format!("Elf::load: {e:?}")))?;
+                let entry = match loaded.pvh_boot_cap {
                 linux_loader::loader::elf::PvhBootCapability::PvhEntryPresent(addr) => addr.0,
                 other => return Err(VmmError::Load(format!(
                     "ELF kernel has no PVH entry point ({other}); easyemu requires PVH for ELF kernels"))),
             };
-            tracing::info!(pvh_entry = format!("{:#x}", entry),
-                kernel_load = format!("{:#x}", loaded.kernel_load.0), "loaded ELF/PVH kernel");
-            // = ZERO THE .bss TAIL OF EVERY PT_LOAD ==========================================
-            // linux-loader copies only p_filesz bytes per segment; the trailing p_memsz-p_filesz
-            // region (.bss) is left as whatever was in guest RAM. MEASURED on FreeBSD: its global
-            // `kenvp` (char **) lives in .bss; a non-zero garbage value made kenv_acquire() walk an
-            // unterminated environment array and strtoq() spin parsing garbage digits forever - the
-            // "100% CPU, no exits" hang. A real loader zeroes BSS; we must too.
-            {
-                use std::io::{Read, Seek, SeekFrom};
-                let _ = image.seek(SeekFrom::Start(0));
-                let mut hdr = [0u8; 64];
-                if image.read_exact(&mut hdr).is_ok() && hdr[4] == 2 /* ELFCLASS64 */ {
-                    let e_phoff = virtio_ring::le_u64(&hdr, 32).unwrap_or(0);
-                    let e_phentsize = virtio_ring::le_u16(&hdr, 54).unwrap_or(0) as u64;
-                    let e_phnum = virtio_ring::le_u16(&hdr, 56).unwrap_or(0) as u64;
-                    for i in 0..e_phnum {
-                        let mut ph = [0u8; 56];
-                        if image.seek(SeekFrom::Start(e_phoff + i * e_phentsize)).is_err() { break; }
-                        if image.read_exact(&mut ph).is_err() { break; }
-                        let p_type = virtio_ring::le_u32(&ph, 0).unwrap_or(0);
-                        if p_type != 1 { continue; } // PT_LOAD
-                        let p_offset = virtio_ring::le_u64(&ph, 8).unwrap_or(0);
-                        let p_paddr  = virtio_ring::le_u64(&ph, 24).unwrap_or(0);
-                        let p_filesz = virtio_ring::le_u64(&ph, 32).unwrap_or(0);
-                        let p_memsz  = virtio_ring::le_u64(&ph, 40).unwrap_or(0);
-                        if p_memsz > p_filesz {
-                            let start = p_paddr + p_filesz;
-                            let len = p_memsz - p_filesz;
-                            let _ = mem.write_slice(&vec![0u8; len as usize], GuestAddress(start));
+                tracing::info!(
+                    pvh_entry = format!("{:#x}", entry),
+                    kernel_load = format!("{:#x}", loaded.kernel_load.0),
+                    "loaded ELF/PVH kernel"
+                );
+                // = ZERO THE .bss TAIL OF EVERY PT_LOAD ==========================================
+                // linux-loader copies only p_filesz bytes per segment; the trailing p_memsz-p_filesz
+                // region (.bss) is left as whatever was in guest RAM. MEASURED on FreeBSD: its global
+                // `kenvp` (char **) lives in .bss; a non-zero garbage value made kenv_acquire() walk an
+                // unterminated environment array and strtoq() spin parsing garbage digits forever - the
+                // "100% CPU, no exits" hang. A real loader zeroes BSS; we must too.
+                {
+                    use std::io::{Read, Seek, SeekFrom};
+                    let _ = image.seek(SeekFrom::Start(0));
+                    let mut hdr = [0u8; 64];
+                    if image.read_exact(&mut hdr).is_ok() && hdr[4] == 2
+                    /* ELFCLASS64 */
+                    {
+                        let e_phoff = virtio_ring::le_u64(&hdr, 32).unwrap_or(0);
+                        let e_phentsize = virtio_ring::le_u16(&hdr, 54).unwrap_or(0) as u64;
+                        let e_phnum = virtio_ring::le_u16(&hdr, 56).unwrap_or(0) as u64;
+                        for i in 0..e_phnum {
+                            let mut ph = [0u8; 56];
+                            if image
+                                .seek(SeekFrom::Start(e_phoff + i * e_phentsize))
+                                .is_err()
+                            {
+                                break;
+                            }
+                            if image.read_exact(&mut ph).is_err() {
+                                break;
+                            }
+                            let p_type = virtio_ring::le_u32(&ph, 0).unwrap_or(0);
+                            if p_type != 1 {
+                                continue;
+                            } // PT_LOAD
+                            let p_offset = virtio_ring::le_u64(&ph, 8).unwrap_or(0);
+                            let p_paddr = virtio_ring::le_u64(&ph, 24).unwrap_or(0);
+                            let p_filesz = virtio_ring::le_u64(&ph, 32).unwrap_or(0);
+                            let p_memsz = virtio_ring::le_u64(&ph, 40).unwrap_or(0);
+                            if p_memsz > p_filesz {
+                                let start = p_paddr + p_filesz;
+                                let len = p_memsz - p_filesz;
+                                let _ =
+                                    mem.write_slice(&vec![0u8; len as usize], GuestAddress(start));
+                            }
+                            let _ = p_offset;
                         }
-                        let _ = p_offset;
+                        tracing::info!("zeroed ELF .bss tails");
                     }
-                    tracing::info!("zeroed ELF .bss tails");
                 }
-            }
-            entry // value of the 64-bit (else) branch
+                entry // value of the 64-bit (else) branch
             }; // end elf32/elf64 split; `entry` is now the PVH entry either way
             (KernelFormat::Pvh, None, Some(entry))
         } else {
@@ -951,9 +2330,9 @@ impl MicroVm {
                 Some(GuestAddress(0)),
             )
             .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
-            let sh = loaded.setup_header.ok_or_else(|| {
-                VmmError::Load("bzImage did not return a setup header".into())
-            })?;
+            let sh = loaded
+                .setup_header
+                .ok_or_else(|| VmmError::Load("bzImage did not return a setup header".into()))?;
             tracing::info!("loaded bzImage kernel");
             (KernelFormat::BzImage, Some(sh), None)
         };
@@ -965,10 +2344,15 @@ impl MicroVm {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            blk = Some(VirtioBlkMmio::new(file, blk_gsi)
-                .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?);
+            blk = Some(
+                VirtioBlkMmio::new(file, blk_gsi)
+                    .map_err(|e| VmmError::Load(format!("virtio-blk: {e}")))?,
+            );
             mmio_devs.push(acpi::MmioDev {
-                uid: 0, addr: VIRTIO_MMIO_ADDR, len: VIRTIO_MMIO_LEN, gsi: blk_gsi,
+                uid: 0,
+                addr: VIRTIO_MMIO_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: blk_gsi,
             });
         }
         // = PCI host bridge (q35 prerequisite) ============================================
@@ -979,7 +2363,7 @@ impl MicroVm {
             let mut br = pci::PciBridge::new();
             if let Some(d) = config.disks.first() {
                 tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
+                let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
                     .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
                 let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
@@ -989,10 +2373,15 @@ impl MicroVm {
                 br.add(0, 3, 0, Box::new(ahci::Ahci::new(16)));
             }
             if config.nvme {
-                let file = std::fs::OpenOptions::new().read(true).write(true)
+                let file = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
                     .open("/disks/nvme.raw")
-                    .map_err(|e| VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}")))?;
-                let dev = nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
+                    .map_err(|e| {
+                        VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}"))
+                    })?;
+                let dev =
+                    nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
                 br.add(0, 4, 0, Box::new(dev));
             }
             pci_bridge = Some(br);
@@ -1002,7 +2391,10 @@ impl MicroVm {
         if config.display.is_some() {
             gpu_dev = Some(VirtioGpuMmio::new(gpu_gsi));
             mmio_devs.push(acpi::MmioDev {
-                uid: 2, addr: VIRTIO_GPU_ADDR, len: VIRTIO_MMIO_LEN, gsi: gpu_gsi,
+                uid: 2,
+                addr: VIRTIO_GPU_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: gpu_gsi,
             });
         }
         // Optional virtio-input (keyboard + tablet) as extra virtio-mmio slots, only when a display is
@@ -1010,19 +2402,44 @@ impl MicroVm {
         let mut input_kbd: Option<virtio_input::VirtioInput> = None;
         let mut input_tab: Option<virtio_input::VirtioInput> = None;
         if config.display.is_some() && config.input {
-            let kbd = virtio_input::VirtioInput::new(virtio_input::InputKind::Keyboard, virtio_irq_base + 3);
-            let tab = virtio_input::VirtioInput::new(virtio_input::InputKind::Tablet, virtio_irq_base + 4);
-            mmio_devs.push(acpi::MmioDev { uid: 3, addr: VIRTIO_INPUT_KBD_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 3 });
-            mmio_devs.push(acpi::MmioDev { uid: 4, addr: VIRTIO_INPUT_TAB_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 4 });
+            let kbd = virtio_input::VirtioInput::new(
+                virtio_input::InputKind::Keyboard,
+                virtio_irq_base + 3,
+            );
+            let tab = virtio_input::VirtioInput::new(
+                virtio_input::InputKind::Tablet,
+                virtio_irq_base + 4,
+            );
+            mmio_devs.push(acpi::MmioDev {
+                uid: 3,
+                addr: VIRTIO_INPUT_KBD_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 3,
+            });
+            mmio_devs.push(acpi::MmioDev {
+                uid: 4,
+                addr: VIRTIO_INPUT_TAB_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 4,
+            });
             input_kbd = Some(kbd);
             input_tab = Some(tab);
         }
         // virtio-balloon over slot 5, when requested. Needs the RAM host base (for madvise) and len.
         let mut balloon: Option<virtio_balloon::VirtioBalloonMmio> = None;
         if config.balloon {
-            let ram_host = mem.get_host_address(GuestAddress(0)).map(|p| p as usize).unwrap_or(0);
-            let dev = virtio_balloon::VirtioBalloonMmio::new(virtio_irq_base + 5, ram_host, mem_size);
-            mmio_devs.push(acpi::MmioDev { uid: 5, addr: VIRTIO_BALLOON_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 5 });
+            let ram_host = mem
+                .get_host_address(GuestAddress(0))
+                .map(|p| p as usize)
+                .unwrap_or(0);
+            let dev =
+                virtio_balloon::VirtioBalloonMmio::new(virtio_irq_base + 5, ram_host, mem_size);
+            mmio_devs.push(acpi::MmioDev {
+                uid: 5,
+                addr: VIRTIO_BALLOON_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 5,
+            });
             balloon = Some(dev);
         }
         // TPM 2.0 TIS over MMIO, when requested. The TPM implementation is external (swtpm); the VMM
@@ -1031,15 +2448,26 @@ impl MicroVm {
         let mut tpm: Option<tpm_tis::TpmTis> = None;
         if config.tpm {
             let sock = format!("{}/swtpm.sock", config.work_dir.trim_end_matches('/'));
-            tpm = Some(tpm_tis::TpmTis::connect(&sock, TPM_TIS_GSI).map_err(|e| {
-                VmmError::Load(format!("tpm: {e}"))
-            })?);
-            mmio_devs.push(acpi::MmioDev { uid: 7, addr: TPM_TIS_ADDR, len: TPM_TIS_LEN, gsi: TPM_TIS_GSI });
+            tpm = Some(
+                tpm_tis::TpmTis::connect(&sock, TPM_TIS_GSI)
+                    .map_err(|e| VmmError::Load(format!("tpm: {e}")))?,
+            );
+            mmio_devs.push(acpi::MmioDev {
+                uid: 7,
+                addr: TPM_TIS_ADDR,
+                len: TPM_TIS_LEN,
+                gsi: TPM_TIS_GSI,
+            });
             tracing::info!(sock = %sock, "TPM 2.0 TIS attached (swtpm backend)");
         }
         // Reserve slot 6 in the DSDT for a runtime hot-added block device (no device attached yet).
         if config.hotplug {
-            mmio_devs.push(acpi::MmioDev { uid: 6, addr: VIRTIO_HOTPLUG_ADDR, len: VIRTIO_MMIO_LEN, gsi: virtio_irq_base + 6 });
+            mmio_devs.push(acpi::MmioDev {
+                uid: 6,
+                addr: VIRTIO_HOTPLUG_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: virtio_irq_base + 6,
+            });
         }
         let mut net: Option<VirtioNetMmio> = None;
         if let Some(ncfg) = config.net.as_ref() {
@@ -1075,16 +2503,32 @@ impl MicroVm {
             }
             net = Some(nd);
             mmio_devs.push(acpi::MmioDev {
-                uid: 1, addr: VIRTIO_NET_ADDR, len: VIRTIO_MMIO_LEN, gsi: net_gsi,
+                uid: 1,
+                addr: VIRTIO_NET_ADDR,
+                len: VIRTIO_MMIO_LEN,
+                gsi: net_gsi,
             });
         }
         tracing::info!(mmio = mmio_devs.len(), uids = ?mmio_devs.iter().map(|d| d.uid).collect::<Vec<_>>(), "create: mmio devices");
         // Build + place ACPI (RSDP at 0xE0000, tables at 0xE1000). The kernel finds RSDP by scanning.
         if config.acpi {
             let ecam = if pci_bridge.is_some() {
-                Some(acpi::Ecam { base: PCI_ECAM_ADDR, bus_end: 0 })
-            } else { None };
-            let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs, ecam, None, &[], config.tpm);
+                Some(acpi::Ecam {
+                    base: PCI_ECAM_ADDR,
+                    bus_end: 0,
+                })
+            } else {
+                None
+            };
+            let acpi = acpi::build_with_pci(
+                config.vcpus,
+                IOAPIC_GSI_BASE,
+                &mmio_devs,
+                ecam,
+                None,
+                &[],
+                config.tpm,
+            );
             mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
                 .map_err(|e| VmmError::Memory(e.to_string()))?;
             mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
@@ -1106,9 +2550,14 @@ impl MicroVm {
                 // transport so an acpi=off guest (Linux/FreeBSD/NetBSD Firecracker configs) discovers
                 // the devices without ACPI. Layout: base+i*512, IRQ = virtio_irq_base + i.
                 let mut c = base;
-                for (i, present) in [(0u32, !mmio_devs.is_empty() && config.disks.first().is_some()),
-                                     (1u32, net.is_some()),
-                                     (2u32, gpu_dev.is_some())] {
+                for (i, present) in [
+                    (
+                        0u32,
+                        !mmio_devs.is_empty() && config.disks.first().is_some(),
+                    ),
+                    (1u32, net.is_some()),
+                    (2u32, gpu_dev.is_some()),
+                ] {
                     if present {
                         c.push_str(&format!(
                             " virtio_mmio.device=512@0x{:x}:{}",
@@ -1128,7 +2577,8 @@ impl MicroVm {
             KernelFormat::BzImage => {
                 // Zero page (boot_params) at 0x7000: setup header + loader tag + e820.
                 let mut params = linux_loader::loader::bootparam::boot_params {
-                    hdr: setup_header.ok_or_else(|| VmmError::Load("bzImage has no setup header".into()))?,
+                    hdr: setup_header
+                        .ok_or_else(|| VmmError::Load("bzImage has no setup header".into()))?,
                     ..Default::default()
                 };
                 params.hdr.type_of_loader = 0xff; // "no assigned bootloader id"
@@ -1153,7 +2603,12 @@ impl MicroVm {
                 params.acpi_rsdp_addr = acpi::RSDP_ADDR;
                 // e820: low RAM (0..640 KiB) and high RAM from 1 MiB to the top of guest memory.
                 add_e820(&mut params, 0, 0x9_FC00, 1)?;
-                add_e820(&mut params, KERNEL_LOAD_ADDR, mem_size - KERNEL_LOAD_ADDR, 1)?;
+                add_e820(
+                    &mut params,
+                    KERNEL_LOAD_ADDR,
+                    mem_size - KERNEL_LOAD_ADDR,
+                    1,
+                )?;
                 mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
                     .map_err(|e| VmmError::Memory(e.to_string()))?;
                 // command line at 0x20000
@@ -1168,7 +2623,8 @@ impl MicroVm {
             KernelFormat::Multiboot => {
                 // multiboot::load already loaded the segments and wrote multiboot_info + mmap +
                 // cmdline; the entry point is all this arm needs to return.
-                pvh_entry.ok_or_else(|| VmmError::Load("multiboot kernel has no entry point".into()))?
+                pvh_entry
+                    .ok_or_else(|| VmmError::Load("multiboot kernel has no entry point".into()))?
             }
             KernelFormat::Pvh => {
                 // Command line: zero-terminated ASCII, reachable below 1 MiB.
@@ -1179,15 +2635,22 @@ impl MicroVm {
                         .map_err(|e| VmmError::Memory(e.to_string()))?;
                 }
                 // hvm_memmap_table_entry array: low RAM window and high RAM (from 1 MiB).
-                use linux_loader::loader::elf::start_info::{hvm_memmap_table_entry, hvm_start_info};
+                use linux_loader::loader::elf::start_info::{
+                    hvm_memmap_table_entry, hvm_start_info,
+                };
                 let mut entries: Vec<hvm_memmap_table_entry> = Vec::new();
                 let mut push = |addr: u64, size: u64, type_: u32| {
-                    entries.push(hvm_memmap_table_entry { addr, size, type_, reserved: 0 });
+                    entries.push(hvm_memmap_table_entry {
+                        addr,
+                        size,
+                        type_,
+                        reserved: 0,
+                    });
                 };
-                push(0, 0x9_FC00, E820_RAM);                              // low 640 KiB
-                push(0x9_FC00, 0x400, E820_RESERVED);                     // EBDA/BIOS area
+                push(0, 0x9_FC00, E820_RAM); // low 640 KiB
+                push(0x9_FC00, 0x400, E820_RESERVED); // EBDA/BIOS area
                 push(KERNEL_LOAD_ADDR, mem_size - KERNEL_LOAD_ADDR, E820_RAM); // 1 MiB..top
-                // Write the memmap table.
+                                                                               // Write the memmap table.
                 for (i, e) in entries.iter().enumerate() {
                     mem.write_obj(*e, GuestAddress(PVH_MEMMAP_ADDR + (i as u64) * 24))
                         .map_err(|e| VmmError::Memory(e.to_string()))?;
@@ -1199,17 +2662,22 @@ impl MicroVm {
                 si.flags = 0;
                 si.nr_modules = 0;
                 si.modlist_paddr = 0;
-                si.cmdline_paddr = if cmdline.is_empty() { 0 } else { PVH_CMDLINE_ADDR };
-                si.rsdp_paddr = if !config.acpi {
+                si.cmdline_paddr = if cmdline.is_empty() {
                     0
-                } else { acpi::RSDP_ADDR };
+                } else {
+                    PVH_CMDLINE_ADDR
+                };
+                si.rsdp_paddr = if !config.acpi { 0 } else { acpi::RSDP_ADDR };
                 si.memmap_paddr = PVH_MEMMAP_ADDR;
                 si.memmap_entries = entries.len() as u32;
                 mem.write_obj(si, GuestAddress(PVH_START_INFO_ADDR))
                     .map_err(|e| VmmError::Memory(e.to_string()))?;
-                tracing::info!(start_info = format!("{:#x}", PVH_START_INFO_ADDR),
-                    memmap = format!("{:#x}", PVH_MEMMAP_ADDR), entries = entries.len(),
-                    "PVH boot params written");
+                tracing::info!(
+                    start_info = format!("{:#x}", PVH_START_INFO_ADDR),
+                    memmap = format!("{:#x}", PVH_MEMMAP_ADDR),
+                    entries = entries.len(),
+                    "PVH boot params written"
+                );
                 pvh_entry.ok_or_else(|| VmmError::Load("PVH kernel has no entry point".into()))?
             }
         };
@@ -1222,9 +2690,16 @@ impl MicroVm {
 
         // COM1 RX: if a serial_in path is given, a background thread tails it into a queue the IoIn
         // handler drains. This is how a person (or a test) types into the guest console.
-        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
+        let serial_rx = Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::<u8>::new(),
+        ));
         if let Some(path) = config.serial_in.as_ref() {
-            match std::fs::OpenOptions::new().read(true).write(true).create(true).open(path) {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(path)
+            {
                 Ok(mut f) => {
                     let q = serial_rx.clone();
                     std::thread::spawn(move || {
@@ -1235,7 +2710,9 @@ impl MicroVm {
                                 Ok(0) => std::thread::sleep(std::time::Duration::from_millis(50)),
                                 Ok(n) => {
                                     let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
-                                    for &b in &buf[..n] { g.push_back(b); }
+                                    for &b in &buf[..n] {
+                                        g.push_back(b);
+                                    }
                                 }
                                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
                             }
@@ -1247,9 +2724,64 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), pit_pic: pit_pic::PitPic::new(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, tpm, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
-            kernel_format, entry_rip, uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
+        let vm_arc = std::sync::Arc::new(vm);
+        let mem_arc = mem.clone();
+        Ok(MicroVm {
+            _kvm: kvm,
+            vm: vm_arc.clone(),
+            memory: mem,
+            _fw_memory: None,
+            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            virtio_irq_base: virtio_irq_base,
+            ecam_base: PCI_ECAM_ADDR,
+            serial_path_for_tick: config.serial_log.clone(),
+            kernel_format: kernel_format,
+            entry_rip: entry_rip,
+            vcpus: config.vcpus.max(1),
+            smp: config.smp,
+            devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
+                fw_cfg: None,
+                cmos: cmos::Cmos::new(mem_size),
+                dma: dma::Dma8237::new(),
+                acpi_pm: acpi_pm::AcpiPm::new(),
+                ged: ged::Ged::new(),
+                ioapic2: ioapic::IoApic2::new(),
+                ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
+                split_last_tick: std::time::Instant::now(),
+                pit_pic: pit_pic::PitPic::new(),
+                virtio_msi_latch: [false; 7],
+                serial: serial,
+                blk: blk,
+                net: net,
+                gpu: gpu_dev,
+                input_kbd: input_kbd,
+                input_tab: input_tab,
+                balloon: balloon,
+                tpm: tpm,
+                hot_blk: None,
+                input_events: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                display_fb: gpu_fb,
+                pci: pci_bridge,
+                serial_rx: serial_rx,
+                blk_irqfd: None,
+                net_irqfd: None,
+                gpu_irqfd: None,
+                pci_irqfd: None,
+                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+                    uart_sink,
+                ))),
+            })),
+            ctx: DevCtx {
+                vm: vm_arc.clone(),
+                memory: mem_arc,
+                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                virtio_irq_base: virtio_irq_base,
+                ecam_base: PCI_ECAM_ADDR,
+                serial_path_for_tick: config.serial_log.clone(),
+            },
+        })
     }
 
     /// Build the `pc` machine: a UEFI (OVMF) PC. RAM at 0, OVMF firmware mapped in the top 4 MiB, a
@@ -1259,7 +2791,9 @@ impl MicroVm {
         if config.machine != MachineKind::Pc {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
-        let fw = config.firmware.as_ref()
+        let fw = config
+            .firmware
+            .as_ref()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
 
         // RAM must stay below the firmware (top 4 MiB). Cap the usable low RAM to end below ECAM and
@@ -1274,7 +2808,8 @@ impl MicroVm {
         tracing::info!(
             max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
             max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
-            "KVM caps");
+            "KVM caps"
+        );
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
         setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
 
@@ -1287,27 +2822,39 @@ impl MicroVm {
             flags: 0,
         };
         // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
-        unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+        unsafe {
+            vm.set_user_memory_region(region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
 
         // slot 1: OVMF firmware in the top 4 MiB. A SECOND GuestMemoryMmap backs it (it is at a high
         // guest-physical address, not contiguous with RAM). We keep it alive on the MicroVm.
         let fw_image = firmware::load(&fw.code, &fw.vars)
             .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
         let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
-            GuestMemoryMmap::from_ranges(&[(GuestAddress(firmware::FIRMWARE_BASE), fw_image.len())])
-                .map_err(|e| VmmError::Memory(e.to_string()))?,
+            GuestMemoryMmap::from_ranges(&[(
+                GuestAddress(firmware::FIRMWARE_BASE),
+                fw_image.len(),
+            )])
+            .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
-        fw_mem.write_slice(&fw_image, GuestAddress(firmware::FIRMWARE_BASE))
+        fw_mem
+            .write_slice(&fw_image, GuestAddress(firmware::FIRMWARE_BASE))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
             slot: 1,
             guest_phys_addr: firmware::FIRMWARE_BASE,
             memory_size: fw_image.len() as u64,
-            userspace_addr: fw_mem.get_host_address(GuestAddress(firmware::FIRMWARE_BASE)).unwrap() as u64,
+            userspace_addr: fw_mem
+                .get_host_address(GuestAddress(firmware::FIRMWARE_BASE))
+                .unwrap() as u64,
             flags: 0,
         };
         // SAFETY: `fw_region` describes the owned firmware mapping; KVM reads it during the call only.
-        unsafe { vm.set_user_memory_region(fw_region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+        unsafe {
+            vm.set_user_memory_region(fw_region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
 
         // PCI host bridge: NVMe (primary), AHCI (optional), all over ECAM (MCFG) placed in the PCIe
         // MMIO window just below the firmware (32-bit, non-overlapping with RAM at load).
@@ -1323,8 +2870,12 @@ impl MicroVm {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
-                .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
+            br.add(
+                0,
+                4,
+                0,
+                Box::new(nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
+            );
         }
         // virtio-gpu over PCIe (bus0/dev3): OVMF's VirtioGpuDxe binds it to give a GOP framebuffer,
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
@@ -1335,7 +2886,12 @@ impl MicroVm {
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
-        br.add(0, 5, 0, Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)));
+        br.add(
+            0,
+            5,
+            0,
+            Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
+        );
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
             let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
@@ -1361,8 +2917,18 @@ impl MicroVm {
             (5, 0, PCI_NET_GSI),
             (6, 0, PCI_SEED_GSI),
         ];
-        let lacpi = acpi::build_loader(config.vcpus, IOAPIC_GSI_BASE, &mmio_devs,
-            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs, config.tpm);
+        let lacpi = acpi::build_loader(
+            config.vcpus,
+            IOAPIC_GSI_BASE,
+            &mmio_devs,
+            Some(acpi::Ecam {
+                base: PC_ECAM_ADDR,
+                bus_end: 0xff,
+            }),
+            Some(0x608),
+            &pci_irqs,
+            config.tpm,
+        );
         // Also leave an RSDP+tables in RAM (harmless; the loader path puts them in OVMF-allocated NVS).
         let _ = mem.write_slice(&lacpi.rsdp, GuestAddress(acpi::RSDP_ADDR));
         let _ = mem.write_slice(&lacpi.tables, GuestAddress(acpi::TABLES_ADDR));
@@ -1378,33 +2944,98 @@ impl MicroVm {
         // with nographic set. 0x3F8 = COM1.
         fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         fwc.set_e820(&[
-            (0, 0x9_FC00, 1),                                  // low RAM
-            (0x9_FC00, 0x400, 2),                              // EBDA/BIOS reserved
-            (0x10_0000, mem_size - 0x10_0000, 1),              // RAM from 1MiB
-            (0xE000_0000, 0x0100_0000, 2),                     // ECAM reserved
+            (0, 0x9_FC00, 1),                                      // low RAM
+            (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
+            (0x10_0000, mem_size - 0x10_0000, 1),                  // RAM from 1MiB
+            (0xE000_0000, 0x0100_0000, 2),                         // ECAM reserved
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
         ]);
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
         // SMBIOS/DMI tables (OVMF SmbiosPlatformDxe reads etc/smbios/smbios-tables directly). Gives
         // Linux/Windows a populated DMI (otherwise "DMI not present or invalid").
         let smbios_tables = smbios::build_table();
-        fwc.add_file("etc/smbios/smbios-anchor", smbios::build_anchor(smbios_tables.len()));
+        fwc.add_file(
+            "etc/smbios/smbios-anchor",
+            smbios::build_anchor(smbios_tables.len()),
+        );
         fwc.add_file("etc/smbios/smbios-tables", smbios_tables);
         fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
         fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
         fwc.add_file("etc/table-loader", lacpi.loader.clone());
-        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
-        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
+        let serial = config
+            .serial_log
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+        let serial_rx = Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::<u8>::new(),
+        ));
 
-        tracing::info!(mem_mib = config.memory_mib, fw = firmware::FIRMWARE_BASE,
-            ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
+        tracing::info!(
+            mem_mib = config.memory_mib,
+            fw = firmware::FIRMWARE_BASE,
+            ecam = PC_ECAM_ADDR,
+            "pc (UEFI) machine created; entering at reset vector"
+        );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, tpm: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), pit_pic: pit_pic::PitPic::new(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
-            gpu_irqfd: None, pci_irqfd: None,
-            kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
-            uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
+        let vm_arc = std::sync::Arc::new(vm);
+        let mem_arc = mem.clone();
+        Ok(MicroVm {
+            _kvm: kvm,
+            vm: vm_arc.clone(),
+            memory: mem,
+            _fw_memory: Some(fw_mem),
+            ecam_base: PC_ECAM_ADDR,
+            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            virtio_irq_base: VIRTIO_IRQ_BASE,
+            serial_path_for_tick: config.serial_log.clone(),
+            kernel_format: KernelFormat::Uefi,
+            entry_rip: firmware::RESET_VECTOR,
+            vcpus: config.vcpus.max(1),
+            smp: config.smp,
+            devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
+                serial: serial,
+                blk: None,
+                net: None,
+                gpu: None,
+                input_kbd: None,
+                input_tab: None,
+                balloon: None,
+                tpm: None,
+                hot_blk: None,
+                input_events: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                display_fb: pc_display_fb,
+                pci: pci_bridge,
+                fw_cfg: Some(fwc),
+                cmos: cmos::Cmos::new(mem_size),
+                dma: dma::Dma8237::new(),
+                acpi_pm: acpi_pm::AcpiPm::new(),
+                ged: ged::Ged::new(),
+                ioapic2: ioapic::IoApic2::new(),
+                ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
+                split_last_tick: std::time::Instant::now(),
+                pit_pic: pit_pic::PitPic::new(),
+                virtio_msi_latch: [false; 7],
+                serial_rx: serial_rx,
+                blk_irqfd: None,
+                net_irqfd: None,
+                gpu_irqfd: None,
+                pci_irqfd: None,
+                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+                    uart_sink,
+                ))),
+            })),
+            ctx: DevCtx {
+                vm: vm_arc.clone(),
+                memory: mem_arc,
+                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                virtio_irq_base: VIRTIO_IRQ_BASE,
+                ecam_base: PC_ECAM_ADDR,
+                serial_path_for_tick: config.serial_log.clone(),
+            },
+        })
     }
 
     /// The pc machine with DIRECT Linux kernel boot (no OVMF): same PCI host bridge, NVMe, optional
@@ -1416,7 +3047,9 @@ impl MicroVm {
         if config.machine != MachineKind::Pc {
             return Err(VmmError::NotMicrovm(config.machine.clone()));
         }
-        let kernel_path = config.kernel.as_ref()
+        let kernel_path = config
+            .kernel
+            .as_ref()
             .ok_or_else(|| VmmError::Load("create_pc_kernel needs `kernel`".into()))?;
         let mem_size: u64 = (config.memory_mib as u64) << 20;
         let mem = Arc::new(
@@ -1427,15 +3060,22 @@ impl MicroVm {
         tracing::info!(
             max_vcpus = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpus),
             max_vcpu_id = kvm.check_extension_int(kvm_ioctls::Cap::MaxVcpuId),
-            "KVM caps");
+            "KVM caps"
+        );
         let vm = kvm.create_vm().map_err(|e| VmmError::Kvm(e.to_string()))?;
         setup_irqchip(&vm, config.vcpus.max(1) as u64, config)?;
         let region = kvm_bindings::kvm_userspace_memory_region {
-            slot: 0, guest_phys_addr: 0, memory_size: mem_size,
-            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64, flags: 0,
+            slot: 0,
+            guest_phys_addr: 0,
+            memory_size: mem_size,
+            userspace_addr: mem.get_host_address(GuestAddress(0)).unwrap() as u64,
+            flags: 0,
         };
         // SAFETY: `region` describes owned guest memory that outlives the VM; KVM reads it during the call only.
-        unsafe { vm.set_user_memory_region(region).map_err(|e| VmmError::Kvm(e.to_string()))? };
+        unsafe {
+            vm.set_user_memory_region(region)
+                .map_err(|e| VmmError::Kvm(e.to_string()))?
+        };
 
         const PC_ECAM_ADDR: u64 = 0xE000_0000;
         let mut br = pci::PciBridge::new();
@@ -1446,8 +3086,12 @@ impl MicroVm {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
             let file = open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            br.add(0, 4, 0, Box::new(nvme::Nvme::new(file)
-                .map_err(|e| VmmError::Load(format!("nvme: {e}")))?));
+            br.add(
+                0,
+                4,
+                0,
+                Box::new(nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
+            );
         }
         if config.display.is_some() {
             let gpu = virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI);
@@ -1456,7 +3100,12 @@ impl MicroVm {
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
-        br.add(0, 5, 0, Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)));
+        br.add(
+            0,
+            5,
+            0,
+            Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
+        );
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
             let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
@@ -1467,57 +3116,153 @@ impl MicroVm {
 
         // ACPI with absolute pointers, placed in low RAM at TABLES_ADDR (the kernel finds the RSDP via
         // boot_params.acpi_rsdp_addr). MCFG makes Linux use ECAM for PCI config.
-        let pci_irqs: [(u8, u8, u32); 5] = [(2, 0, PCI_BLK_GSI), (3, 0, PCI_GPU_GSI), (4, 0, PCI_NVME_GSI), (5, 0, PCI_NET_GSI), (6, 0, PCI_SEED_GSI)];
-        let acpi = acpi::build_with_pci(config.vcpus, IOAPIC_GSI_BASE, &[],
-            Some(acpi::Ecam { base: PC_ECAM_ADDR, bus_end: 0xff }), Some(0x608), &pci_irqs, config.tpm);
-        mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
-        mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
+        let pci_irqs: [(u8, u8, u32); 5] = [
+            (2, 0, PCI_BLK_GSI),
+            (3, 0, PCI_GPU_GSI),
+            (4, 0, PCI_NVME_GSI),
+            (5, 0, PCI_NET_GSI),
+            (6, 0, PCI_SEED_GSI),
+        ];
+        let acpi = acpi::build_with_pci(
+            config.vcpus,
+            IOAPIC_GSI_BASE,
+            &[],
+            Some(acpi::Ecam {
+                base: PC_ECAM_ADDR,
+                bus_end: 0xff,
+            }),
+            Some(0x608),
+            &pci_irqs,
+            config.tpm,
+        );
+        mem.write_slice(&acpi.rsdp, GuestAddress(acpi::RSDP_ADDR))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_slice(&acpi.tables, GuestAddress(acpi::TABLES_ADDR))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
 
         // Load the bzImage at 1 MiB.
         let mut image = std::fs::File::open(kernel_path)
             .map_err(|e| VmmError::Load(format!("open kernel {kernel_path}: {e}")))?;
         use linux_loader::loader::KernelLoader;
         let loaded = linux_loader::loader::BzImage::load(
-            &*mem, Some(GuestAddress(KERNEL_LOAD_ADDR)), &mut image, Some(GuestAddress(0)),
-        ).map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
-        let setup_header = loaded.setup_header.ok_or_else(|| VmmError::Load("bzImage missing setup header".into()))?;
+            &*mem,
+            Some(GuestAddress(KERNEL_LOAD_ADDR)),
+            &mut image,
+            Some(GuestAddress(0)),
+        )
+        .map_err(|e| VmmError::Load(format!("BzImage::load: {e:?}")))?;
+        let setup_header = loaded
+            .setup_header
+            .ok_or_else(|| VmmError::Load("bzImage missing setup header".into()))?;
 
         let cmdline = config.cmdline.clone().unwrap_or_default();
-        let mut params = linux_loader::loader::bootparam::boot_params { hdr: setup_header, ..Default::default() };
+        let mut params = linux_loader::loader::bootparam::boot_params {
+            hdr: setup_header,
+            ..Default::default()
+        };
         params.hdr.type_of_loader = 0xff;
         params.hdr.cmd_line_ptr = CMDLINE_ADDR as u32;
         params.hdr.boot_flag = 0xAA55;
         params.acpi_rsdp_addr = acpi::RSDP_ADDR;
         add_e820(&mut params, 0, 0x9_FC00, 1)?;
-        add_e820(&mut params, KERNEL_LOAD_ADDR, mem_size - KERNEL_LOAD_ADDR, 1)?;
+        add_e820(
+            &mut params,
+            KERNEL_LOAD_ADDR,
+            mem_size - KERNEL_LOAD_ADDR,
+            1,
+        )?;
         if !cmdline.is_empty() {
-            mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR)).map_err(|e| VmmError::Memory(e.to_string()))?;
-            mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64)).map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_slice(cmdline.as_bytes(), GuestAddress(CMDLINE_ADDR))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_obj(0u8, GuestAddress(CMDLINE_ADDR + cmdline.len() as u64))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
         }
         if let Some(ipath) = &config.initrd {
-            let initrd = std::fs::read(ipath).map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
+            let initrd =
+                std::fs::read(ipath).map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
             let size = initrd.len() as u64;
             let addr = ((mem_size - size - 0x20_0000) & !0xFFFu64) & 0xFFFF_FFFFu64;
-            mem.write_slice(&initrd, GuestAddress(addr)).map_err(|e| VmmError::Memory(e.to_string()))?;
+            mem.write_slice(&initrd, GuestAddress(addr))
+                .map_err(|e| VmmError::Memory(e.to_string()))?;
             params.hdr.ramdisk_image = addr as u32;
             params.hdr.ramdisk_size = size as u32;
             tracing::info!(addr = format!("{:#x}", addr), size, "loaded initrd");
         }
-        mem.write_obj(params, GuestAddress(ZERO_PAGE_START)).map_err(|e| VmmError::Memory(e.to_string()))?;
+        mem.write_obj(params, GuestAddress(ZERO_PAGE_START))
+            .map_err(|e| VmmError::Memory(e.to_string()))?;
 
-        let serial = config.serial_log.as_ref().and_then(|p| std::fs::File::create(p).ok()).map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
-        let serial_rx = Arc::new(std::sync::Mutex::new(std::collections::VecDeque::<u8>::new()));
-        tracing::info!(mem_mib = config.memory_mib, ecam = PC_ECAM_ADDR,
-            "pc (direct-kernel) machine created; entering bzImage 64-bit entry");
+        let serial = config
+            .serial_log
+            .as_ref()
+            .and_then(|p| std::fs::File::create(p).ok())
+            .map(|f| std::sync::Arc::new(std::sync::Mutex::new(f)));
+        let serial_rx = Arc::new(std::sync::Mutex::new(
+            std::collections::VecDeque::<u8>::new(),
+        ));
+        tracing::info!(
+            mem_mib = config.memory_mib,
+            ecam = PC_ECAM_ADDR,
+            "pc (direct-kernel) machine created; entering bzImage 64-bit entry"
+        );
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
-            input_kbd: None, input_tab: None, balloon: None, tpm: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
-            display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), pit_pic: pit_pic::PitPic::new(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
-            serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
-            gpu_irqfd: None, pci_irqfd: None,
-            kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
-            uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
+        let vm_arc = std::sync::Arc::new(vm);
+        let mem_arc = mem.clone();
+        Ok(MicroVm {
+            _kvm: kvm,
+            vm: vm_arc.clone(),
+            memory: mem,
+            _fw_memory: None,
+            ecam_base: PC_ECAM_ADDR,
+            split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+            virtio_irq_base: VIRTIO_IRQ_BASE,
+            serial_path_for_tick: config.serial_log.clone(),
+            kernel_format: KernelFormat::BzImage,
+            entry_rip: KERNEL_LOAD_ADDR + 0x200,
+            vcpus: config.vcpus.max(1),
+            smp: config.smp,
+            devices: std::sync::Arc::new(std::sync::Mutex::new(Devices {
+                serial: serial,
+                blk: None,
+                net: None,
+                gpu: None,
+                input_kbd: None,
+                input_tab: None,
+                balloon: None,
+                tpm: None,
+                hot_blk: None,
+                input_events: std::sync::Arc::new(std::sync::Mutex::new(
+                    std::collections::VecDeque::new(),
+                )),
+                display_fb: pc_display_fb,
+                pci: pci_bridge,
+                fw_cfg: None,
+                cmos: cmos::Cmos::new(mem_size),
+                dma: dma::Dma8237::new(),
+                acpi_pm: acpi_pm::AcpiPm::new(),
+                ged: ged::Ged::new(),
+                ioapic2: ioapic::IoApic2::new(),
+                ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
+                split_last_tick: std::time::Instant::now(),
+                pit_pic: pit_pic::PitPic::new(),
+                virtio_msi_latch: [false; 7],
+                serial_rx: serial_rx,
+                blk_irqfd: None,
+                net_irqfd: None,
+                gpu_irqfd: None,
+                pci_irqfd: None,
+                uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(
+                    uart_sink,
+                ))),
+            })),
+            ctx: DevCtx {
+                vm: vm_arc.clone(),
+                memory: mem_arc,
+                split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
+                virtio_irq_base: VIRTIO_IRQ_BASE,
+                ecam_base: PC_ECAM_ADDR,
+                serial_path_for_tick: config.serial_log.clone(),
+            },
+        })
     }
 
     /// Enter a PVH/ELF kernel exactly as Firecracker does (arch/x86_64/regs.rs, BootProtocol::PvhBoot):
@@ -1525,12 +3270,17 @@ impl MicroVm {
     /// descriptor has limit 0xffff_ffff, a real TSS (limit 0x67), %rbx = hvm_start_info, and NO rsp
     /// (the guest sets up its own stack). This is the value-for-value PVH contract; the 32-bit stub in
     /// the kernel then switches itself to long mode.
-    fn setup_pvh_boot(&self, vcpu: &kvm_ioctls::VcpuFd, entry: u64, multiboot: bool) -> Result<(), VmmError> {
+    fn setup_pvh_boot(
+        &self,
+        vcpu: &kvm_ioctls::VcpuFd,
+        entry: u64,
+        multiboot: bool,
+    ) -> Result<(), VmmError> {
         let gdt_table: [u64; 4] = [
-            gdt_entry(0, 0, 0),                    // NULL
-            gdt_entry(0xc09b, 0, 0xffff_ffff),     // CODE: 32-bit, g=1, db=1
-            gdt_entry(0xc093, 0, 0xffff_ffff),     // DATA: 32-bit, g=1, db=1
-            gdt_entry(0x008b, 0, 0x67),            // TSS: 32-bit available, limit 0x67
+            gdt_entry(0, 0, 0),                // NULL
+            gdt_entry(0xc09b, 0, 0xffff_ffff), // CODE: 32-bit, g=1, db=1
+            gdt_entry(0xc093, 0, 0xffff_ffff), // DATA: 32-bit, g=1, db=1
+            gdt_entry(0x008b, 0, 0x67),        // TSS: 32-bit available, limit 0x67
         ];
         for (i, e) in gdt_table.iter().enumerate() {
             self.memory
@@ -1539,7 +3289,8 @@ impl MicroVm {
         }
         // A real (zeroed) TSS body at the GDT's TSS base 0 is not needed because tr.base stays 0; but
         // the descriptor must be present. Write a zeroed IDT slot as Firecracker does (limit 7).
-        self.memory.write_obj(0u64, GuestAddress(BOOT_IDT_OFFSET))
+        self.memory
+            .write_obj(0u64, GuestAddress(BOOT_IDT_OFFSET))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
 
         let code_seg = kvm_segment_from_gdt(gdt_table[1], 1);
@@ -1592,11 +3343,17 @@ impl MicroVm {
         };
         vcpu.set_regs(&regs)?;
         if multiboot {
-            tracing::info!(entry = format!("{:#x}", entry), info = format!("{:#x}", multiboot::MB_INFO_ADDR),
-                "Multiboot boot: 32-bit protected mode, %eax=0x2BADB002, %ebx=multiboot_info");
+            tracing::info!(
+                entry = format!("{:#x}", entry),
+                info = format!("{:#x}", multiboot::MB_INFO_ADDR),
+                "Multiboot boot: 32-bit protected mode, %eax=0x2BADB002, %ebx=multiboot_info"
+            );
         } else {
-            tracing::info!(entry = format!("{:#x}", entry), start_info = format!("{:#x}", PVH_START_INFO_ADDR),
-                "PVH boot: 32-bit protected mode, %rbx=start_info (Firecracker parity)");
+            tracing::info!(
+                entry = format!("{:#x}", entry),
+                start_info = format!("{:#x}", PVH_START_INFO_ADDR),
+                "PVH boot: 32-bit protected mode, %rbx=start_info (Firecracker parity)"
+            );
         }
         Ok(())
     }
@@ -1615,7 +3372,7 @@ impl MicroVm {
             type_: 0xB, // code, execute/read, accessed
             present: 1,
             dpl: 0,
-            db: 0,      // 16-bit
+            db: 0, // 16-bit
             s: 1,
             l: 0,
             g: 0,
@@ -1625,17 +3382,34 @@ impl MicroVm {
         };
         // Real-mode data segments, flat base 0.
         let data = kvm_bindings::kvm_segment {
-            base: 0, limit: 0xFFFF, selector: 0, type_: 0x3, present: 1, dpl: 0,
-            db: 0, s: 1, l: 0, g: 0, avl: 0, unusable: 0, padding: 0,
+            base: 0,
+            limit: 0xFFFF,
+            selector: 0,
+            type_: 0x3,
+            present: 1,
+            dpl: 0,
+            db: 0,
+            s: 1,
+            l: 0,
+            g: 0,
+            avl: 0,
+            unusable: 0,
+            padding: 0,
         };
-        sregs.ds = data; sregs.es = data; sregs.fs = data; sregs.gs = data; sregs.ss = data;
+        sregs.ds = data;
+        sregs.es = data;
+        sregs.fs = data;
+        sregs.gs = data;
+        sregs.ss = data;
         // Reset state: no paging, no protected mode, no long mode.
         sregs.cr0 = 0;
         sregs.cr3 = 0;
         sregs.cr4 = 0;
         sregs.efer = 0;
-        sregs.gdt.base = 0; sregs.gdt.limit = 0;
-        sregs.idt.base = 0; sregs.idt.limit = 0xFFFF;
+        sregs.gdt.base = 0;
+        sregs.gdt.limit = 0;
+        sregs.idt.base = 0;
+        sregs.idt.limit = 0xFFFF;
         vcpu.set_sregs(&sregs)?;
         // EIP = 0xFFF0; CS:base 0xFFFF0000 => linear 0xFFFFFFF0.
         let regs = kvm_bindings::kvm_regs {
@@ -1713,750 +3487,17 @@ impl MicroVm {
         Ok(())
     }
 
-    /// Deliver any MSI a PCI device raised (e.g. NVMe completing a command) by injecting it into the
-    /// guest via KVM's signal_msi. This models the device's MSI interrupt without needing ACPI _PRT or
-    /// a level-triggered GSI wire: the driver programmed the MSI address (LAPIC) + data (vector) into
-    /// the device's MSI capability, and we reproduce exactly that message.
-    fn drain_pci_msi(&mut self) {
-        let mut msgs: Vec<(u64, u32)> = Vec::new();
-        if let Some(br) = self.pci.as_mut() {
-            for slot in br.slots.iter_mut() {
-                if let Some((addr, data)) = slot.dev_obj.take_pending_msi() {
-                    msgs.push((addr, data));
-                }
-            }
-        }
-        for (addr, data) in msgs {
-            let msi = kvm_bindings::kvm_msi {
-                address_lo: (addr & 0xffff_ffff) as u32,
-                address_hi: (addr >> 32) as u32,
-                data,
-                flags: 0,
-                devid: 0,
-                pad: [0; 12],
-            };
-            match self.vm.signal_msi(msi) {
-                Ok(_) => {}
-                Err(e) => tracing::warn!(err = %e, "signal_msi failed"),
-            }
-        }
-    }
-
-    /// Shared framebuffer of the display device (if a display is configured), for a VNC backend.
-    pub fn display_fb(&self) -> Option<virtio_gpu::SharedFb> { self.display_fb.clone() }
-
     /// The contiguous guest-RAM mapping as `(host_base, len)` — what `snapshot::save`/`load` need.
     /// `host_base` is 0 if the address is unavailable.
     pub fn ram_region(&self) -> (usize, u64) {
         // Guest phys 0 maps to the start of the single memory region, whose host address we read.
-        let host = self.memory.get_host_address(GuestAddress(0)).map(|p| p as usize).unwrap_or(0);
+        let host = self
+            .memory
+            .get_host_address(GuestAddress(0))
+            .map(|p| p as usize)
+            .unwrap_or(0);
         let len = self.memory.last_addr().0.saturating_add(1);
         (host, len)
-    }
-
-    /// Ask the guest to give back `pages` pages via virtio-balloon (no-op if balloon is disabled).
-    /// This writes config `num_pages` and raises a config interrupt; the guest's balloon driver then
-    /// inflates on its own. Drive it from a host loop / metrics threshold for memory overcommit.
-    pub fn request_balloon(&mut self, pages: u32) {
-        if let Some(b) = self.balloon.as_mut() {
-            b.request_inflate(pages);
-        }
-    }
-
-    /// Pages the guest has currently ballooned (returned to the host).
-    pub fn balloon_actual(&self) -> u32 {
-        self.balloon.as_ref().map(|b| b.actual_pages()).unwrap_or(0)
-    }
-
-    /// HOT-ADD a block device at the spare slot 6 (requires `machine.hotplug` so the ACPI node exists).
-    /// The guest's virtio-mmio driver discovers the new device on its next bus scan / GED event. Returns
-    /// an error if hotplug wasn't reserved at boot or a device is already attached.
-    pub fn hotplug_disk(&mut self, path: &str, work_dir: &str) -> Result<(), VmmError> {
-        if self.hot_blk.is_some() {
-            return Err(VmmError::Load("hotplug slot 6 already occupied".into()));
-        }
-        let file = open_disk(path, false, work_dir)
-            .map_err(|e| VmmError::Load(format!("hotplug open {path}: {e}")))?;
-        let dev = VirtioBlkMmio::new(file, self.virtio_irq_base + 6)
-            .map_err(|e| VmmError::Load(format!("hotplug blk: {e}")))?;
-        self.hot_blk = Some(dev);
-        // Nudge the guest to rescan the virtio-mmio bus: raise a GED device-hotplug event (bit 2) and
-        // IRQ9, matching qemu's ACPI hotplug notify. The guest's acpi_ged handler reads it.
-        self.ged.set_event(1 << 2);
-        let _ = self.vm.set_irq_line(9, true);
-        tracing::info!(path = %path, "hotplug: virtio-blk attached at slot 6");
-        Ok(())
-    }
-
-    /// HOT-REMOVE the slot-6 block device (the guest should unmount first; we detach the device and the
-    /// next MMIO access to the slot returns all-ones as an absent device would).
-    pub fn hotunplug_disk(&mut self) -> bool {
-        if self.hot_blk.take().is_some() {
-            self.ged.set_event(1 << 2);
-            let _ = self.vm.set_irq_line(9, true);
-            tracing::info!("hotplug: virtio-blk at slot 6 removed");
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Shared queue that the VNC backend pushes keyboard/pointer events into; the run loop drains it
-    /// into the virtio-input devices. Returned even when input is disabled (pushes are then ignored).
-    pub fn input_queue(&self) -> std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<virtio_input::InputEvent>>> {
-        self.input_events.clone()
-    }
-
-    /// Run until the guest halts/shuts down, forwarding COM1 output to the serial log.
-    /// Service one IO/MMIO access from an AP thread against the REAL devices. The BSP owns all
-    /// device state, so in the current design the AP forwards here through `forward_io_to_bsp` and the
-    /// BSP loop calls this — giving the AP the same device view as the BSP (CH's shared-Bus property).
-    /// Covers the ranges an AP realistically touches during boot: UART (PIO), virtio-mmio, IOAPIC0
-    /// (split), and PCI ECAM. Anything else is a benign read of 0 / ignored write.
-    fn service_io_from_ap(&mut self, mmio: bool, write: bool, addr: u64, data: &mut [u8]) -> bool {
-        if !mmio {
-            // = COM1 UART (PIO 0x3F8..0x3FF) =========================================
-            if let Some(off) = uart8250::port_offset(addr as u16) {
-                if write {
-                    let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
-                    for &b in data.iter() { u.write(off, b); }
-                } else {
-                    let v = self.uart.lock().unwrap_or_else(|e| e.into_inner()).read(off);
-                    for b in data.iter_mut() { *b = v; }
-                }
-            } else if write {
-                // other PIO writes ignored on the AP (in-kernel PIT/PIC absorb legacy ones)
-            } else {
-                for b in data.iter_mut() { *b = 0xff; }
-            }
-            return false;
-        }
-        // = PCI ECAM =================================================================
-        if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
-            let o = addr - self.ecam_base;
-            let bus = ((o >> 20) & 0xff) as u8;
-            let dev = ((o >> 15) & 0x1f) as u8;
-            let func = ((o >> 12) & 0x7) as u8;
-            let reg = (o & 0xfff) as u8;
-            if write {
-                let mut v=[0u8;4]; for (i,b) in data.iter().take(4).enumerate(){v[i]=*b;}
-                if let Some(br)=self.pci.as_mut(){ br.write_config(bus,dev,func,reg,data.len(),u32::from_le_bytes(v)); }
-            } else {
-                match self.pci.as_mut() {
-                    Some(br)=>{ let v=br.read_config(bus,dev,func,reg,data.len()); for (i,b) in data.iter_mut().enumerate(){*b=(v>>(8*i)) as u8;} }
-                    None=>{ for b in data.iter_mut(){*b=0xff;} }
-                }
-            }
-            return false;
-        }
-        // = IOAPIC0 (split-irqchip userspace model) ==================================
-        if self.split_irqchip && self.ioapic0.owns_addr(addr) {
-            if write { self.ioapic0.write(addr, data); } else { self.ioapic0.read(addr, data); }
-            return false;
-        }
-        // = virtio-mmio devices ======================================================
-        let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-        let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-        let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-        let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-        let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-        let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-        let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-        if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-            if write { if let Some(g)=self.gpu.as_mut(){g.write(gpu_off,data,&self.memory);} }
-            else if let Some(g)=self.gpu.as_ref(){g.read(gpu_off,data);}
-        } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-            if write { if let Some(k)=self.input_kbd.as_mut(){k.write(kbd_off,data,&self.memory);} }
-            else if let Some(k)=self.input_kbd.as_ref(){k.read(kbd_off,data);}
-        } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-            if write { if let Some(t)=self.input_tab.as_mut(){t.write(tab_off,data,&self.memory);} }
-            else if let Some(t)=self.input_tab.as_ref(){t.read(tab_off,data);}
-        } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-            if write { if let Some(b)=self.balloon.as_mut(){b.write(balloon_off,data,&self.memory);} }
-            else if let Some(b)=self.balloon.as_ref(){b.read(balloon_off,data);}
-        } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-            if write { if let Some(b)=self.hot_blk.as_mut(){b.write(hot_off,data,&self.memory);} }
-            else if let Some(b)=self.hot_blk.as_ref(){b.read(hot_off,data);}
-        } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-            if write { if let Some(n)=self.net.as_mut(){n.write(net_off,data,&self.memory);} }
-            else if let Some(n)=self.net.as_ref(){n.read(net_off,data);}
-        } else if blk_off < VIRTIO_MMIO_LEN {
-            if write { self.blk.as_mut().map(|b| b.write(blk_off,data,&self.memory)); }
-            else if let Some(blk)=self.blk.as_ref() { blk.read(blk_off,data); }
-            else { for b in data.iter_mut(){*b=0;} }
-        } else {
-            if !write { for b in data.iter_mut(){*b=0xff;} }
-        }
-        false
-    }
-
-    /// Service one vCPU exit against the devices. Called with `&mut self` (the shared machine) from
-    /// the vCPU thread that took the exit — the Firecracker/Cloud Hypervisor model: every vCPU thread
-    /// services its OWN MMIO/PIO exits against the same devices, no forwarding to another thread.
-    fn handle_exit(&mut self, ex: VcpuExit) -> ExitAction {
-        match ex {
-        VcpuExit::IoOut(_a, _d) if tracing::enabled!(tracing::Level::DEBUG) => {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
-            }
-        }
-        VcpuExit::IoOut(addr, data) => {
-            // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
-            if addr == 0x402 {
-                if let Some(arc) = self.serial.as_ref() {
-                    if let Ok(mut f) = arc.lock() {
-                        let _ = f.write_all(data);
-                        let _ = f.flush();
-                    }
-                }
-                return ExitAction::Continue;
-            }
-            if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
-                tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
-            }
-            // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
-            if acpi_pm::AcpiPm::owns(addr) {
-                if data.len() >= 2 && (addr == 0x600 || addr == 0x602 || addr == 0x604) {
-                    // 16-bit write at the register base.
-                    let v = u16::from_le_bytes([data[0], data[1]]);
-                    match addr {
-                        0x600 => { self.acpi_pm.write(0x600, v as u8); self.acpi_pm.write(0x601, (v >> 8) as u8); }
-                        0x602 => { self.acpi_pm.write(0x602, v as u8); self.acpi_pm.write(0x603, (v >> 8) as u8); }
-                        0x604 => self.acpi_pm.write_cnt(v),
-                        _ => {}
-                    }
-                } else {
-                    for (i, &b) in data.iter().enumerate() { self.acpi_pm.write(addr + i as u16, b); }
-                }
-                if self.acpi_pm.power_off {
-                    tracing::info!("guest requested ACPI S5 poweroff");
-                    return ExitAction::Stop;
-                }
-                return ExitAction::Continue;
-            }
-            // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
-            if addr == 0xB2 {
-                if let Some(&b) = data.first() { self.acpi_pm.smi_command(b); }
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::info!(val = ?data, "SMI_CMD 0xB2");
-                }
-                return ExitAction::Continue;
-            }
-            // = Port 0x92 (A20 / fast reset): accept silently ======================
-            if addr == 0x92 { return ExitAction::Continue; }
-            // = ISA DMA controller (8237) ==========================================
-            if dma::Dma8237::owns(addr) {
-                for &b in data { self.dma.write(addr, b); }
-                return ExitAction::Continue;
-            }
-            // = CMOS/RTC index (0x70) / data (0x71) =================================
-            if addr == 0x70 { if let Some(&b) = data.first() { self.cmos.write_index(b); } return ExitAction::Continue; }
-            if addr == 0x71 { if let Some(&b) = data.first() { self.cmos.write_data(b); } return ExitAction::Continue; }
-            // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
-            // little-endian (LSB first). Parse LE, not BE. ==========================
-            if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
-                let mut v = 0u16;
-                for (i, &b) in data.iter().take(2).enumerate() { v |= (b as u16) << (8 * i); }
-                self.fw_cfg.as_mut().unwrap().write_selector(v);
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
-                }
-                return ExitAction::Continue;
-            }
-            // = fw_cfg DMA address register (0x514..0x51b) =========================
-            // Firmware writes the HIGH dword to 0x514, then the LOW dword to 0x518, which
-            // triggers the transfer. Support the split (two 4-byte) and single 8-byte forms.
-            if self.fw_cfg.is_some()
-                && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
-            {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "fw_cfg DMA WR");
-                }
-                if data.len() >= 8 && addr == fw_cfg::DMA_PORT {
-                    let mut v = 0u64;
-                    for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
-                    let fa = self.fw_cfg.as_mut().unwrap();
-                    fa.write_dma(v);
-                    fa.dma_transfer(&self.memory);
-                } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
-                    let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)"); }
-                    self.fw_cfg.as_mut().unwrap().set_dma_high(v);
-                } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
-                    let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)"); }
-                    let fa = self.fw_cfg.as_mut().unwrap();
-                    fa.set_dma_low(v);
-                    fa.dma_transfer(&self.memory);
-                }
-                return ExitAction::Continue;
-            }
-            // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
-            if let Some(br) = self.pci.as_mut() {
-                if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
-                    br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
-                    }
-                    return ExitAction::Continue;
-                }
-                if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
-                    let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
-                    if en {
-                        // Fold the byte lane (0xCFC..0xCFF) into the config offset and shift
-                        // the written value into place, so `outw 0xCFE` targets DeviceID etc.
-                        let lane = (addr - pci::CONFIG_DATA) as u8;
-                        let coff = reg.wrapping_add(lane);
-                        let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                        let val = raw << (8 * lane.min(3) as u32);
-                        br.write_config(bus, dev, func, coff, data.len(), val);
-                    }
-                    return ExitAction::Continue;
-                }
-            }
-            // = i8254 PIT + i8259 PIC (userspace, split-irqchip) ====================
-            if pit_pic::PitPic::owns(addr) {
-                self.pit_pic.write(addr, data.first().copied().unwrap_or(0));
-                return ExitAction::Continue;
-            }
-            // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
-            // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
-            // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
-            // sees a consistent chip.
-            if let Some(off) = uart8250::port_offset(addr) {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
-                    // driver that would use IRQs onto pure polling (IER always reads 0).
-                    if off == 0 {
-                        if let Some(arc) = self.serial.as_ref() {
-                            if let Ok(mut f) = arc.lock() { use std::io::Write; let _ = f.write_all(&data); let _ = f.flush(); }
-                        }
-                    }
-                } else {
-                    for &b in data {
-                        self.uart.lock().unwrap_or_else(|e| e.into_inner()).write(off, b);
-                    }
-                }
-            } else {
-                // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
-                // legacy ones); we only warn, throttled, so a silent model gap is visible.
-                warn_unmodeled_io("out", addr);
-            }
-        }
-        VcpuExit::IoIn(addr, data) if tracing::enabled!(tracing::Level::DEBUG) => {
-            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
-            }
-            let v = match addr {
-                0x3f8 => self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or(0),
-                0x3fd => { let dr = if self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {0u8} else {1}; 0x60|dr },
-                0x3f8..=0x3ff => 0x60,
-                _ => 0xff,
-            };
-            for b in data.iter_mut() { *b = v; }
-        }
-        VcpuExit::IoIn(addr, data) => {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 400000 == 0 {
-                    tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
-                }
-            }
-            // = ACPI PM block (0x600-0x60f) debug =================================
-            if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
-                tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
-            }
-            // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
-            if acpi_pm::AcpiPm::owns(addr) {
-                // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
-                let overflow = {
-                    use std::sync::OnceLock;
-                    static START: OnceLock<std::time::Instant> = OnceLock::new();
-                    let t0 = START.get_or_init(std::time::Instant::now);
-                    let ns = t0.elapsed().as_nanos() as u64;
-                    let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
-                    ticks & (1 << 23) != 0
-                };
-                for (i, b) in data.iter_mut().enumerate() {
-                    *b = self.acpi_pm.read(addr + i as u16, overflow);
-                }
-                return ExitAction::Continue;
-            }
-            // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
-            if addr == 0x608 {
-                use std::sync::OnceLock;
-                static START: OnceLock<std::time::Instant> = OnceLock::new();
-                let t0 = START.get_or_init(std::time::Instant::now);
-                let ns = t0.elapsed().as_nanos() as u64;
-                // PM timer counts at 3.579545 MHz = 3579545 ticks/s. It is a 24-bit
-                // register (qemu acpi_pm_tmr_get(): `return d & 0xffffff`); returning the
-                // full 32-bit counter makes OVMF's MicroSecondDelay arithmetic see a wrapped
-                // value above bit 23 and never terminate its delay loop (measured).
-                let ticks = ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF;
-        
-                let bytes = ticks.to_le_bytes();
-                for (i, b) in data.iter_mut().enumerate() { *b = bytes.get(i).copied().unwrap_or(0); }
-                return ExitAction::Continue;
-            }
-            // = ISA DMA controller (8237) read =====================================
-            if dma::Dma8237::owns(addr) {
-                // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
-                // port twice and needs the two reads to differ. Return a free-running counter
-                // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
-                if addr == 0x0 && tracing::enabled!(tracing::Level::DEBUG) {
-                    static CTR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-                    let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    for b in data.iter_mut() { *b = v; }
-                    return ExitAction::Continue;
-                }
-                let v = self.dma.read(addr);
-                for b in data.iter_mut() { *b = v; }
-                return ExitAction::Continue;
-            }
-            // = CMOS/RTC data read (0x71) ==========================================
-            if addr == 0x71 {
-                let v = self.cmos.read_data();
-                for b in data.iter_mut() { *b = v; }
-                return ExitAction::Continue;
-            }
-            // = fw_cfg data port (0x511): next byte of the selected item ============
-            if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
-                for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let (k, off) = { let f = self.fw_cfg.as_ref().unwrap(); (f.cur_key(), f.cur_offset()) };
-                    tracing::info!(key = format!("{:#x}", k), off, len = data.len(), "fw_cfg data RD");
-                }
-                return ExitAction::Continue;
-            }
-            // = fw_cfg DMA signature read (0x514..0x51b): "QEMU CFG" ================
-            if self.fw_cfg.is_some()
-                && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
-            {
-                let rel = (addr - fw_cfg::DMA_PORT) as usize;
-                let sig = fw_cfg::DMA_SIGNATURE.to_be_bytes(); // bytes as laid out in memory
-                for (k, b) in data.iter_mut().enumerate() {
-                    *b = sig.get(rel + k).copied().unwrap_or(0);
-                }
-                return ExitAction::Continue;
-            }
-            // = PCI legacy config data read (0xCFC..0xCFF) ==========================
-            if let Some(br) = self.pci.as_mut() {
-                if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
-                    let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
-                    // The port address within 0xCFC..0xCFF selects the byte lane inside the
-                    // 32-bit config DWORD. OVMF reads the DeviceID with `inw 0xCFE` (lane 2);
-                    // ignoring the lane returned the VendorID instead (measured: it looped
-                    // reading 0x8086 as the device id). Fold the lane into the config offset.
-                    let lane = (addr - pci::CONFIG_DATA) as u8;
-                    let coff = reg.wrapping_add(lane);
-                    let v = if en { br.read_config(bus, dev, func, coff, data.len()) } else { 0xFFFF_FFFF };
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", coff),
-                            val = format!("{:#x}", v), "CFC RD");
-                    }
-                    for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
-                    return ExitAction::Continue;
-                }
-            }
-            // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
-            // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
-            // returns 0xFF ("nothing there") - the honest value of an absent device - and we
-            // warn (throttled) so a model gap is observable instead of a silent stall.
-            // i8254 PIT + i8259 PIC reads (userspace, split-irqchip): service via the model.
-            if pit_pic::PitPic::owns(addr) {
-                let v = self.pit_pic.read(addr);
-                for b in data.iter_mut() { *b = v; }
-                return ExitAction::Continue;
-            }
-            if let Some(off) = uart8250::port_offset(addr) {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
-                    // IIR(2)=no-int; else 0.
-                    let rxbyte = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                    let v = match off {
-                        0 => rxbyte.unwrap_or(0),
-                        1 => 0,
-                        2 => 0x01,
-                        5 => if rxbyte.is_some() { 0x61 } else { 0x60 },
-                        _ => 0,
-                    };
-                    for b in data.iter_mut() { *b = v; }
-                    return ExitAction::Continue;
-                }
-                // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
-                // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
-                let incoming: Vec<u8> = {
-                    let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
-                    if q.is_empty() { Vec::new() } else { q.drain(..).collect() }
-                };
-                let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
-                if !incoming.is_empty() {
-                    u.enqueue_input(&incoming);
-                }
-                let v = u.read(off);
-                // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
-                // so the level-triggered GSI4 can be re-raised on the next event.
-                if off == 2 {
-                    u.irq.store(false, std::sync::atomic::Ordering::SeqCst);
-                }
-                for b in data.iter_mut() {
-                    *b = v;
-                }
-            } else {
-                warn_unmodeled_io("in", addr);
-                for b in data.iter_mut() {
-                    *b = 0xff;
-                }
-            }
-        }
-        VcpuExit::MmioRead(addr, data) => {
-            // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
-            if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
-                if let Some(br) = self.pci.as_mut() {
-                    let o = addr - self.ecam_base;
-                    let bus = ((o >> 20) & 0xff) as u8;
-                    let dev = ((o >> 15) & 0x1f) as u8;
-                    let func = ((o >> 12) & 0x7) as u8;
-                    // The config-space byte offset is the low 12 bits. Do NOT mask to 0xFC:
-                    // firmware reads the 3-byte ClassCode at offset 0x09 (NvmExpressDxe's
-                    // Supported()), and a 3-byte read at 0x09 must return pi/sub/cls. Masking
-                    // to 0xFC turned 0x09 into 0x08 and returned rev/pi/sub, making the NVMe
-                    // class code wrong -> the driver returned UNSUPPORTED and never bound.
-                    let reg = (o & 0xfff) as u8;
-                    let v = br.read_config(bus, dev, func, reg, data.len());
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(b = bus, d = dev, f = func,
-                            off = format!("{:#x}", reg), val = format!("{:#x}", v), "ECAM RD");
-                    }
-                    for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
-                } else { for b in data.iter_mut() { *b = 0xff; } }
-                return ExitAction::Continue;
-            }
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
-            }
-            // = PCI MMIO BAR read =================================================
-            let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
-            if let Some((si, bar, off)) = mmio_hit {
-                if let Some(pb) = self.pci.as_mut() {
-                    pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
-                }
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::info!(bar, off = format!("{:#x}", off), len = data.len(), "BAR RD");
-                }
-                return ExitAction::Continue;
-            }
-            // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
-            if ged::Ged::owns(addr) {
-                self.ged.read(addr, &mut data[..]);
-                return ExitAction::Continue;
-            }
-            // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
-            if ioapic::IoApic2::owns(addr) {
-                self.ioapic2.read(addr, &mut data[..]);
-                return ExitAction::Continue;
-            }
-            // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-            // KVM's split irqchip has no in-kernel IOAPIC0, so the guest's IOAPIC0 MMIO would
-            // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
-            // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
-            if self.split_irqchip && self.ioapic0.owns_addr(addr) {
-                self.ioapic0.read(addr, &mut data[..]);
-                return ExitAction::Continue;
-            }
-            // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
-            let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
-            if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
-                if let Some(t) = self.tpm.as_mut() { t.read(tpm_off, data); }
-                return ExitAction::Continue;
-            }
-            let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-            let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-            let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-            let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-            let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-            let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-            let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-            if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                if let Some(g) = self.gpu.as_ref() { g.read(gpu_off, data); }
-            } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                if let Some(k) = self.input_kbd.as_ref() { k.read(kbd_off, data); }
-            } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                if let Some(t) = self.input_tab.as_ref() { t.read(tab_off, data); }
-            } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-                if let Some(b) = self.balloon.as_ref() { b.read(balloon_off, data); }
-            } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-                if let Some(b) = self.hot_blk.as_ref() { b.read(hot_off, data); }
-            } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                if let Some(n) = self.net.as_ref() { n.read(net_off, data); }
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::info!(off = format!("{:#x}", net_off),
-                        val = format!("{:#x}", data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32)), "NET RD");
-                }
-            } else if blk_off < VIRTIO_MMIO_LEN {
-                if let Some(blk) = self.blk.as_ref() {
-                    blk.read(blk_off, data);
-                } else {
-                    for b in data.iter_mut() { *b = 0; }
-                }
-            } else {
-                for b in data.iter_mut() { *b = 0xff; }
-            }
-        }
-        VcpuExit::MmioWrite(addr, data) => {
-            // = PCI ECAM window write =============================================
-            if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
-                if let Some(br) = self.pci.as_mut() {
-                    let o = addr - self.ecam_base;
-                    let bus = ((o >> 20) & 0xff) as u8;
-                    let dev = ((o >> 15) & 0x1f) as u8;
-                    let func = ((o >> 12) & 0x7) as u8;
-                    // Keep the exact byte offset (see the read path); masking to 0xFC broke
-                    // 3-byte ClassCode accesses (NvmExpressDxe Supported()).
-                    let reg = (o & 0xfff) as u8;
-                    let mut v = [0u8; 4];
-                    for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(d = dev, off = format!("{:#x}", reg),
-                            val = format!("{:#x}", u32::from_le_bytes(v)), "ECAM WR");
-                    }
-                    br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
-                }
-                return ExitAction::Continue;
-            }
-            // = PCI MMIO BAR access (device registers) =============================
-            let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
-            if let Some((si, bar, off)) = mmio_hit {
-                if let Some(pb) = self.pci.as_mut() {
-                    pb.slots[si].dev_obj.mmio_write(bar, off, data, &self.memory);
-                }
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
-                }
-                // A BAR write can complete a device command and raise an MSI (e.g. NVMe
-                // doorbell -> command done). Inject it now.
-                self.drain_pci_msi();
-                return ExitAction::Continue;
-            }
-            // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
-            if ged::Ged::owns(addr) {
-                self.ged.write(addr, data);
-                if self.ged.power_off {
-                    tracing::info!("guest requested poweroff via ACPI GED");
-                    return ExitAction::Stop;
-                }
-                if self.ged.reset {
-                    tracing::info!("guest requested reset via ACPI GED (unsupported)");
-                    self.ged.reset = false;
-                }
-                return ExitAction::Continue;
-            }
-            // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
-            if ioapic::IoApic2::owns(addr) {
-                self.ioapic2.write(addr, data);
-                return ExitAction::Continue;
-            }
-            // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-            if self.split_irqchip && self.ioapic0.owns_addr(addr) {
-                self.ioapic0.write(addr, data);
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let v = data.iter().take(4).enumerate().fold(0u32, |a,(i,b)| a|((*b as u32)<<(8*i)));
-                    tracing::info!(addr=format!("{:#x}",addr), val=format!("{:#x}",v), sel=self.ioapic0.sel(), "IOAPIC0 WR");
-                }
-                return ExitAction::Continue;
-            }
-            // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
-            let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
-            if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
-                if let Some(t) = self.tpm.as_mut() { t.write(tpm_off, data); }
-                return ExitAction::Continue;
-            }
-            let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-            let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-            let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-            let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-            let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-            let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-            let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-            if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                if tracing::enabled!(tracing::Level::DEBUG) {
-                    let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
-                    tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
-                }
-                if let Some(g) = self.gpu.as_mut() {
-                    g.write(gpu_off, data, &self.memory);
-                    if g.core.irq_pending { if let Some(fd)=self.gpu_irqfd.as_ref(){ let _=fd.write(1); g.core.irq_pending=false; } }
-                }
-            } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                if let Some(k) = self.input_kbd.as_mut() { k.write(kbd_off, data, &self.memory); }
-            } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                if let Some(t) = self.input_tab.as_mut() { t.write(tab_off, data, &self.memory); }
-            } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-                if let Some(b) = self.balloon.as_mut() { b.write(balloon_off, data, &self.memory); }
-            } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-                if let Some(b) = self.hot_blk.as_mut() { b.write(hot_off, data, &self.memory); }
-            } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                if let Some(n) = self.net.as_mut() {
-                    n.write(net_off, data, &self.memory);
-                    if n.irq_pending { if let Some(fd)=self.net_irqfd.as_ref(){ let _=fd.write(1); n.irq_pending=false; } }
-                }
-            } else if blk_off < VIRTIO_MMIO_LEN {
-                if let Some(b) = self.blk.as_mut() {
-                    b.write(blk_off, data, &self.memory);
-                    // Full/irqfd model: signal completion via the irqfd eventfd (in-kernel IOAPIC0
-                    // routes it). SPLIT model: no in-kernel IOAPIC0 — deliver NOW through the userspace
-                    // IOAPIC0 RTE + SIGNAL_MSI. Delivering here (right at the QUEUE_NOTIFY exit) rather
-                    // than deferring to drive_irq_lines matters: the vCPU may block in KVM_RUN awaiting
-                    // this very completion, so the loop would never reach drive_irq_lines.
-                    if b.irq_pending {
-                        if self.split_irqchip {
-                            let gsi = self.virtio_irq_base;
-                            if let Some((addr, data_v)) = self.ioapic0.msi_for_gsi(gsi, true) {
-                                let msi = kvm_bindings::kvm_msi {
-                                    address_lo: (addr & 0xffff_ffff) as u32,
-                                    address_hi: (addr >> 32) as u32,
-                                    data: data_v, flags: 0, devid: 0, pad: [0; 12],
-                                };
-                                let _ = self.vm.signal_msi(msi);
-                            }
-                        } else if let Some(fd) = self.blk_irqfd.as_ref() {
-                            let _ = fd.write(1);
-                        }
-                        b.irq_pending = false;
-                    }
-                }
-            }
-        }
-        VcpuExit::Shutdown => {
-            tracing::warn!("guest shutdown (triple fault)");
-            return ExitAction::Stop;
-        }
-        VcpuExit::Hlt => {
-            // KVM normally blocks a HLT-ed vCPU in-kernel (kvm_vcpu_block) and wakes it on the next
-            // interrupt; a userspace HLT exit is the rare case where it returned instead. Cloud
-            // Hypervisor treats this as "KVM should handle it" and does NOT stop the guest. We must
-            // NOT stop either: re-enter KVM_RUN so the interrupt (timer/IPI) that is due can be
-            // delivered and the guest resumes. Stopping here froze any guest that HLT-ed at "clk:".
-            tracing::debug!("guest HLT exit; re-entering KVM_RUN");
-        }
-        VcpuExit::Debug(_) => {
-            // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
-            // this exit should not occur; if it does, just continue.
-        }
-        VcpuExit::IrqWindowOpen => {
-            tracing::debug!("irq window open");
-        }
-        VcpuExit::Intr => {
-            tracing::debug!("guest interrupt window");
-        }
-        other => {
-            let _ = &other;
-        }
-        }
-        ExitAction::Continue
     }
 
     pub fn run(&mut self) -> Result<(), VmmError> {
@@ -2498,8 +3539,18 @@ impl MicroVm {
         let entries = cpuid.as_mut_slice();
         // Always present the hypervisor bit (leaf1 ECX bit31); KVM's supported cpuid already sets it
         // for -cpu host, but be explicit so kvm-clock never silently disables.
-        for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
-        apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32, tsc_khz.unwrap_or(0));
+        for e in entries.iter_mut() {
+            if e.function == 1 && e.index == 0 {
+                e.ecx |= 1 << 31;
+            }
+        }
+        apply_cpu_model_n(
+            entries,
+            TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
+            0,
+            self.vcpus as u32,
+            tsc_khz.unwrap_or(0),
+        );
         // = KVM PV TIMING INFO (CPUID 0x40000010): TSC + local-APIC bus frequency ==========
         // MEASURED/参照 CH (arch/src/x86_64/mod.rs): the host's KVM supported-CPUID does NOT include
         // 0x40000010; Cloud Hypervisor APPENDS it explicitly with EAX=tsc_khz, EBX=1000000 (KVM's
@@ -2512,7 +3563,9 @@ impl MicroVm {
             let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
             add_tsc_timing_leaf(&mut v, khz);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
-                for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) { *slot = *ent; }
+                for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) {
+                    *slot = *ent;
+                }
                 cpuid = cpuid2;
             }
         }
@@ -2521,13 +3574,19 @@ impl MicroVm {
         // qemu sets KVM_SET_TSC_KHZ AFTER KVM_SET_CPUID2 (strace order). We used to do it before
         // SET_CPUID2 in setup_irqchip-adjacent code; KVM reads the TSC rate when priming the
         // TSC-deadline, so match qemu's ordering: pin the vCPU TSC rate right after CPUID.
-        if let Some(khz) = tsc_khz { let _ = vcpu.set_tsc_khz(khz); }
+        if let Some(khz) = tsc_khz {
+            let _ = vcpu.set_tsc_khz(khz);
+        }
         // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
         // Firecracker setup_fpu() sets a specific control word + MXCSR (fcw=0x37f, mxcsr=0x1f80);
         // without it the guest can start with a KVM-default FPU state that userspace doing FP
         // (systemd, hashing) trips over. Set it explicitly.
         {
-            let fpu = kvm_bindings::kvm_fpu { fcw: 0x37f, mxcsr: 0x1f80, ..Default::default() };
+            let fpu = kvm_bindings::kvm_fpu {
+                fcw: 0x37f,
+                mxcsr: 0x1f80,
+                ..Default::default()
+            };
             let _ = vcpu.set_fpu(&fpu);
         }
         // LINT0 = ExtINT (route the 8259 PIC through the LAPIC), LINT1 = NMI — exactly Firecracker's
@@ -2544,7 +3603,9 @@ impl MicroVm {
         {
             let events = kvm_bindings::kvm_vcpu_events::default();
             let _ = vcpu.set_vcpu_events(&events);
-            let mp = kvm_bindings::kvm_mp_state { mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE };
+            let mp = kvm_bindings::kvm_mp_state {
+                mp_state: kvm_bindings::KVM_MP_STATE_RUNNABLE,
+            };
             let _ = vcpu.set_mp_state(mp);
             // Reset debug registers (qemu KVM_SET_DEBUGREGS): a stale DR6/DR7 can raise #DB and wedge
             // the vCPU. Default = all zero is the architectural reset.
@@ -2576,28 +3637,34 @@ impl MicroVm {
         //   and MTRRdefType(0x2ff)=0 (qemu does NOT enable MTRR in this path and still boots).
         {
             use kvm_bindings::{kvm_msr_entry, Msrs};
-            let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
+            let e = |index: u32, data: u64| kvm_msr_entry {
+                index,
+                reserved: 0,
+                data,
+            };
             let entries = [
-                e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
+                e(0xFE, 0x508), // MTRRcap: 8 variable ranges, fixed, WC
                 // IA32_TSC = 0. Cloud Hypervisor's boot_msr_entries includes `msr!(MSR_IA32_TSC)`
                 // (a zero-valued entry) — it writes 0 at boot. KVM arms the TSC-deadline timer
                 // relative to the guest TSC; a nonzero base read back and rewritten by a full-MSR
                 // round-trip can leave the idle vCPU's deadline mis-primed. Match CH: start at 0.
-                e(0x10, 0),                   // IA32_TSC = 0 (CH parity)
-                e(0x8b, 0xd00042100000000),   // IA32_BIOS_SIGN_ID (microcode signature)
-                e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
-                e(0x1a0, 1),                  // MISC_ENABLE: fast-string
-                e(0x2ff, (1 << 11) | 0x6),    // MTRRdefType: MTRR ENABLE (bit11) + write-back (0x6).
-                                              // Firecracker sets exactly this (create_boot_msr_entries).
-                                              // Setting 0 disables MTRR => guest RAM is UNCACHED (UC),
-                                              // which is pathologically slow / breaks timing. Match the
-                                              // reference and the AP's value (below) to avoid the
-                                              // "inconsistent MTRRdefType" SMP path too.
-                e(0x345, 0x2000),             // PERF_CTL (qemu sets this)
-                e(0x6e0, 0),                  // TSC_DEADLINE cleared (qemu clears it)
+                e(0x10, 0),                 // IA32_TSC = 0 (CH parity)
+                e(0x8b, 0xd00042100000000), // IA32_BIOS_SIGN_ID (microcode signature)
+                e(0x10a, 0xc02a0eb),        // IA32_ARCH_CAPABILITIES
+                e(0x1a0, 1),                // MISC_ENABLE: fast-string
+                e(0x2ff, (1 << 11) | 0x6),  // MTRRdefType: MTRR ENABLE (bit11) + write-back (0x6).
+                // Firecracker sets exactly this (create_boot_msr_entries).
+                // Setting 0 disables MTRR => guest RAM is UNCACHED (UC),
+                // which is pathologically slow / breaks timing. Match the
+                // reference and the AP's value (below) to avoid the
+                // "inconsistent MTRRdefType" SMP path too.
+                e(0x345, 0x2000), // PERF_CTL (qemu sets this)
+                e(0x6e0, 0),      // TSC_DEADLINE cleared (qemu clears it)
             ];
             if let Ok(mut msrs) = Msrs::new(entries.len()) {
-                for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(entries.iter()) { *slot = *ent; }
+                for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(entries.iter()) {
+                    *slot = *ent;
+                }
                 match vcpu.set_msrs(&msrs) {
                     Ok(n) => tracing::info!(written = n, "boot MSRs (qemu acpi=off parity)"),
                     Err(er) => tracing::warn!("boot msrs: {er}"),
@@ -2614,11 +3681,19 @@ impl MicroVm {
                 let n = list.as_slice().len();
                 if n > 0 {
                     if let Ok(mut msrs) = Msrs::new(n) {
-                        for (slot, idx) in msrs.as_mut_slice().iter_mut().zip(list.as_slice().iter()) {
-                            *slot = kvm_msr_entry { index: *idx, reserved: 0, data: 0 };
+                        for (slot, idx) in
+                            msrs.as_mut_slice().iter_mut().zip(list.as_slice().iter())
+                        {
+                            *slot = kvm_msr_entry {
+                                index: *idx,
+                                reserved: 0,
+                                data: 0,
+                            };
                         }
                         let got = vcpu.get_msrs(&mut msrs).unwrap_or(0);
-                        if got > 0 { let _ = vcpu.set_msrs(&msrs); }
+                        if got > 0 {
+                            let _ = vcpu.set_msrs(&msrs);
+                        }
                         tracing::info!(n, got, "MSR round-trip (qemu parity)");
                     }
                 }
@@ -2639,10 +3714,17 @@ impl MicroVm {
         {
             if let Ok(mut lapic) = vcpu.get_lapic() {
                 let get = |l: &kvm_bindings::kvm_lapic_state, o: usize| -> u32 {
-                    u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8])
+                    u32::from_le_bytes([
+                        l.regs[o] as u8,
+                        l.regs[o + 1] as u8,
+                        l.regs[o + 2] as u8,
+                        l.regs[o + 3] as u8,
+                    ])
                 };
                 let set = |l: &mut kvm_bindings::kvm_lapic_state, o: usize, v: u32| {
-                    for (i, b) in v.to_le_bytes().iter().enumerate() { l.regs[o+i] = *b as i8; }
+                    for (i, b) in v.to_le_bytes().iter().enumerate() {
+                        l.regs[o + i] = *b as i8;
+                    }
                 };
                 // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
                 if std::env::var("EASYEMU_NO_LVT_FORCE").is_err() {
@@ -2661,10 +3743,14 @@ impl MicroVm {
                 use std::os::unix::io::AsRawFd;
                 const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
                 let vapic_addr: u64 = 0xfffbc000; // reuse the identity-map page qemu/CH reserve
-                // SAFETY: vcpu fd is valid; arg is a pointer to a u64 (kvm_vapic_addr) that lives for
-                // the duration of this ioctl, which reads it.
+                                                  // SAFETY: vcpu fd is valid; arg is a pointer to a u64 (kvm_vapic_addr) that lives for
+                                                  // the duration of this ioctl, which reads it.
                 let _ = unsafe {
-                    libc::ioctl(vcpu.as_raw_fd(), KVM_SET_VAPIC_ADDR as _, &vapic_addr as *const u64)
+                    libc::ioctl(
+                        vcpu.as_raw_fd(),
+                        KVM_SET_VAPIC_ADDR as _,
+                        &vapic_addr as *const u64,
+                    )
                 };
             }
         }
@@ -2673,11 +3759,19 @@ impl MicroVm {
         {
             use kvm_bindings::{kvm_msr_entry, Msrs};
             if let Ok(mut m) = Msrs::new(1) {
-                m.as_mut_slice()[0] = kvm_msr_entry { index: 0x1B, reserved: 0, data: 0 };
+                m.as_mut_slice()[0] = kvm_msr_entry {
+                    index: 0x1B,
+                    reserved: 0,
+                    data: 0,
+                };
                 if vcpu.get_msrs(&mut m).is_ok() {
                     let v = m.as_slice()[0].data;
-                    tracing::info!(apicbase = format!("{:#x}", v),
-                        enabled = v & (1<<11) != 0, x2apic = v & (1<<10) != 0, "APICBASE readback");
+                    tracing::info!(
+                        apicbase = format!("{:#x}", v),
+                        enabled = v & (1 << 11) != 0,
+                        x2apic = v & (1 << 10) != 0,
+                        "APICBASE readback"
+                    );
                 }
             }
         }
@@ -2693,10 +3787,19 @@ impl MicroVm {
             let mk = |gsi: u32| -> Option<EventFd> {
                 match EventFd::new(libc::EFD_NONBLOCK) {
                     Ok(efd) => match self.vm.register_irqfd(&efd, gsi) {
-                        Ok(()) => { tracing::info!(gsi, "irqfd registered"); Some(efd) }
-                        Err(e) => { tracing::warn!(gsi, "register_irqfd failed: {e}"); None }
+                        Ok(()) => {
+                            tracing::info!(gsi, "irqfd registered");
+                            Some(efd)
+                        }
+                        Err(e) => {
+                            tracing::warn!(gsi, "register_irqfd failed: {e}");
+                            None
+                        }
                     },
-                    Err(e) => { tracing::warn!("eventfd: {e}"); None }
+                    Err(e) => {
+                        tracing::warn!("eventfd: {e}");
+                        None
+                    }
                 }
             };
             // Timer tick on GSI0. Wait until systemd is up (guest IDT ready) before writing, so we
@@ -2723,7 +3826,9 @@ impl MicroVm {
                     if !uefi_tick {
                         loop {
                             if let Ok(t) = std::fs::read_to_string(&cpath) {
-                                if t.contains("Coldplug") || t.contains("Reached target") { break; }
+                                if t.contains("Coldplug") || t.contains("Reached target") {
+                                    break;
+                                }
                             }
                             std::thread::sleep(std::time::Duration::from_millis(50));
                         }
@@ -2737,9 +3842,16 @@ impl MicroVm {
             }
             // COM1 RX on GSI4: write when bytes are queued for the guest.
             if let Some(rxfd) = mk(4) {
-                let rx = self.serial_rx.clone();
+                let rx = self
+                    .devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .serial_rx
+                    .clone();
                 std::thread::spawn(move || loop {
-                    if !rx.lock().unwrap().is_empty() { let _ = rxfd.write(1); }
+                    if !rx.lock().unwrap().is_empty() {
+                        let _ = rxfd.write(1);
+                    }
                     std::thread::sleep(std::time::Duration::from_millis(5));
                 });
             }
@@ -2750,25 +3862,28 @@ impl MicroVm {
             let blk_gsi = self.virtio_irq_base;
             let net_gsi = self.virtio_irq_base + 1;
             let gpu_gsi = self.virtio_irq_base + 2;
-            if blk_gsi < 24 {
-                if let Some(vfd) = mk(blk_gsi) {
-                    self.blk_irqfd = Some(vfd);
+            {
+                let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                if blk_gsi < 24 {
+                    if let Some(vfd) = mk(blk_gsi) {
+                        d.blk_irqfd = Some(vfd);
+                    }
                 }
-            }
-            // virtio-net completion on its own GSI (only when a NIC is configured).
-            if self.net.is_some() && net_gsi < 24 {
-                if let Some(vfd) = mk(net_gsi) {
-                    self.net_irqfd = Some(vfd);
+                // virtio-net completion on its own GSI (only when a NIC is configured).
+                if d.net.is_some() && net_gsi < 24 {
+                    if let Some(vfd) = mk(net_gsi) {
+                        d.net_irqfd = Some(vfd);
+                    }
                 }
-            }
-            if self.gpu.is_some() && gpu_gsi < 24 {
-                if let Some(vfd) = mk(gpu_gsi) {
-                    self.gpu_irqfd = Some(vfd);
+                if d.gpu.is_some() && gpu_gsi < 24 {
+                    if let Some(vfd) = mk(gpu_gsi) {
+                        d.gpu_irqfd = Some(vfd);
+                    }
                 }
-            }
-            if self.pci.is_some() {
-                if let Some(vfd) = mk(PCI_BLK_GSI) {
-                    self.pci_irqfd = Some(vfd);
+                if d.pci.is_some() {
+                    if let Some(vfd) = mk(PCI_BLK_GSI) {
+                        d.pci_irqfd = Some(vfd);
+                    }
                 }
             }
         }
@@ -2787,26 +3902,51 @@ impl MicroVm {
             // Give APs their own handle to the serial log so console output printed from an AP (e.g. an
             // AP-side panic or early printk) is captured instead of silently dropped. `serial` is now a
             // shared Arc<Mutex<File>>; dup its raw fd into an independent File for the AP thread.
-            let ap_serial: Option<std::fs::File> = self.serial.as_ref().and_then(|arc| {
-                use std::os::unix::io::AsRawFd;
-                // AP_SERFILE: capture the AP's serial output to its own file so it can be read in
-                // isolation from the BSP's (diagnostic for the 2-vCPU stall).
-                if let Ok(path) = std::env::var("AP_SERFILE") {
-                    return std::fs::OpenOptions::new().create(true).append(true).open(path).ok();
-                }
-                let f = arc.lock().ok()?;
-                // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
-                let fd = unsafe { libc::dup(f.as_raw_fd()) };
-                // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
-                if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
-            });
-            let ap_msr_indices: Vec<u32> = self._kvm.get_msr_index_list()
-                .map(|l| l.as_slice().to_vec()).unwrap_or_default();
+            let ap_serial: Option<std::fs::File> = {
+                let serial_sink = self
+                    .devices
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .serial
+                    .clone();
+                serial_sink.as_ref().and_then(|arc| {
+                    use std::os::unix::io::AsRawFd;
+                    // AP_SERFILE: capture the AP's serial output to its own file so it can be read in
+                    // isolation from the BSP's (diagnostic for the 2-vCPU stall).
+                    if let Ok(path) = std::env::var("AP_SERFILE") {
+                        return std::fs::OpenOptions::new()
+                            .create(true)
+                            .append(true)
+                            .open(path)
+                            .ok();
+                    }
+                    let f = arc.lock().ok()?;
+                    // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
+                    let fd = unsafe { libc::dup(f.as_raw_fd()) };
+                    // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
+                    if fd >= 0 {
+                        // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
+                        Some(unsafe {
+                            <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
+                        })
+                    } else {
+                        None
+                    }
+                })
+            };
+            let ap_msr_indices: Vec<u32> = self
+                ._kvm
+                .get_msr_index_list()
+                .map(|l| l.as_slice().to_vec())
+                .unwrap_or_default();
             for ap in 1..self.vcpus {
                 let ap_msr_indices = ap_msr_indices.clone();
                 let mut ap_vcpu = match self.vm.create_vcpu(ap as u64) {
                     Ok(v) => v,
-                    Err(e) => { tracing::warn!(ap, err = %e, "create AP vcpu failed"); break; }
+                    Err(e) => {
+                        tracing::warn!(ap, err = %e, "create AP vcpu failed");
+                        break;
+                    }
                 };
                 // Patch the x2APIC topology leaf so THIS AP reports its own apic id (ap) and the total
                 // cpu count. Otherwise every AP claims apic id 0 (colliding with the BSP) and IPIs
@@ -2827,7 +3967,8 @@ impl MicroVm {
                         e.ebx = 1;
                         e.ecx = (1 << 8) | 0;
                         e.edx = ap as u32;
-                    } else if (e.function == 0xb || e.function == 0x1f) && e.index == 1 && ncpu > 1 {
+                    } else if (e.function == 0xb || e.function == 0x1f) && e.index == 1 && ncpu > 1
+                    {
                         e.ebx = ncpu.max(1);
                         e.ecx = (2 << 8) | 0;
                         e.edx = ap as u32;
@@ -2842,13 +3983,20 @@ impl MicroVm {
                 // is armed against the wrong frequency, never fires on time, and the AP stays HLT — so
                 // the BSP's cross-CPU call hangs and the guest freezes at "clk: Disabling unused clocks".
                 if let Ok(khz) = ap_vcpu.get_tsc_khz() {
-                    if khz > 0 { let _ = ap_vcpu.set_tsc_khz(khz); }
+                    if khz > 0 {
+                        let _ = ap_vcpu.set_tsc_khz(khz);
+                    }
                 }
                 {
                     // SAFETY: `xsave` was just produced by get_xsave() for this same AP vcpu; set_xsave only reads it.
-                    if let Ok(xsave) = ap_vcpu.get_xsave() { let _ = unsafe { ap_vcpu.set_xsave(&xsave) }; }
+                    if let Ok(xsave) = ap_vcpu.get_xsave() {
+                        // SAFETY: `xsave` was just produced by get_xsave() for this same AP vcpu; set_xsave only reads it.
+                        let _ = unsafe { ap_vcpu.set_xsave(&xsave) };
+                    }
                     if let Ok(mut xcrs) = ap_vcpu.get_xcrs() {
-                        if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) { xcr0.value = 0x7; }
+                        if let Some(xcr0) = xcrs.xcrs.iter_mut().find(|x| x.xcr == 0) {
+                            xcr0.value = 0x7;
+                        }
                         let _ = ap_vcpu.set_xcrs(&xcrs);
                     }
                     // Initialize the AP's LAPIC to a clean reset state (qemu does KVM_GET/SET_LAPIC per
@@ -2861,7 +4009,9 @@ impl MicroVm {
                     // the AP never wakes ("Watchdog remote CPU 1 read timed out"). This is the SMP root cause.
                     if let Ok(mut lapic) = ap_vcpu.get_lapic() {
                         let o = 0x20usize;
-                        for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() { lapic.regs[o+i] = *b as i8; }
+                        for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() {
+                            lapic.regs[o + i] = *b as i8;
+                        }
                         let _ = ap_vcpu.set_lapic(&lapic);
                     }
                     // PER-AP MSR ROUND-TRIP (qemu parity): qemu does KVM_GET_MSR_INDEX_LIST +
@@ -2875,11 +4025,19 @@ impl MicroVm {
                     if !ap_msr_indices.is_empty() {
                         use kvm_bindings::{kvm_msr_entry, Msrs};
                         if let Ok(mut msrs) = Msrs::new(ap_msr_indices.len()) {
-                            for (slot, idx) in msrs.as_mut_slice().iter_mut().zip(ap_msr_indices.iter()) {
-                                *slot = kvm_msr_entry { index: *idx, reserved: 0, data: 0 };
+                            for (slot, idx) in
+                                msrs.as_mut_slice().iter_mut().zip(ap_msr_indices.iter())
+                            {
+                                *slot = kvm_msr_entry {
+                                    index: *idx,
+                                    reserved: 0,
+                                    data: 0,
+                                };
                             }
                             let got = ap_vcpu.get_msrs(&mut msrs).unwrap_or(0);
-                            if got > 0 { let _ = ap_vcpu.set_msrs(&msrs); }
+                            if got > 0 {
+                                let _ = ap_vcpu.set_msrs(&msrs);
+                            }
                             tracing::info!(ap, n = ap_msr_indices.len(), got, "AP MSR round-trip");
                         }
                     }
@@ -2889,34 +4047,48 @@ impl MicroVm {
                     // MTRR reprogram on SMP needs every CPU to agree. Setting the same MTRRdefType (and
                     // related boot MSRs) on the APs removes the inconsistency.
                     if true {
-                    use kvm_bindings::{kvm_msr_entry, Msrs};
-                    let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
-                    let msr_entries = [
-                        e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
-                        e(0x2ff, (1 << 11) | 0x6),    // MTRRdefType: E=1, default write-back
-                        e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
-                        e(0x1a0, 1),                  // MISC_ENABLE: fast-string
-                        e(0x6e0, 0),                  // TSC_DEADLINE cleared (matches BSP)
-                    ];
-                    if let Ok(mut msrs) = Msrs::new(msr_entries.len()) {
-                        for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(msr_entries.iter()) { *slot = *ent; }
-                        let _ = ap_vcpu.set_msrs(&msrs);
-                    }
+                        use kvm_bindings::{kvm_msr_entry, Msrs};
+                        let e = |index: u32, data: u64| kvm_msr_entry {
+                            index,
+                            reserved: 0,
+                            data,
+                        };
+                        let msr_entries = [
+                            e(0xFE, 0x508),            // MTRRcap: 8 variable ranges, fixed, WC
+                            e(0x2ff, (1 << 11) | 0x6), // MTRRdefType: E=1, default write-back
+                            e(0x10a, 0xc02a0eb),       // IA32_ARCH_CAPABILITIES
+                            e(0x1a0, 1),               // MISC_ENABLE: fast-string
+                            e(0x6e0, 0),               // TSC_DEADLINE cleared (matches BSP)
+                        ];
+                        if let Ok(mut msrs) = Msrs::new(msr_entries.len()) {
+                            for (slot, ent) in
+                                msrs.as_mut_slice().iter_mut().zip(msr_entries.iter())
+                            {
+                                *slot = *ent;
+                            }
+                            let _ = ap_vcpu.set_msrs(&msrs);
+                        }
                     } else {
-                    // AP_NO_MTRR: skip the two MTRR MSRs (harmful on the AP) but DO set MISC_ENABLE
-                    // fast-string to match the BSP; otherwise early_init_intel clears feature 0x70 on the
-                    // AP and it wedges in the serial WARN path.
-                    use kvm_bindings::{kvm_msr_entry, Msrs};
-                    let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
-                    let ap_fix = [
-                        e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES (matches BSP)
-                        e(0x1a0, 1),                  // MISC_ENABLE: fast-string ON
-                        e(0x6e0, 0),
-                    ];
-                    if let Ok(mut msrs) = Msrs::new(ap_fix.len()) {
-                        for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(ap_fix.iter()) { *slot = *ent; }
-                        let _ = ap_vcpu.set_msrs(&msrs);
-                    }
+                        // AP_NO_MTRR: skip the two MTRR MSRs (harmful on the AP) but DO set MISC_ENABLE
+                        // fast-string to match the BSP; otherwise early_init_intel clears feature 0x70 on the
+                        // AP and it wedges in the serial WARN path.
+                        use kvm_bindings::{kvm_msr_entry, Msrs};
+                        let e = |index: u32, data: u64| kvm_msr_entry {
+                            index,
+                            reserved: 0,
+                            data,
+                        };
+                        let ap_fix = [
+                            e(0x10a, 0xc02a0eb), // IA32_ARCH_CAPABILITIES (matches BSP)
+                            e(0x1a0, 1),         // MISC_ENABLE: fast-string ON
+                            e(0x6e0, 0),
+                        ];
+                        if let Ok(mut msrs) = Msrs::new(ap_fix.len()) {
+                            for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(ap_fix.iter()) {
+                                *slot = *ent;
+                            }
+                            let _ = ap_vcpu.set_msrs(&msrs);
+                        }
                     }
                     // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
                     // KVM_MP_STATE_UNINITIALIZED and KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI
@@ -2928,10 +4100,18 @@ impl MicroVm {
                     // SAFETY: `f` is a live File behind an acquired lock; dup() takes no user pointer.
                     let fd = unsafe { libc::dup(f.as_raw_fd()) };
                     // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
-                    if fd >= 0 { Some(unsafe { <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd) }) } else { None }
+                    if fd >= 0 {
+                        // SAFETY: `fd` was just dup()'d and is >= 0; wrapping it in File takes exclusive ownership (no double close).
+                        Some(unsafe {
+                            <std::fs::File as std::os::unix::io::FromRawFd>::from_raw_fd(fd)
+                        })
+                    } else {
+                        None
+                    }
                 });
                 let smem_ap = self.memory.clone();
-                let ap_uart = self.uart.clone();
+                let devs_ap = self.devices.clone();
+                let ctx_ap = self.ctx.clone();
                 std::thread::spawn(move || {
                     // SAFETY: pthread_self() takes no args.
                     let ap_tid = unsafe { libc::pthread_self() } as u64;
@@ -2949,14 +4129,36 @@ impl MicroVm {
                             last_dump = std::time::Instant::now();
                             if let (Ok(r), Ok(sr)) = (ap_vcpu.get_regs(), ap_vcpu.get_sregs()) {
                                 let mp = ap_vcpu.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
-                                let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                                let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip)
+                                    .unwrap_or_default();
                                 use kvm_bindings::{kvm_msr_entry, Msrs};
                                 let rd = |idx: u32| -> u64 {
-                                    Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:idx,reserved:0,data:0}; ap_vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                    Msrs::new(1)
+                                        .ok()
+                                        .and_then(|mut m| {
+                                            m.as_mut_slice()[0] = kvm_msr_entry {
+                                                index: idx,
+                                                reserved: 0,
+                                                data: 0,
+                                            };
+                                            ap_vcpu
+                                                .get_msrs(&mut m)
+                                                .ok()
+                                                .map(|_| m.as_slice()[0].data)
+                                        })
+                                        .unwrap_or(0)
                                 };
-                                let tscdl = rd(0x6e0); let tsc = rd(0x10);
+                                let tscdl = rd(0x6e0);
+                                let tsc = rd(0x10);
                                 let lapic_timer = ap_vcpu.get_lapic().ok().map(|l| {
-                                    let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
+                                    let g = |o: usize| {
+                                        u32::from_le_bytes([
+                                            l.regs[o] as u8,
+                                            l.regs[o + 1] as u8,
+                                            l.regs[o + 2] as u8,
+                                            l.regs[o + 3] as u8,
+                                        ])
+                                    };
                                     (g(0x320), g(0x380), g(0x390)) // LVT timer, initial count, current count
                                 });
                                 // SVR(0xF0: bit8 = APIC software enable), TPR(0x80), ISR/IRR presence, ESR(0x280).
@@ -2972,36 +4174,46 @@ impl MicroVm {
                         }
                         LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
                         match ap_vcpu.run() {
-                            Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => { tracing::warn!(ap, "AP shutdown/ierr"); break; }
-                            Ok(VcpuExit::MmioRead(a, data)) => { cnt[2]+=1;
-                                let (out, _stop) = forward_io_to_bsp(true, false, a, data);
-                                for (i, b) in data.iter_mut().enumerate() { *b = out.get(i).copied().unwrap_or(0); }
+                            Ok(VcpuExit::Shutdown) | Ok(VcpuExit::InternalError) => {
+                                tracing::warn!(ap, "AP shutdown/ierr");
+                                break;
                             }
-                            Ok(VcpuExit::MmioWrite(a, d)) => { cnt[3]+=1; let _ = forward_io_to_bsp(true, true, a, d); }
-                            Ok(VcpuExit::IoIn(port, data)) => { cnt[1]+=1;
-                                if let Some(off) = uart8250::port_offset(port) {
-                                    // Serve COM1 on the AP's own thread against the SHARED UART, so the
-                                    // AP never blocks on the BSP for a UART register read — this breaks
-                                    // the BSP(tty open, guest lock) <-> AP(uart IRQ) deadlock.
-                                    let mut u = ap_uart.lock().unwrap_or_else(|e| e.into_inner());
-                                    let v = u.read(off);
-                                    if off == 2 { u.irq.store(false, std::sync::atomic::Ordering::SeqCst); }
-                                    for b in data.iter_mut() { *b = v; }
-                                } else {
-                                    let (out, _stop) = forward_io_to_bsp(false, false, port as u64, data);
-                                    for (i, b) in data.iter_mut().enumerate() { *b = out.get(i).copied().unwrap_or(0xff); }
-                                }
+                            // CH-style: the AP services its OWN MMIO/PIO exit directly against the
+                            // shared device set (behind a short mutex). No forwarding to the BSP, no
+                            // round-trip, no cross-vCPU stall — exactly Cloud Hypervisor's model.
+                            // After servicing, run drive_irq_lines on THIS thread so the completion the
+                            // exit produced is delivered level-based (re-asserted until the guest ACKs),
+                            // exactly as the BSP loop does — a single-shot inline MSI could be lost.
+                            Ok(ex @ VcpuExit::MmioRead(..)) => {
+                                cnt[2] += 1;
+                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
+                                d.handle_exit(ex, &ctx_ap);
+                                d.drive_irq_lines(&ctx_ap);
                             }
-                            Ok(VcpuExit::IoOut(port, d)) => { cnt[0]+=1;
-                                if let Some(off) = uart8250::port_offset(port) {
-                                    let mut u = ap_uart.lock().unwrap_or_else(|e| e.into_inner());
-                                    for &b in d.iter() { u.write(off, b); }
-                                } else {
-                                    let _ = forward_io_to_bsp(false, true, port as u64, d);
-                                }
+                            Ok(ex @ VcpuExit::MmioWrite(..)) => {
+                                cnt[3] += 1;
+                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
+                                d.handle_exit(ex, &ctx_ap);
+                                d.drive_irq_lines(&ctx_ap);
                             }
-                            Ok(VcpuExit::Hlt) => { cnt[4]+=1; }
-                            Ok(_) => { cnt[7]+=1; }
+                            Ok(ex @ VcpuExit::IoIn(..)) => {
+                                cnt[1] += 1;
+                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
+                                d.handle_exit(ex, &ctx_ap);
+                                d.drive_irq_lines(&ctx_ap);
+                            }
+                            Ok(ex @ VcpuExit::IoOut(..)) => {
+                                cnt[0] += 1;
+                                let mut d = devs_ap.lock().unwrap_or_else(|e| e.into_inner());
+                                d.handle_exit(ex, &ctx_ap);
+                                d.drive_irq_lines(&ctx_ap);
+                            }
+                            Ok(VcpuExit::Hlt) => {
+                                cnt[4] += 1;
+                            }
+                            Ok(_) => {
+                                cnt[7] += 1;
+                            }
                             Err(e) => {
                                 // KVM returns EAGAIN when an AP isn't runnable yet (MP_STATE_UNINITIALIZED
                                 // before the BSP's INIT/SIPI). Sleep briefly and retry rather than exiting.
@@ -3010,15 +4222,45 @@ impl MicroVm {
                                     continue;
                                 }
                                 if e.errno() == libc::EINTR {
-                                    if let (Ok(r), Ok(sr)) = (ap_vcpu.get_regs(), ap_vcpu.get_sregs()) {
-                                        let stack = dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                                    if let (Ok(r), Ok(sr)) =
+                                        (ap_vcpu.get_regs(), ap_vcpu.get_sregs())
+                                    {
+                                        let stack =
+                                            dump_kernel_stack_mem(&smem_ap, sr.cr3, r.rsp, r.rip)
+                                                .unwrap_or_default();
                                         let tscdl = {
                                             use kvm_bindings::{kvm_msr_entry, Msrs};
-                                            Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:0x6e0,reserved:0,data:0}; ap_vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                            Msrs::new(1)
+                                                .ok()
+                                                .and_then(|mut m| {
+                                                    m.as_mut_slice()[0] = kvm_msr_entry {
+                                                        index: 0x6e0,
+                                                        reserved: 0,
+                                                        data: 0,
+                                                    };
+                                                    ap_vcpu
+                                                        .get_msrs(&mut m)
+                                                        .ok()
+                                                        .map(|_| m.as_slice()[0].data)
+                                                })
+                                                .unwrap_or(0)
                                         };
                                         let tscnow = {
                                             use kvm_bindings::{kvm_msr_entry, Msrs};
-                                            Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:0x10,reserved:0,data:0}; ap_vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                            Msrs::new(1)
+                                                .ok()
+                                                .and_then(|mut m| {
+                                                    m.as_mut_slice()[0] = kvm_msr_entry {
+                                                        index: 0x10,
+                                                        reserved: 0,
+                                                        data: 0,
+                                                    };
+                                                    ap_vcpu
+                                                        .get_msrs(&mut m)
+                                                        .ok()
+                                                        .map(|_| m.as_slice()[0].data)
+                                                })
+                                                .unwrap_or(0)
                                         };
                                         tracing::info!(ap, rip=format!("{:#x}",r.rip), rsp=format!("{:#x}",r.rsp),
                                             iflag=(r.rflags&0x200!=0), tsc=format!("{:#x}",tscnow), tscdl=format!("{:#x}",tscdl),
@@ -3030,13 +4272,30 @@ impl MicroVm {
                                 break;
                             }
                         }
-                        static REPORT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                        static REPORT: std::sync::atomic::AtomicU64 =
+                            std::sync::atomic::AtomicU64::new(0);
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             if n % 2000 == 0 {
-                                let (rip, iflag) = ap_vcpu.get_regs().ok().map(|r| (r.rip, r.rflags & 0x200 != 0)).unwrap_or((0,false));
+                                let (rip, iflag) = ap_vcpu
+                                    .get_regs()
+                                    .ok()
+                                    .map(|r| (r.rip, r.rflags & 0x200 != 0))
+                                    .unwrap_or((0, false));
                                 let mp = ap_vcpu.get_mp_state().map(|m| m.mp_state).unwrap_or(9999);
-                                tracing::info!(ap, ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3], hlt=cnt[4], other=cnt[7], rip=format!("{:#x}",rip), iflag, mp, "AP exits");
+                                tracing::info!(
+                                    ap,
+                                    ioout = cnt[0],
+                                    ioin = cnt[1],
+                                    mmior = cnt[2],
+                                    mmiow = cnt[3],
+                                    hlt = cnt[4],
+                                    other = cnt[7],
+                                    rip = format!("{:#x}", rip),
+                                    iflag,
+                                    mp,
+                                    "AP exits"
+                                );
                             }
                         }
                     }
@@ -3079,9 +4338,14 @@ impl MicroVm {
                 // SAFETY: epoll_create1 takes only a flags word and returns a new fd (or -1).
                 let ep = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
                 if ep >= 0 {
-                    let mut ev = libc::epoll_event { events: libc::EPOLLIN as u32, u64: efd as u64 };
+                    let mut ev = libc::epoll_event {
+                        events: libc::EPOLLIN as u32,
+                        u64: efd as u64,
+                    };
                     // SAFETY: registering `efd` on the epoll fd; `ev` is a valid event on the stack.
-                    unsafe { libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, efd, &mut ev); }
+                    unsafe {
+                        libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, efd, &mut ev);
+                    }
                     std::thread::spawn(move || {
                         let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
                         loop {
@@ -3089,16 +4353,22 @@ impl MicroVm {
                             // SAFETY: `events` is a 4-element array on the stack; epoll_wait writes at
                             // most that many events and blocks for -1 ms (forever).
                             let n = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), 4, -1) };
-                            if n <= 0 { continue; }
+                            if n <= 0 {
+                                continue;
+                            }
                             // Drain the eventfd counter.
                             let mut buf = [0u8; 8];
                             // SAFETY: `buf` is 8 bytes and `efd` is a valid eventfd; reading the counter
                             // is the eventfd protocol. The result is intentionally ignored (we only wake).
-                            unsafe { libc::read(efd, buf.as_mut_ptr() as *mut _, 8); }
+                            unsafe {
+                                libc::read(efd, buf.as_mut_ptr() as *mut _, 8);
+                            }
                             let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
                             if t != 0 {
                                 // SAFETY: `t` is a pthread_t from BSP_TID (pthread_self); pthread_kill only signals it.
-                                unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                                unsafe {
+                                    libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+                                }
                             }
                         }
                     });
@@ -3106,7 +4376,7 @@ impl MicroVm {
             }
             // Keep the input queue handle alive for the VNC path (VNC calls `notify_wake` after pushing;
             // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
-            let _ = &self.input_events;
+            let _ = &self.devices;
         }
         // = HOST TIMER THREAD (qemu/CH-parity): a dedicated thread delivers the guest's LAPIC-timer
         // interrupt to an idle (HLT) vCPU. WHY A THREAD: when the guest goes tickless the vCPU parks
@@ -3122,7 +4392,10 @@ impl MicroVm {
             // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
             let dup_fd = unsafe { libc::dup(vm_fd) };
             if dup_fd >= 0 {
-                let us: u64 = std::env::var("EASYEMU_TIMER_TICK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                let us: u64 = std::env::var("EASYEMU_TIMER_TICK")
+                    .ok()
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or(0);
                 if us > 0 {
                     std::thread::spawn(move || {
                         const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5; // _IOW(0xAE, 0xa5, struct kvm_msi[32])
@@ -3134,19 +4407,49 @@ impl MicroVm {
                             // qemu's host-loop wakeup; the real interrupt is the SIGNAL_MSI below.
                             let bt = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
                             // SAFETY: bt came from BSP_TID (a pthread_self); pthread_kill only signals it.
-                            if bt != 0 { unsafe { libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1); } }
+                            if bt != 0 {
+                                // SAFETY: bt came from BSP_TID (a pthread_self); pthread_kill only signals it.
+                                unsafe {
+                                    libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1);
+                                }
+                            }
                             let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
-                            if vec < 0x20 { continue; }
+                            if vec < 0x20 {
+                                continue;
+                            }
                             // struct kvm_msi { __u32 address_lo, address_hi, data, flags, devid; __u8 pad[12]; }
                             // = 4*5 + 12 = 32 bytes.
                             #[repr(C)]
-                            struct Msi { alo: u32, ahi: u32, data: u32, flags: u32, devid: u32, pad: [u8; 12] }
-                            let msi = Msi { alo: 0xFEE0_0000, ahi: 0, data: vec as u32, flags: 0, devid: 0, pad: [0; 12] };
+                            struct Msi {
+                                alo: u32,
+                                ahi: u32,
+                                data: u32,
+                                flags: u32,
+                                devid: u32,
+                                pad: [u8; 12],
+                            }
+                            let msi = Msi {
+                                alo: 0xFEE0_0000,
+                                ahi: 0,
+                                data: vec as u32,
+                                flags: 0,
+                                devid: 0,
+                                pad: [0; 12],
+                            };
                             // SAFETY: dup_fd is a valid vm fd owned by this thread; KVM_SIGNAL_MSI reads the struct.
-                            let rc = unsafe { libc::ioctl(dup_fd, KVM_SIGNAL_MSI as _, &msi as *const Msi) };
-                            static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                            let rc = unsafe {
+                                libc::ioctl(dup_fd, KVM_SIGNAL_MSI as _, &msi as *const Msi)
+                            };
+                            static LOGGED: std::sync::atomic::AtomicBool =
+                                std::sync::atomic::AtomicBool::new(false);
                             if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                                tracing::warn!(vec=format!("{:#x}",vec), rc=rc, errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0), "SPLIT TIMER MSI inject");
+                                tracing::warn!(
+                                    vec = format!("{:#x}", vec),
+                                    rc = rc,
+                                    errno =
+                                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0),
+                                    "SPLIT TIMER MSI inject"
+                                );
                             }
                         }
                     });
@@ -3160,16 +4463,22 @@ impl MicroVm {
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
                 let last = LAST_EXIT_MS.load(std::sync::atomic::Ordering::Relaxed);
-                if now_millis().saturating_sub(last) < 8000 { continue; }
+                if now_millis().saturating_sub(last) < 8000 {
+                    continue;
+                }
                 let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
                 if t != 0 {
                     // SAFETY: t is the BSP's pthread_t; pthread_kill only signals that thread.
-                    unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                    unsafe {
+                        libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+                    }
                 }
                 for tid in AP_TIDS.lock().unwrap().iter().copied() {
                     if tid != 0 {
                         // SAFETY: tid came from an AP thread's pthread_self; signal only.
-                        unsafe { libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1); }
+                        unsafe {
+                            libc::pthread_kill(tid as libc::pthread_t, libc::SIGUSR1);
+                        }
                     }
                 }
             });
@@ -3200,32 +4509,36 @@ impl MicroVm {
             // PAUSE: hold here (OUTSIDE KVM_RUN) so the full vCPU state is stable and readable. The
             // state setter for `PAUSED_BY` is written by pause_vm(); we simply spin-sleep until resumed.
             while PAUSED.load(std::sync::atomic::Ordering::SeqCst) {
-                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) { return Ok(()); }
+                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Ok(());
+                }
                 // Service a pending snapshot op HERE: this thread owns `vcpu`, and we are outside
                 // KVM_RUN, so its full state is stable for KVM_GET_*/SET_*.
                 snapshot::service(&vcpu);
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
             LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
-            // Service any IO an AP forwarded (it owns no device state; we do). Done every iteration so
-            // a forwarded access is handled as soon as the wake lands.
-            {
-                let stop = drain_ap_io(|mmio, write, addr, data| self.service_io_from_ap(mmio, write, addr, data));
-                if stop { return Ok(()); }
-            }
-            self.drive_irq_lines();
+            self.devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drive_irq_lines(&self.ctx);
             // (No per-iteration get_lapic here: KVM_GET_LAPIC can mutate LAPIC state, and reading it
             // every loop iteration stole/clobbered the pending timer interrupt. The optional host
             // timer thread is disabled by default; split relies on the in-kernel LAPIC timer.)
-            self.split_last_tick = std::time::Instant::now(); // keep field used
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n % 4000 == 0 {
                     if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
-                        tracing::info!(n, rip=format!("{:#x}",r.rip), cr0=format!("{:#x}",sr.cr0),
-                            cr4=format!("{:#x}",sr.cr4), efer=format!("{:#x}",sr.efer),
-                            rflags=format!("{:#x}",r.rflags), "STATE");
+                        tracing::info!(
+                            n,
+                            rip = format!("{:#x}", r.rip),
+                            cr0 = format!("{:#x}", sr.cr0),
+                            cr4 = format!("{:#x}", sr.cr4),
+                            efer = format!("{:#x}", sr.efer),
+                            rflags = format!("{:#x}", r.rflags),
+                            "STATE"
+                        );
                     }
                 }
             }
@@ -3240,12 +4553,24 @@ impl MicroVm {
                 if e.errno() == libc::EINTR {
                     if std::env::var("EASYEMU_STALL").is_ok() {
                         if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
-                            let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
+                            let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip)
+                                .unwrap_or_default();
                             use kvm_bindings::{kvm_msr_entry, Msrs};
                             let rd = |idx: u32| -> u64 {
-                                Msrs::new(1).ok().and_then(|mut m| { m.as_mut_slice()[0]=kvm_msr_entry{index:idx,reserved:0,data:0}; vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data) }).unwrap_or(0)
+                                Msrs::new(1)
+                                    .ok()
+                                    .and_then(|mut m| {
+                                        m.as_mut_slice()[0] = kvm_msr_entry {
+                                            index: idx,
+                                            reserved: 0,
+                                            data: 0,
+                                        };
+                                        vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data)
+                                    })
+                                    .unwrap_or(0)
                             };
-                            let tscdl = rd(0x6e0); let tsc = rd(0x10);
+                            let tscdl = rd(0x6e0);
+                            let tsc = rd(0x10);
                             let lapic = vcpu.get_lapic().ok().map(|l| {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                 // SVR(0xF0), TPR(0x80), LVT0(0x350), LVT1(0x360), LVT-timer(0x320),
@@ -3256,20 +4581,35 @@ impl MicroVm {
                             // Full LAPIC IRR (0x200..0x210) and ISR (0x100..0x110) decoded to the set of
                             // pending / in-service vector numbers, so a stalled (HLT-parked) vCPU shows
                             // exactly which interrupt KVM is or is not deferring.
-                            let (irr, isr) = vcpu.get_lapic().ok().map(|l| {
-                                let g = |o: usize| u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]);
-                                let mut iv = Vec::new();
-                                let mut sv = Vec::new();
-                                for w in 0..8 {
-                                    let ir = g(0x200 + w * 0x10);
-                                    let sr = g(0x100 + w * 0x10);
-                                    for b in 0..32 {
-                                        if ir & (1 << b) != 0 { iv.push(w * 32 + b); }
-                                        if sr & (1 << b) != 0 { sv.push(w * 32 + b); }
+                            let (irr, isr) = vcpu
+                                .get_lapic()
+                                .ok()
+                                .map(|l| {
+                                    let g = |o: usize| {
+                                        u32::from_le_bytes([
+                                            l.regs[o] as u8,
+                                            l.regs[o + 1] as u8,
+                                            l.regs[o + 2] as u8,
+                                            l.regs[o + 3] as u8,
+                                        ])
+                                    };
+                                    let mut iv = Vec::new();
+                                    let mut sv = Vec::new();
+                                    for w in 0..8 {
+                                        let ir = g(0x200 + w * 0x10);
+                                        let sr = g(0x100 + w * 0x10);
+                                        for b in 0..32 {
+                                            if ir & (1 << b) != 0 {
+                                                iv.push(w * 32 + b);
+                                            }
+                                            if sr & (1 << b) != 0 {
+                                                sv.push(w * 32 + b);
+                                            }
+                                        }
                                     }
-                                }
-                                (iv, sv)
-                            }).unwrap_or((Vec::new(), Vec::new()));
+                                    (iv, sv)
+                                })
+                                .unwrap_or((Vec::new(), Vec::new()));
                             tracing::warn!(rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0),
                                 tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl), tscdl_past=(tscdl!=0&&tscdl<=tsc),
                                 lapic=?lapic, irr=?irr, isr=?isr, stack=%stack, "BSP STALL STACK");
@@ -3293,16 +4633,29 @@ impl MicroVm {
             });
             let kind = if profile {
                 Some(match &ex {
-                    VcpuExit::IoOut(..) => 0, VcpuExit::IoIn(..) => 1,
-                    VcpuExit::MmioRead(..) => 2, VcpuExit::MmioWrite(..) => 3,
-                    VcpuExit::Hlt => 4, VcpuExit::Shutdown => 5,
-                    VcpuExit::Intr => 6, _ => 7,
+                    VcpuExit::IoOut(..) => 0,
+                    VcpuExit::IoIn(..) => 1,
+                    VcpuExit::MmioRead(..) => 2,
+                    VcpuExit::MmioWrite(..) => 3,
+                    VcpuExit::Hlt => 4,
+                    VcpuExit::Shutdown => 5,
+                    VcpuExit::Intr => 6,
+                    _ => 7,
                 })
-            } else { None };
-            let action = self.handle_exit(ex);
-            if action == ExitAction::Stop { return Ok(()); }
+            } else {
+                None
+            };
+            let action = self
+                .devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .handle_exit(ex, &self.ctx);
+            if action == ExitAction::Stop {
+                return Ok(());
+            }
             if is_internal_err {
-                static IE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                static IE_LOGGED: std::sync::atomic::AtomicU64 =
+                    std::sync::atomic::AtomicU64::new(0);
                 let n = IE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 if n < 8 {
                     // Read the raw kvm_run.internal fields: suberror names the failure class
@@ -3318,312 +4671,58 @@ impl MicroVm {
                     };
                     if let Ok(r) = vcpu.get_regs() {
                         let sr = vcpu.get_sregs().ok();
-                        tracing::warn!(rip = format!("{:#x}", r.rip), rsp = format!("{:#x}", r.rsp),
-                            rax = format!("{:#x}", r.rax), rbx = format!("{:#x}", r.rbx),
+                        tracing::warn!(
+                            rip = format!("{:#x}", r.rip),
+                            rsp = format!("{:#x}", r.rsp),
+                            rax = format!("{:#x}", r.rax),
+                            rbx = format!("{:#x}", r.rbx),
                             rdx = format!("{:#x}", r.rdx),
-                            suberror, ndata, d0 = format!("{:#x}", d0), d1 = format!("{:#x}", d1),
-                            cr0 = sr.as_ref().map(|s| format!("{:#x}", s.cr0)).unwrap_or_default(),
-                            cr3 = sr.as_ref().map(|s| format!("{:#x}", s.cr3)).unwrap_or_default(),
-                            cr4 = sr.as_ref().map(|s| format!("{:#x}", s.cr4)).unwrap_or_default(),
-                            efer = sr.as_ref().map(|s| format!("{:#x}", s.efer)).unwrap_or_default(),
-                            "KVM_EXIT_INTERNAL_ERROR");
+                            suberror,
+                            ndata,
+                            d0 = format!("{:#x}", d0),
+                            d1 = format!("{:#x}", d1),
+                            cr0 = sr
+                                .as_ref()
+                                .map(|s| format!("{:#x}", s.cr0))
+                                .unwrap_or_default(),
+                            cr3 = sr
+                                .as_ref()
+                                .map(|s| format!("{:#x}", s.cr3))
+                                .unwrap_or_default(),
+                            cr4 = sr
+                                .as_ref()
+                                .map(|s| format!("{:#x}", s.cr4))
+                                .unwrap_or_default(),
+                            efer = sr
+                                .as_ref()
+                                .map(|s| format!("{:#x}", s.efer))
+                                .unwrap_or_default(),
+                            "KVM_EXIT_INTERNAL_ERROR"
+                        );
                     }
                 }
             }
             if let Some(idx) = kind {
                 cnt[idx] += 1;
                 if last_report.elapsed().as_secs() >= 1 {
-                    if let Ok(s) = vcpu.get_mp_state() { mpstate = format!("{:?}", s.mp_state); }
+                    if let Ok(s) = vcpu.get_mp_state() {
+                        mpstate = format!("{:?}", s.mp_state);
+                    }
                     tracing::debug!(
                         ioout=cnt[0], ioin=cnt[1], mmior=cnt[2], mmiow=cnt[3],
                         hlt=cnt[4], shutdown=cnt[5], intr=cnt[6], other=cnt[7],
                         mp = %mpstate, "EXIT PROFILE"
                     );
-                    cnt = [0u64; 8]; last_report = std::time::Instant::now();
+                    cnt = [0u64; 8];
+                    last_report = std::time::Instant::now();
                 }
             }
             // Also drive at the bottom so device work done during this exit (e.g. a queue notify that
             // raised a new interrupt) is asserted before the next iteration's top-of-loop drive.
-            self.drive_irq_lines();
-        }
-    }
-
-    /// Apply pending assert/deassert actions for every interrupt-capable device to the KVM irq lines.
-    /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
-    /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
-    fn drive_irq_lines(&mut self) {
-        // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off). Driven before
-        // the virtio-mmio block below, which may `return` early on the ioapic2 layout.
-        if let Some(t) = self.tpm.as_mut() {
-            if std::mem::take(&mut t.deassert) {
-                let _ = self.vm.set_irq_line(TPM_TIS_GSI, false);
-            } else if t.irq_pending {
-                let _ = self.vm.set_irq_line(TPM_TIS_GSI, true);
-            }
-        }
-        // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
-        if let Some(path) = HOTPLUG_REQ.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let wd = self.serial_path_for_tick.clone().and_then(|p| {
-                std::path::Path::new(&p).parent().map(|d| d.to_string_lossy().into_owned())
-            }).unwrap_or_else(|| "/tmp".into());
-            if path.is_empty() {
-                self.hotunplug_disk();
-            } else if let Err(e) = self.hotplug_disk(&path, &wd) {
-                tracing::warn!(err = %e, "hotplug failed");
-            }
-        }
-        // Pump frames the TAP reader thread received into the guest RX queue. This must run before the
-        // net IRQ delivery below so a freshly-queued frame asserts the line in the same pass. When
-        // there is no tap backend this is a cheap no-op.
-        if self.net.is_some() {
-            let mem = self.memory.clone();
-            if let Some(n) = self.net.as_mut() {
-                if n.pump_tap_rx(&mem) {
-                    n.irq_pending = true;
-                }
-            }
-        }
-        // Drain VNC input events into the virtio-input devices and deliver them to the guest.
-        if self.input_kbd.is_some() || self.input_tab.is_some() {
-            let evs: Vec<virtio_input::InputEvent> = {
-                let mut q = self.input_events.lock().unwrap_or_else(|e| e.into_inner());
-                q.drain(..).collect()
-            };
-            for ev in evs {
-                // Pointer/ABS events go to the tablet; key events to the keyboard.
-                if ev.type_ == 0x03 /* EV_ABS */ || ev.type_ == 0x02 /* EV_REL */ {
-                    if let Some(t) = self.input_tab.as_mut() { t.pending.push_back(ev); }
-                    if let Some(k) = self.input_kbd.as_mut() { k.pending.push_back(ev); }
-                } else {
-                    if let Some(k) = self.input_kbd.as_mut() { k.pending.push_back(ev); }
-                    if let Some(t) = self.input_tab.as_mut() { t.pending.push_back(ev); }
-                }
-            }
-            let mem = self.memory.clone();
-            let mut kbd_irq = false;
-            let mut tab_irq = false;
-            if let Some(k) = self.input_kbd.as_mut() { kbd_irq = k.flush_events(&mem); }
-            if let Some(t) = self.input_tab.as_mut() { tab_irq = t.flush_events(&mem); }
-            // Deliver a level interrupt on the input GSIs. GSI<24 (acpi=off, in-kernel IOAPIC0) uses
-            // KVM_IRQ_LINE; GSI>=24 (ACPI-on, our ioapic2) must be injected as an MSI through the
-            // guest-programmed IOAPIC2 redirection entry, exactly like blk/net/gpu — KVM's in-kernel
-            // irqchip has no route for those. The latch avoids re-injecting while the level is high.
-            let kbd_gsi = self.virtio_irq_base + 3;
-            let tab_gsi = self.virtio_irq_base + 4;
-            if kbd_irq {
-                if kbd_gsi >= 24 {
-                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(kbd_gsi, true) {
-                        let msi = kvm_bindings::kvm_msi { address_lo: (addr & 0xffff_ffff) as u32,
-                            address_hi: (addr >> 32) as u32, data, flags: 0, devid: 0, pad: [0; 12] };
-                        if self.vm.signal_msi(msi).is_ok() { self.virtio_msi_latch[3] = true; }
-                    }
-                } else { let _ = self.vm.set_irq_line(kbd_gsi, true); }
-            }
-            if tab_irq {
-                if tab_gsi >= 24 {
-                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(tab_gsi, true) {
-                        let msi = kvm_bindings::kvm_msi { address_lo: (addr & 0xffff_ffff) as u32,
-                            address_hi: (addr >> 32) as u32, data, flags: 0, devid: 0, pad: [0; 12] };
-                        if self.vm.signal_msi(msi).is_ok() { self.virtio_msi_latch[4] = true; }
-                    }
-                } else { let _ = self.vm.set_irq_line(tab_gsi, true); }
-            }
-            if self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false) {
-                if kbd_gsi >= 24 { self.virtio_msi_latch[3] = false; }
-                else { let _ = self.vm.set_irq_line(kbd_gsi, false); }
-                if let Some(k) = self.input_kbd.as_mut() { k.deassert = false; }
-            }
-            if self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false) {
-                if tab_gsi >= 24 { self.virtio_msi_latch[4] = false; }
-                else { let _ = self.vm.set_irq_line(tab_gsi, false); }
-                if let Some(t) = self.input_tab.as_mut() { t.deassert = false; }
-                if let Some(t) = self.input_tab.as_mut() { t.deassert = false; }
-            }
-        }
-        // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
-        // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
-        // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
-        {
-            static SER_IRQ: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-            let want = self.uart.lock().unwrap_or_else(|e| e.into_inner()).irq.load(std::sync::atomic::Ordering::SeqCst);
-            let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
-            if want != had {
-                if self.split_irqchip {
-                    // No in-kernel IOAPIC0 under split, so KVM_IRQ_LINE(4) is a no-op. Route the serial
-                    // IRQ through the guest-programmed userspace IOAPIC0 RTE + KVM_SIGNAL_MSI (edge on
-                    // assert). Without this, userspace console I/O (systemd/agetty) blocks — the kernel
-                    // console is polled and kept working, but userspace tty I/O needs IRQ4.
-                    if want {
-                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(4, true) {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: (addr & 0xffff_ffff) as u32,
-                                address_hi: (addr >> 32) as u32,
-                                data, flags: 0, devid: 0, pad: [0; 12],
-                            };
-                            let _ = self.vm.signal_msi(msi);
-                        }
-                    }
-                } else {
-                    let _ = self.vm.set_irq_line(4, want);
-                }
-            }
-        }
-
-        // (The userspace i8254 PIT / i8259 PIC tick is serviced in the run loop, not here, so it can
-        // inject a real IRQ0 via signal_msi and wake an idle vCPU — see the PIT block before vcpu.run().)
-
-        // microvm + ioapic2 (ACPI-on): virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel
-        // irqchip can't route those, so translate the device's level assert into an MSI via the
-        // guest-programmed IOAPIC2 RTE and inject with KVM_SIGNAL_MSI.
-        if self.virtio_irq_base >= 24 {
-            // Enter whenever ANY virtio-mmio device is present — NOT only when blk is. A diskless boot
-            // (initrd-only, or a net-only guest) still has virtio-net/virtio-gpu IRQs to deliver, and
-            // gating this on blk made net RX unreachable on the ioapic2 layout.
-            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() || self.balloon.is_some() || self.hot_blk.is_some() {
-                let balloon_gsi = self.virtio_irq_base + 5;
-                let hot_gsi = self.virtio_irq_base + 6;
-                let devs: [(usize, u32, bool, bool); 5] = [
-                    (0, VIRTIO_GSI, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                    (1, VIRTIO_NET_GSI, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
-                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
-                    (2, VIRTIO_GPU_GSI, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
-                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
-                    (3, balloon_gsi, self.balloon.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                    (4, hot_gsi, self.hot_blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                ];
-                if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
-                if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
-                if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
-                if let Some(b) = self.balloon.as_mut() { std::mem::take(&mut b.deassert); }
-                if let Some(b) = self.hot_blk.as_mut() { std::mem::take(&mut b.deassert); }
-                for (i, gsi, pending, deassert) in devs {
-                    if deassert { self.virtio_msi_latch[i] = false; }
-                    if pending && !deassert && !self.virtio_msi_latch[i] {
-                        if let Some((addr, data)) = self.ioapic2.msi_for_gsi(gsi, true) {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: (addr & 0xffff_ffff) as u32,
-                                address_hi: (addr >> 32) as u32,
-                                data,
-                                flags: 0, devid: 0, pad: [0; 12],
-                            };
-                            let _ = self.vm.signal_msi(msi);
-                            self.virtio_msi_latch[i] = true;
-                        }
-                    }
-                }
-                return;
-            }
-        } else if self.split_irqchip {
-            // SPLIT-IRQCHIP + virtio on GSI 5..7: there is NO in-kernel IOAPIC0, so neither the irqfd
-            // nor KVM_IRQ_LINE reaches the guest (the completion is silently dropped — the guest then
-            // hangs on its first virtio-blk read, right after "clk:", waiting to mount root). Deliver
-            // the completion through the USERSPACE IOAPIC0 the guest programs: read its RTE for this GSI
-            // and KVM_SIGNAL_MSI the vector. Edge-latched so a level assert injects once per completion.
-            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() || self.balloon.is_some() || self.hot_blk.is_some() {
-                let base = self.virtio_irq_base;
-                let devs: [(usize, u32, bool, bool); 5] = [
-                    (0, base, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                    (1, base + 1, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
-                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
-                    (2, base + 2, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
-                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
-                    (3, base + 5, self.balloon.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                    (4, base + 6, self.hot_blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
-                ];
-                if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
-                if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
-                if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
-                if let Some(b) = self.balloon.as_mut() { std::mem::take(&mut b.deassert); }
-                if let Some(b) = self.hot_blk.as_mut() { std::mem::take(&mut b.deassert); }
-                for (i, gsi, pending, deassert) in devs {
-                    if deassert { self.virtio_msi_latch[i] = false; }
-                    if pending && !deassert && !self.virtio_msi_latch[i] {
-                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(gsi, true) {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: (addr & 0xffff_ffff) as u32,
-                                address_hi: (addr >> 32) as u32,
-                                data, flags: 0, devid: 0, pad: [0; 12],
-                            };
-                            let _ = self.vm.signal_msi(msi);
-                            self.virtio_msi_latch[i] = true;
-                        }
-                    }
-                }
-                return;
-            }
-        } else {
-            // virtio on GSI 5..7 (in-kernel IOAPIC0): drive the level lines via KVM_IRQ_LINE as a
-            // belt-and-suspenders alongside the irqfd completion signals (both target the same GSI; the
-            // kernel coalesces). balloon/hotplug have no irqfd and rely on this path alone.
-            if let Some(b) = self.blk.as_mut() {
-                if std::mem::take(&mut b.deassert) {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base, false);
-                } else if b.irq_pending {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base, true);
-                }
-            }
-            if let Some(net) = self.net.as_mut() {
-                if std::mem::take(&mut net.deassert) {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 1, false);
-                } else if net.irq_pending {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 1, true);
-                }
-            }
-            if let Some(gpu) = self.gpu.as_mut() {
-                if std::mem::take(&mut gpu.core.deassert) {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 2, false);
-                } else if gpu.core.irq_pending {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 2, true);
-                }
-            }
-            if let Some(balloon) = self.balloon.as_mut() {
-                if std::mem::take(&mut balloon.deassert) {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 5, false);
-                } else if balloon.irq_pending {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 5, true);
-                }
-            }
-            if let Some(h) = self.hot_blk.as_mut() {
-                if std::mem::take(&mut h.deassert) {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 6, false);
-                } else if h.irq_pending {
-                    let _ = self.vm.set_irq_line(self.virtio_irq_base + 6, true);
-                }
-            }
-            if self.blk.is_some() {
-                return;
-            }
-        }
-        if let Some(net) = self.net.as_mut() {
-            if std::mem::take(&mut net.deassert) {
-                let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, false);
-            } else if net.irq_pending {
-                let _ = self.vm.set_irq_line(VIRTIO_NET_GSI, true);
-            }
-        }
-        if let Some(gpu) = self.gpu.as_mut() {
-            if std::mem::take(&mut gpu.core.deassert) {
-                let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, false);
-            } else if gpu.core.irq_pending {
-                let _ = self.vm.set_irq_line(VIRTIO_GPU_GSI, true);
-            }
-        }
-        if let Some(br) = self.pci.as_mut() {
-            for slot in br.slots.iter_mut() {
-                let (assert, deassert) = slot.dev_obj.irq_actions();
-                let gsi = slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI);
-                if deassert {
-                    let _ = self.vm.set_irq_line(gsi, false);
-                } else if assert {
-                    let _ = self.vm.set_irq_line(gsi, true);
-                }
-            }
+            self.devices
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .drive_irq_lines(&self.ctx);
         }
     }
 }
@@ -3646,7 +4745,11 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
     let set = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
     let mut g = set.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() < 64 && g.insert((dir.to_string(), port)) {
-        tracing::warn!(dir, port = format!("{:#x}", port), "unmodeled I/O port access");
+        tracing::warn!(
+            dir,
+            port = format!("{:#x}", port),
+            "unmodeled I/O port access"
+        );
     }
 }
 
@@ -3700,7 +4803,13 @@ fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline:
 /// `tsc_khz` is the vCPU's real KVM TSC frequency (0 if unknown): leaf 0x15/0x16 must report it so a
 /// guest that derives its TSC rate from CPUID (no in-kernel PIT to calibrate — split-irqchip) arms its
 /// TSC-deadline against the true frequency instead of a fictional one.
-fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool, apic_id: u32, ncpus: u32, tsc_khz: u32) {
+fn apply_cpu_model_n(
+    entries: &mut [kvm_bindings::kvm_cpuid_entry2],
+    tsc_deadline: bool,
+    apic_id: u32,
+    ncpus: u32,
+    tsc_khz: u32,
+) {
     const KVM_CPUID_SIGNATURE: u32 = 0x4000_0000;
     const KVM_CPUID_FEATURES: u32 = 0x4000_0001;
     // = FIXED Skylake-Client-v4 CPU MODEL (qemu target/i386/cpu.c, version 4) ==============
@@ -3736,10 +4845,15 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
         let f = e.function;
         if !is_hv_leaf(f) && ((f > MAX_BASIC_LEAF && f < 0x8000_0000) || f > MAX_EXT_LEAF) {
             if e.eax | e.ebx | e.ecx | e.edx != 0 {
-                tracing::warn!(leaf = format!("{:#x}", f),
-                    "zeroing CPUID leaf above the Skylake model bounds (host leak guard)");
+                tracing::warn!(
+                    leaf = format!("{:#x}", f),
+                    "zeroing CPUID leaf above the Skylake model bounds (host leak guard)"
+                );
             }
-            e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+            e.eax = 0;
+            e.ebx = 0;
+            e.ecx = 0;
+            e.edx = 0;
             continue;
         }
         match e.function {
@@ -3760,10 +4874,11 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                 // during secondary bringup; the two leaves must agree.
                 e.ebx = 0x0000_0800 | ((ncpus.max(1) & 0xff) << 16) | ((apic_id & 0xff) << 24);
                 // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
-                let model_ecx: u32 = 0x7ffa_3203
-                    & !(if tsc_deadline { 0 } else { 1 << 24 });
+                let model_ecx: u32 = 0x7ffa_3203 & !(if tsc_deadline { 0 } else { 1 << 24 });
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
-                if tsc_deadline { e.ecx |= 1 << 24; }
+                if tsc_deadline {
+                    e.ecx |= 1 << 24;
+                }
                 // EDX: Skylake-Client set, AND'd with KVM's.
                 e.edx &= 0x078b_fbff;
             }
@@ -3776,7 +4891,10 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                 // so a single-vCPU guest derives a topology of exactly 1. Clear EAX entirely for
                 // the terminating subleaf (cache type 0).
                 if e.eax & 0x1f == 0 {
-                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                    e.eax = 0;
+                    e.ebx = 0;
+                    e.ecx = 0;
+                    e.edx = 0;
                 } else {
                     e.eax &= 0x0000_3fff; // keep type[4:0], level[7:5], self-init[8], fully-assoc[9], 0x3fff reserved bits 13:10; zero 31:14
                 }
@@ -3789,23 +4907,23 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                 // makes every TSC-deadline arm late and the idle vCPU never wakes. With crystal=1 MHz,
                 // EAX=1, EBX=tsc_khz/1000 (= TSC MHz). Fall back to the old 24/2/192 (2304 MHz).
                 if tsc_khz > 0 {
-                    e.eax = 1;                 // denominator
-                    e.ebx = tsc_khz / 1000;    // numerator: crystal(1MHz) * ebx = TSC MHz
-                    e.ecx = 1;                 // crystal MHz
+                    e.eax = 1; // denominator
+                    e.ebx = tsc_khz / 1000; // numerator: crystal(1MHz) * ebx = TSC MHz
+                    e.ecx = 1; // crystal MHz
                     e.edx = 0;
                 } else {
-                    e.eax = 2;   // denominator
+                    e.eax = 2; // denominator
                     e.ebx = 192; // numerator -> 24MHz * 192/2 = 2304 MHz
-                    e.ecx = 24;  // nominal crystal MHz
+                    e.ecx = 24; // nominal crystal MHz
                     e.edx = 0;
                 }
             }
             0x16 => {
                 // Processor frequency info: base/max/bus MHz. Report the real TSC MHz when known.
                 let mhz = if tsc_khz > 0 { tsc_khz / 1000 } else { 2300 };
-                e.eax = mhz;   // base MHz
-                e.ebx = mhz;   // max MHz
-                e.ecx = 100;   // bus MHz
+                e.eax = mhz; // base MHz
+                e.ebx = mhz; // max MHz
+                e.ecx = 100; // bus MHz
                 e.edx = 0;
             }
             0x6 => {
@@ -3821,7 +4939,10 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
             0x7 => {
                 if e.index != 0 {
                     // Subleaves 1+ (SGX, etc.) are not part of this model; zero them.
-                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                    e.eax = 0;
+                    e.ebx = 0;
+                    e.ecx = 0;
+                    e.edx = 0;
                     continue;
                 }
                 if e.index == 0 {
@@ -3845,22 +4966,27 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                 // flagged as "[Firmware Bug]: CPUID leaf 0xb subleaf 0 has shift level 0 but N CPUs"
                 // and patched up — qemu never emits this. edx = this vCPU's x2APIC id.
                 if e.index == 0 {
-                    e.eax = 0;                                   // shift 0 (1 thread/core)
-                    e.ebx = 1;                                   // logical processors at SMT level
-                    e.ecx = (1 << 8) | 0;                        // level type = 1 (SMT)
-                    e.edx = apic_id;                             // this vCPU's x2APIC id
+                    e.eax = 0; // shift 0 (1 thread/core)
+                    e.ebx = 1; // logical processors at SMT level
+                    e.ecx = (1 << 8) | 0; // level type = 1 (SMT)
+                    e.edx = apic_id; // this vCPU's x2APIC id
                 } else if e.index == 1 && ncpus > 1 {
                     e.eax = 0;
-                    e.ebx = ncpus.max(1);                        // logical processors at Core level
-                    e.ecx = (2 << 8) | 0;                        // level type = 2 (Core)
+                    e.ebx = ncpus.max(1); // logical processors at Core level
+                    e.ecx = (2 << 8) | 0; // level type = 2 (Core)
                     e.edx = apic_id;
                 } else {
-                    e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                    e.eax = 0;
+                    e.ebx = 0;
+                    e.ecx = 0;
+                    e.edx = 0;
                 }
             }
             KVM_CPUID_SIGNATURE => {
                 have_sig = true;
-                if e.eax < KVM_CPUID_FEATURES { e.eax = KVM_CPUID_FEATURES; }
+                if e.eax < KVM_CPUID_FEATURES {
+                    e.eax = KVM_CPUID_FEATURES;
+                }
             }
             KVM_CPUID_FEATURES => {
                 e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
@@ -3889,7 +5015,10 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
                 // different core) under an Intel Skylake identity - the same class of inconsistency
                 // as the LA57 leak. Zero them so the model is self-consistent; guests that need cache
                 // geometry use leaf 4 (deterministic cache), which we model.
-                e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                e.eax = 0;
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
             }
             0x8000_0008 => {
                 // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
@@ -3898,13 +5027,20 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
             }
             0x8000_001e => {
                 // AMD topology leaf: not an Intel CPU -> all zero (core id 0).
-                e.eax = 0; e.ebx = 0; e.ecx = 0; e.edx = 0;
+                e.eax = 0;
+                e.ebx = 0;
+                e.ecx = 0;
+                e.edx = 0;
             }
             _ => {}
         }
     }
-    if !have_max { tracing::warn!("CPUID leaf 0 missing; CPU model may be incomplete"); }
-    if !have_ext_max { tracing::warn!("CPUID ext leaf 0x80000000 missing"); }
+    if !have_max {
+        tracing::warn!("CPUID leaf 0 missing; CPU model may be incomplete");
+    }
+    if !have_ext_max {
+        tracing::warn!("CPUID ext leaf 0x80000000 missing");
+    }
     if !have_sig {
         tracing::warn!("KVM signature CPUID leaf missing; kvm-clock may not arm");
     }
@@ -3915,7 +5051,6 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
         tracing::warn!("host CPUID lacks leaf 0x15 (TSC); FreeBSD may panic 'TSC not initialized'");
     }
 }
-
 
 fn add_e820(
     params: &mut linux_loader::loader::bootparam::boot_params,
@@ -3949,7 +5084,9 @@ pub fn request_stop() {
     let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
     if t != 0 {
         // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
-        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
     }
 }
 
@@ -3961,7 +5098,9 @@ pub fn request_vm_stop() {
     let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
     if t != 0 {
         // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
-        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
     }
 }
 
@@ -3973,7 +5112,9 @@ pub fn pause_vm() {
     let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
     if t != 0 {
         // SAFETY: `t` came from the run loop's pthread_self(); pthread_kill only signals that thread.
-        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+        unsafe {
+            libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1);
+        }
     }
 }
 
@@ -4047,7 +5188,10 @@ mod tests {
 
     #[test]
     fn parse_and_derive_mac() {
-        assert_eq!(parse_mac("52:54:00:56:4d:01"), Some([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01]));
+        assert_eq!(
+            parse_mac("52:54:00:56:4d:01"),
+            Some([0x52, 0x54, 0x00, 0x56, 0x4d, 0x01])
+        );
         assert_eq!(parse_mac("52:54:00:56:4d"), None);
         assert_eq!(parse_mac("zz:54:00:56:4d:01"), None);
         // derived MACs are stable and distinct per tap name, and locally administered (0x52 first byte)
@@ -4090,13 +5234,33 @@ mod tests {
     // These pin the model against qemu target/i386/cpu.c so a regression in the CPUID transform is a
     // red test, not a guest-specific runtime discovery.
 
-    fn ent(f: u32, i: u32, eax: u32, ebx: u32, ecx: u32, edx: u32) -> kvm_bindings::kvm_cpuid_entry2 {
+    fn ent(
+        f: u32,
+        i: u32,
+        eax: u32,
+        ebx: u32,
+        ecx: u32,
+        edx: u32,
+    ) -> kvm_bindings::kvm_cpuid_entry2 {
         kvm_bindings::kvm_cpuid_entry2 {
-            function: f, index: i, flags: 0, eax, ebx, ecx, edx, padding: [0; 3],
+            function: f,
+            index: i,
+            flags: 0,
+            eax,
+            ebx,
+            ecx,
+            edx,
+            padding: [0; 3],
         }
     }
-    fn find(es: &[kvm_bindings::kvm_cpuid_entry2], f: u32, i: u32) -> kvm_bindings::kvm_cpuid_entry2 {
-        *es.iter().find(|e| e.function == f && e.index == i).expect("leaf present")
+    fn find(
+        es: &[kvm_bindings::kvm_cpuid_entry2],
+        f: u32,
+        i: u32,
+    ) -> kvm_bindings::kvm_cpuid_entry2 {
+        *es.iter()
+            .find(|e| e.function == f && e.index == i)
+            .expect("leaf present")
     }
 
     fn host_like() -> Vec<kvm_bindings::kvm_cpuid_entry2> {
@@ -4106,7 +5270,10 @@ mod tests {
             ent(0x1, 0, 0x000a0655, 0x80080000, 0x7ffafbff, 0xbfebfbff),
             ent(0x4, 0, 0xfc004121, 0x02c0003f, 0x0000003f, 0),
             ent(0x6, 0, 0xffffffff, 0xffffffff, 0xffffffff, 0xffffffff),
-            ent(0x7, 0, 0x00000000, 0xffffffff, 0x00000010 /*LA57*/, 0xffffffff),
+            ent(
+                0x7, 0, 0x00000000, 0xffffffff, 0x00000010, /*LA57*/
+                0xffffffff,
+            ),
             ent(0x7, 1, 0x00000001, 0, 0, 0), // SGX subleaf
             ent(0xb, 0, 0x10, 0x7f, 0x00000101, 0x0),
             ent(0x1f, 0, 0x10, 0x7f, 0x00000101, 0x0),
@@ -4114,9 +5281,15 @@ mod tests {
             ent(0x15, 0, 0x02, 0x00c0, 0x18, 0x0),
             ent(0x16, 0, 0x08fc, 0x08fc, 0x64, 0x0),
             ent(0x80000000, 0, 0x8000001f, 0, 0, 0),
-            ent(0x80000005, 0, 0x11111111, 0x22222222, 0x33333333, 0x44444444),
-            ent(0x80000006, 0, 0x55555555, 0x66666666, 0x77777777, 0x88888888),
-            ent(0x80000007, 0, 0x99999999, 0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc),
+            ent(
+                0x80000005, 0, 0x11111111, 0x22222222, 0x33333333, 0x44444444,
+            ),
+            ent(
+                0x80000006, 0, 0x55555555, 0x66666666, 0x77777777, 0x88888888,
+            ),
+            ent(
+                0x80000007, 0, 0x99999999, 0xaaaaaaaa, 0xbbbbbbbb, 0xcccccccc,
+            ),
             ent(0x80000008, 0, 0x00003030, 0, 0, 0),
             ent(0x8000001e, 0, 1, 2, 3, 4),
             ent(0x40000000, 0, 0x40000001, 0, 0, 0), // KVM signature
@@ -4185,7 +5358,10 @@ mod tests {
         let mut es = host_like();
         apply_cpu_model(&mut es, true);
         let l15 = find(&es, 0x15, 0);
-        assert!(l15.eax != 0 && l15.ebx != 0, "leaf 0x15 numerator/denominator present");
+        assert!(
+            l15.eax != 0 && l15.ebx != 0,
+            "leaf 0x15 numerator/denominator present"
+        );
         let l16 = find(&es, 0x16, 0);
         assert!(l16.eax != 0, "leaf 0x16 base MHz present");
     }
@@ -4196,10 +5372,18 @@ mod tests {
         apply_cpu_model(&mut es, true);
         // 0x1a is within basic bounds? No - model max basic is 0x16, so 0x1a must be zeroed.
         let above = find(&es, 0x1a, 0);
-        assert_eq!(above.eax | above.ebx | above.ecx | above.edx, 0, "leaf above 0x16 zeroed");
+        assert_eq!(
+            above.eax | above.ebx | above.ecx | above.edx,
+            0,
+            "leaf above 0x16 zeroed"
+        );
         // 0x80000020 is above ext max 0x80000008 -> zeroed.
         let ext = find(&es, 0x8000_0020, 0);
-        assert_eq!(ext.eax | ext.ebx | ext.ecx | ext.edx, 0, "ext leaf above 0x80000008 zeroed");
+        assert_eq!(
+            ext.eax | ext.ebx | ext.ecx | ext.edx,
+            0,
+            "ext leaf above 0x80000008 zeroed"
+        );
         // KVM hypervisor leaves are preserved (still present / non-crashing).
         let _ = find(&es, 0x4000_0000, 0);
     }
@@ -4210,7 +5394,11 @@ mod tests {
         apply_cpu_model(&mut es, true);
         let l6 = find(&es, 6, 0);
         assert_eq!(l6.eax & 0x04, 0x04, "ARAT (always-running APIC timer) set");
-        assert_eq!(l6.ebx | l6.ecx | l6.edx, 0, "no digital thermal / power fields");
+        assert_eq!(
+            l6.ebx | l6.ecx | l6.edx,
+            0,
+            "no digital thermal / power fields"
+        );
         assert_eq!(l6.eax, 0x04, "exactly ARAT, nothing else");
     }
 
@@ -4220,7 +5408,11 @@ mod tests {
         apply_cpu_model(&mut es, true);
         for f in [0x8000_0005u32, 0x8000_0006, 0x8000_0007] {
             let e = find(&es, f, 0);
-            assert_eq!(e.eax | e.ebx | e.ecx | e.edx, 0, "AMD leaf {f:#x} must be zeroed");
+            assert_eq!(
+                e.eax | e.ebx | e.ecx | e.edx,
+                0,
+                "AMD leaf {f:#x} must be zeroed"
+            );
         }
     }
 
@@ -4229,7 +5421,11 @@ mod tests {
         let mut es = host_like();
         apply_cpu_model(&mut es, false); // cap unavailable
         let l1 = find(&es, 1, 0);
-        assert_eq!(l1.ecx & (1 << 24), 0, "TSC_DEADLINE bit must be clear when cap unavailable");
+        assert_eq!(
+            l1.ecx & (1 << 24),
+            0,
+            "TSC_DEADLINE bit must be clear when cap unavailable"
+        );
         let mut es2 = host_like();
         apply_cpu_model(&mut es2, true);
         assert_ne!(find(&es2, 1, 0).ecx & (1 << 24), 0, "set when available");
@@ -4254,4 +5450,3 @@ mod tests {
         assert_eq!(find(&es, 0x4000_0010, 0).eax, 2_800_000, "updated in place");
     }
 }
-

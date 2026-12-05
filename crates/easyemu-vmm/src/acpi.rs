@@ -110,7 +110,15 @@ pub fn build(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev]) -> BuiltAcpi {
 
 /// `pci_irqs` lists (device, INTx pin 0..3, GSI) for the _PRT routed from the PCI root. Only the pc
 /// machine supplies entries; microvm passes an empty slice.
-pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)], tpm: bool) -> BuiltAcpi {
+pub fn build_with_pci(
+    ncpus: u8,
+    ioapic_gsi_base: u32,
+    mmio: &[MmioDev],
+    ecam: Option<Ecam>,
+    pm_tmr: Option<u16>,
+    pci_irqs: &[(u8, u8, u32)],
+    tpm: bool,
+) -> BuiltAcpi {
     let oem_id = *b"EASYEM";
     let ncpus = ncpus.max(1);
 
@@ -125,11 +133,23 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     for cpu in 0..ncpus {
         // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
         // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
-        madt.add_structure(X2Apic { r#type: 9, length: 16, reserved: 0,
-            x2apic_id: cpu as u32, flags: 1, acpi_uid: cpu as u32 });
+        madt.add_structure(X2Apic {
+            r#type: 9,
+            length: 16,
+            reserved: 0,
+            x2apic_id: cpu as u32,
+            flags: 1,
+            acpi_uid: cpu as u32,
+        });
     }
-    madt.add_structure(IoApic { r#type: 1, length: 12, io_apic_id: 0, reserved: 0,
-        io_apic_addr: 0xFEC0_0000, gsi_base: ioapic_gsi_base });
+    madt.add_structure(IoApic {
+        r#type: 1,
+        length: 12,
+        io_apic_id: 0,
+        reserved: 0,
+        io_apic_addr: 0xFEC0_0000,
+        gsi_base: ioapic_gsi_base,
+    });
     // Second IOAPIC (ioapic2) for the microvm shape (virtio-mmio present, no PCI host bridge):
     // id 1 at 0xFED00000, GSI base 24 — matches qemu's IO_APIC_SECONDARY_IRQBASE default.
     // Only add the second IOAPIC (GSI base 24) when some virtio-mmio device actually uses a GSI >= 24.
@@ -137,15 +157,28 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     // route through IOAPIC0 and KVM's irqfd delivers them directly.
     let needs_ioapic2 = ecam.is_none() && mmio.iter().any(|d| d.gsi >= 24);
     if needs_ioapic2 {
-        madt.add_structure(IoApic { r#type: 1, length: 12, io_apic_id: 1, reserved: 0,
-            io_apic_addr: 0xFED0_0000, gsi_base: 24 });
+        madt.add_structure(IoApic {
+            r#type: 1,
+            length: 12,
+            io_apic_id: 1,
+            reserved: 0,
+            io_apic_addr: 0xFED0_0000,
+            gsi_base: 24,
+        });
     }
     // TYPE 2 interrupt source override: ISA IRQ0 -> GSI2 (the 8254 timer line).
     // qemu-microvm does NOT emit this (apic_xrupt_override is pc-only); keeping IRQ0=IRQ0 lets the
     // guest use the in-kernel LAPIC TSC-deadline, whereas forcing IRQ0->GSI2 in split points the legacy
     // timer at a GSI nothing delivers. Gate it off in split (no in-kernel PIT) for the experiment.
     if std::env::var("EASYEMU_NO_IRQ0_OVERRIDE").is_err() {
-        madt.add_structure(IsoOverride { r#type: 2, length: 10, bus: 0, source: 0, gsi: 2, flags: 0 });
+        madt.add_structure(IsoOverride {
+            r#type: 2,
+            length: 10,
+            bus: 0,
+            source: 0,
+            gsi: 2,
+            flags: 0,
+        });
     }
     let mut madt_tbl: Vec<u8> = Vec::new();
     madt.to_aml_bytes(&mut madt_tbl);
@@ -259,7 +292,9 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
     tables.extend_from_slice(&fadt_tbl);
     tables.extend_from_slice(&madt_tbl);
     tables.extend_from_slice(&dsdt_tbl);
-    if let Some(m) = mcfg_tbl { tables.extend_from_slice(&m); }
+    if let Some(m) = mcfg_tbl {
+        tables.extend_from_slice(&m);
+    }
 
     let rsdp = build_rsdp(&oem_id, TABLES_ADDR);
     BuiltAcpi { rsdp, tables }
@@ -302,7 +337,15 @@ fn put_name(dst: &mut [u8], name: &str) {
 }
 
 /// Build the tables + table-loader + RSDP for the qemu ACPI loader interface.
-pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Option<Ecam>, pm_tmr: Option<u16>, pci_irqs: &[(u8, u8, u32)], tpm: bool) -> LoaderAcpi {
+pub fn build_loader(
+    ncpus: u8,
+    ioapic_gsi_base: u32,
+    mmio: &[MmioDev],
+    ecam: Option<Ecam>,
+    pm_tmr: Option<u16>,
+    pci_irqs: &[(u8, u8, u32)],
+    tpm: bool,
+) -> LoaderAcpi {
     // Reuse the existing builder but with *relative* internal pointers. We build the tables with
     // absolute addresses, then subtract TABLES_ADDR to turn every internal pointer into a relative
     // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
@@ -354,14 +397,18 @@ pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Opt
     // 1) Allocate etc/acpi/tables (zone high, align 16 - enough; there are no 32-bit-only tables).
     let mut e = loader_entry(CMD_ALLOCATE);
     put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
-    e[4 + QEMU_LOADER_FNAME_SIZE..4 + QEMU_LOADER_FNAME_SIZE + 4].copy_from_slice(&16u32.to_le_bytes()); // Alignment
+    e[4 + QEMU_LOADER_FNAME_SIZE..4 + QEMU_LOADER_FNAME_SIZE + 4]
+        .copy_from_slice(&16u32.to_le_bytes()); // Alignment
     e[4 + QEMU_LOADER_FNAME_SIZE + 4] = ALLOC_HIGH; // Zone
     loader.extend_from_slice(&e);
     // 2) AddPointer for each XSDT entry: field holds relative offset -> add tables base.
     for &xo in &xsdt_entry_offsets {
         let mut e = loader_entry(CMD_ADD_POINTER);
         put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointerFile
-        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointeeFile
+        put_name(
+            &mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE],
+            "etc/acpi/tables",
+        ); // PointeeFile
         let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
         e[po..po + 4].copy_from_slice(&(xo as u32).to_le_bytes()); // PointerOffset
         e[po + 4] = 8; // PointerSize
@@ -371,7 +418,10 @@ pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Opt
     for &(foff, fsize) in &fadt_dsdt_fields {
         let mut e = loader_entry(CMD_ADD_POINTER);
         put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
-        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        put_name(
+            &mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE],
+            "etc/acpi/tables",
+        );
         let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
         e[po..po + 4].copy_from_slice(&(foff as u32).to_le_bytes());
         e[po + 4] = fsize as u8;
@@ -396,7 +446,10 @@ pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Opt
     {
         let mut e = loader_entry(CMD_WRITE_POINTER);
         put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/rsdp"); // PointerFile
-        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointeeFile
+        put_name(
+            &mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE],
+            "etc/acpi/tables",
+        ); // PointeeFile
         let p = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
         e[p..p + 4].copy_from_slice(&24u32.to_le_bytes()); // PointerOffset (RSDP XSDT field)
         e[p + 4..p + 8].copy_from_slice(&0u32.to_le_bytes()); // PointeeOffset (XSDT at blob offset 0)
@@ -409,7 +462,11 @@ pub fn build_loader(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: Opt
     let mut rsdp = build_rsdp(&*b"EASYEM", 0);
     let _ = &mut rsdp;
 
-    LoaderAcpi { tables, loader, rsdp }
+    LoaderAcpi {
+        tables,
+        loader,
+        rsdp,
+    }
 }
 
 /// Find a table by its 4-byte signature in a concatenated table blob; returns its byte offset.
@@ -420,7 +477,9 @@ fn find_table(blob: &[u8], sig: &[u8; 4]) -> Option<usize> {
             return Some(off);
         }
         let len = u32::from_le_bytes(blob[off + 4..off + 8].try_into().ok()?) as usize;
-        if len < 36 { return None; }
+        if len < 36 {
+            return None;
+        }
         off += len;
     }
     None
@@ -431,9 +490,9 @@ fn find_table(blob: &[u8], sig: &[u8; 4]) -> Option<usize> {
 /// is correct for hardware-reduced ACPI (the PM blocks are ignored).
 fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> {
     let mut b = vec![0u8; 240]; // body
-    // DSDT (32-bit) at table offset 40, AND X_DSDT (64-bit) at table offset 0x8C. MEASURED: an ACPI 6.x
-    // FADT makes the kernel prefer X_DSDT; leaving it 0 while only DSDT is set meant the DSDT was never
-    // found, so PnP saw 0 devices. We set both.
+                                // DSDT (32-bit) at table offset 40, AND X_DSDT (64-bit) at table offset 0x8C. MEASURED: an ACPI 6.x
+                                // FADT makes the kernel prefer X_DSDT; leaving it 0 while only DSDT is set meant the DSDT was never
+                                // found, so PnP saw 0 devices. We set both.
     b[40 - 36..44 - 36].copy_from_slice(&dsdt_addr.to_le_bytes());
     let x_dsdt_off = 0x8C - 36;
     b[x_dsdt_off..x_dsdt_off + 8].copy_from_slice(&(dsdt_addr as u64).to_le_bytes());
@@ -447,9 +506,9 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
             b[0x38 - 36..0x3C - 36].copy_from_slice(&0x600u32.to_le_bytes()); // PM1a_EVT
             b[0x40 - 36..0x44 - 36].copy_from_slice(&0x604u32.to_le_bytes()); // PM1a_CNT
             b[0x4C - 36..0x50 - 36].copy_from_slice(&(port as u32).to_le_bytes()); // PM_TMR
-            b[0x50 - 36..0x54 - 36].copy_from_slice(&0x620u32.to_le_bytes());       // GPE0
-            // Lengths (table offsets): PM1_EVT_LEN 0x58=4, PM1_CNT_LEN 0x59=2, PM_TMR_LEN 0x5B=4,
-            // GPE0_LEN 0x5C=4.
+            b[0x50 - 36..0x54 - 36].copy_from_slice(&0x620u32.to_le_bytes()); // GPE0
+                                                                              // Lengths (table offsets): PM1_EVT_LEN 0x58=4, PM1_CNT_LEN 0x59=2, PM_TMR_LEN 0x5B=4,
+                                                                              // GPE0_LEN 0x5C=4.
             b[0x58 - 36] = 4;
             b[0x59 - 36] = 2;
             b[0x5B - 36] = 4;
@@ -459,27 +518,27 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
             // report "AcpiEnable failed" -> "ACPI: Unable to enable ACPI" -> no MCFG -> no PCI.
             // GAS = space_id(1)=1(I/O), bit_width(1), bit_offset(1)=0, access_size(1)=0, address(8).
             let gas = |b: &mut [u8], off: usize, bits: u8, addr: u64| {
-                b[off - 36] = 1;            // AddressSpaceId = I/O
-                b[off - 36 + 1] = bits;     // RegisterBitWidth
-                b[off - 36 + 2] = 0;        // RegisterBitOffset
-                b[off - 36 + 3] = 0;        // AccessSize
+                b[off - 36] = 1; // AddressSpaceId = I/O
+                b[off - 36 + 1] = bits; // RegisterBitWidth
+                b[off - 36 + 2] = 0; // RegisterBitOffset
+                b[off - 36 + 3] = 0; // AccessSize
                 b[off - 36 + 4..off - 36 + 12].copy_from_slice(&addr.to_le_bytes());
             };
-            gas(&mut b, 0x94, (4 * 8) as u8, 0x600);          // X_PM1a_EVT_BLK
-            gas(&mut b, 0xAC, (2 * 8) as u8, 0x604);          // X_PM1a_CNT_BLK
-            gas(&mut b, 0xD0, (4 * 8) as u8, port as u64);    // X_PM_TMR_BLK
-            gas(&mut b, 0xDC, (4 * 8) as u8, 0x620);          // X_GPE0_BLK
-            // SMI command port + enable/disable values (qemu models port 0xB2): Linux's acpi_enable()
-            // writes ACPI_ENABLE (0xF1) to SMI_CMD and then polls PM1_CNT for SCI_EN. We model 0xB2 to
-            // set SCI_EN on the enable command. Table offsets: SMI_CMD 0x30, ACPI_ENABLE 0x34,
-            // ACPI_DISABLE 0x35.
+            gas(&mut b, 0x94, (4 * 8) as u8, 0x600); // X_PM1a_EVT_BLK
+            gas(&mut b, 0xAC, (2 * 8) as u8, 0x604); // X_PM1a_CNT_BLK
+            gas(&mut b, 0xD0, (4 * 8) as u8, port as u64); // X_PM_TMR_BLK
+            gas(&mut b, 0xDC, (4 * 8) as u8, 0x620); // X_GPE0_BLK
+                                                     // SMI command port + enable/disable values (qemu models port 0xB2): Linux's acpi_enable()
+                                                     // writes ACPI_ENABLE (0xF1) to SMI_CMD and then polls PM1_CNT for SCI_EN. We model 0xB2 to
+                                                     // set SCI_EN on the enable command. Table offsets: SMI_CMD 0x30, ACPI_ENABLE 0x34,
+                                                     // ACPI_DISABLE 0x35.
             b[0x30 - 36..0x34 - 36].copy_from_slice(&0xB2u32.to_le_bytes()); // SMI_CMD
             b[0x34 - 36] = 0xF1; // ACPI_ENABLE
             b[0x35 - 36] = 0xF0; // ACPI_DISABLE
-            // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0).
-            // EXPERIMENT: also set HW_REDUCED_ACPI (bit 20) so Linux skips the SCI_EN enable handshake
-            // (which fails here) and directly enables ACPI + uses MCFG/ECAM. OVMF's early timer already
-            // works via the FADT PM_TMR block regardless of this flag at the point it needs it.
+                                 // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0).
+                                 // EXPERIMENT: also set HW_REDUCED_ACPI (bit 20) so Linux skips the SCI_EN enable handshake
+                                 // (which fails here) and directly enables ACPI + uses MCFG/ECAM. OVMF's early timer already
+                                 // works via the FADT PM_TMR block regardless of this flag at the point it needs it.
             let flags: u32 = (1 << 0) | (1 << 20);
             b[flags_off..flags_off + 4].copy_from_slice(&flags.to_le_bytes());
         }
@@ -543,14 +602,14 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     res.extend_from_slice(&(ecam.bus_end as u16).to_le_bytes()); // max bus
     res.extend_from_slice(&0u16.to_le_bytes()); // translation
     res.extend_from_slice(&((ecam.bus_end as u16) + 1).to_le_bytes()); // length = number of buses
-    // NOTE: the ECAM window is described by MCFG, NOT here. Listing it as a _CRS memory window would
-    // make Linux allocate device BARs into it (MEASURED: BAR0 landed at 0xb0000000, overlapping ECAM).
-    // The PCI MMIO window for device BARs MUST be a movable BRIDGE resource (DWord Memory, tag 0x87,
-    // POS_DECODE|MIN_FIXED|MAX_FIXED), exactly as qemu's build_crs emits, NOT Memory32Fixed (0x86,
-    // tag = a fixed non-relocatable window). MEASURED: firmware's PCI resource allocator needs the
-    // bridge form to place BARs into the window; with a fixed window it re-enumerates the bus forever
-    // (BARs assigned outside the declared range). Window: 0x80000000..0xFEBFFFFF (the 32-bit PCI hole
-    // below the firmware flash at 0xFFC00000), granularity 0, translation 0.
+                                                                       // NOTE: the ECAM window is described by MCFG, NOT here. Listing it as a _CRS memory window would
+                                                                       // make Linux allocate device BARs into it (MEASURED: BAR0 landed at 0xb0000000, overlapping ECAM).
+                                                                       // The PCI MMIO window for device BARs MUST be a movable BRIDGE resource (DWord Memory, tag 0x87,
+                                                                       // POS_DECODE|MIN_FIXED|MAX_FIXED), exactly as qemu's build_crs emits, NOT Memory32Fixed (0x86,
+                                                                       // tag = a fixed non-relocatable window). MEASURED: firmware's PCI resource allocator needs the
+                                                                       // bridge form to place BARs into the window; with a fixed window it re-enumerates the bus forever
+                                                                       // (BARs assigned outside the declared range). Window: 0x80000000..0xFEBFFFFF (the 32-bit PCI hole
+                                                                       // below the firmware flash at 0xFFC00000), granularity 0, translation 0.
     {
         // DWord Memory (large item 0x87), exactly as qemu aml_dword_memory(AML_POS_DECODE,
         // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
@@ -564,11 +623,11 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         res.push(0x00); // resource type: memory range
         res.push(0x0C); // general flags: min_fixed(0x04)|max_fixed(0x08)|pos_decode(0x00)
         res.push(0x01); // type-specific flags: read/write (bit0), non-cacheable (bit1=0)
-        // MEASURED: the DWord Memory descriptor's granularity is a UINT32 (4 bytes), not UINT16. Emitting
-        // only 2 bytes made the descriptor 21 bytes while its length field said 23, so ACPICA consumed 2
-        // bytes of the following WordIO descriptor and `_CRS` parsing failed with error -5
-        // ("failed to parse _CRS method" / "no secondary bus range in _CRS"), leaving the root bus with
-        // no bus-number window and no usable INTx routing.
+                        // MEASURED: the DWord Memory descriptor's granularity is a UINT32 (4 bytes), not UINT16. Emitting
+                        // only 2 bytes made the descriptor 21 bytes while its length field said 23, so ACPICA consumed 2
+                        // bytes of the following WordIO descriptor and `_CRS` parsing failed with error -5
+                        // ("failed to parse _CRS method" / "no secondary bus range in _CRS"), leaving the root bus with
+                        // no bus-number window and no usable INTx routing.
         res.extend_from_slice(&0u32.to_le_bytes()); // granularity (UINT32)
         res.extend_from_slice(&win_min.to_le_bytes());
         res.extend_from_slice(&win_max.to_le_bytes());
@@ -583,7 +642,8 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     res.extend_from_slice(&0xFFFFu16.to_le_bytes()); // max
     res.push(0x01); // alignment
     res.push(0x01); // length
-    res.push(0x79); res.push(0x00); // EndTag
+    res.push(0x79);
+    res.push(0x00); // EndTag
 
     // _CRS as a Buffer(BytePrefix size, data). AML BufferOp encoding:
     //   0x11 <PkgLength> 0x0A <size> <data...>
@@ -593,39 +653,48 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     // "Bus 0000:00 not present in PCI namespace", and the NVMe probe failed with -EINVAL.
     let mut crs = Vec::new();
     crs.push(0x11); // BufferOp
-    // PkgLength counts the PkgLength bytes THEMSELVES plus everything after them. Bytes after the
-    // PkgLength field here are: BytePrefix(0x0A) + size byte + resource bytes = res.len() + 2. Use the
-    // shared encoder (which adds its own length bytes) instead of hand-packing a single byte.
-    // MEASURED: hand-packing `res.len()+2` as the raw PkgLength byte made the package one byte SHORT,
-    // so the trailing EndTag 0x00 fell outside the Buffer and was parsed as a stray AML `Zero` term
-    // right before _PRT. That corrupted ACPICA namespace loading, `_PRT` was never registered, and
-    // Linux logged "can't derive routing for PCI INT A" / "PCI INT A: no GSI" for every PCI INTx
-    // device (virtio-gpu then failed virtio_find_vqs with no IRQ: "failed to find virt queues").
+                    // PkgLength counts the PkgLength bytes THEMSELVES plus everything after them. Bytes after the
+                    // PkgLength field here are: BytePrefix(0x0A) + size byte + resource bytes = res.len() + 2. Use the
+                    // shared encoder (which adds its own length bytes) instead of hand-packing a single byte.
+                    // MEASURED: hand-packing `res.len()+2` as the raw PkgLength byte made the package one byte SHORT,
+                    // so the trailing EndTag 0x00 fell outside the Buffer and was parsed as a stray AML `Zero` term
+                    // right before _PRT. That corrupted ACPICA namespace loading, `_PRT` was never registered, and
+                    // Linux logged "can't derive routing for PCI INT A" / "PCI INT A: no GSI" for every PCI INTx
+                    // device (virtio-gpu then failed virtio_find_vqs with no IRQ: "failed to find virt queues").
     crs.extend_from_slice(&aml_pkg_length(res.len() + 2));
-    crs.push(0x0A);              // BytePrefix: the buffer size is one byte
-    crs.push(res.len() as u8);   // buffer size
+    crs.push(0x0A); // BytePrefix: the buffer size is one byte
+    crs.push(res.len() as u8); // buffer size
     crs.extend_from_slice(&res);
 
     let mut body = Vec::new();
     // Name(_HID, "PNP0A03")
-    body.push(0x08); body.extend_from_slice(b"_HID"); body.push(0x0D);
-    body.extend_from_slice(b"PNP0A03"); body.push(0x00);
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0A03");
+    body.push(0x00);
     // Name(_CID, "PNP0A03") - optional; skip
     // Name(_UID, 0)
-    body.push(0x08); body.extend_from_slice(b"_UID"); push_aml_int(&mut body, 0);
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, 0);
     // Name(_CRS, Buffer)
-    body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
     // Name(_PRT, Package) - PCI IRQ routing table. Each entry is a Package of 4 integers:
     //   { Address(dev<<16|fn), Pin (0=INTA..3=INTD), Source (0 = routed to GSI directly), SourceIndex(GSI) }
     // MEASURED: without _PRT Linux logs "acpi PNP0A03:00: Bus 0000:00 not present in PCI namespace"
     // and devices probe with -EINVAL / stale IRQs. _PRT gives each PCI function its INTx->GSI mapping.
-    body.push(0x08); body.extend_from_slice(b"_PRT");
+    body.push(0x08);
+    body.extend_from_slice(b"_PRT");
     body.extend_from_slice(&aml_pci_prt(pci_irqs));
 
     let name = b"PCI0";
     let content_len = name.len() + body.len();
     let mut dev = Vec::new();
-    dev.push(0x5B); dev.push(0x82);
+    dev.push(0x5B);
+    dev.push(0x82);
     dev.extend_from_slice(&aml_pkg_length(content_len));
     dev.extend_from_slice(name);
     dev.extend_from_slice(&body);
@@ -736,7 +805,8 @@ fn aml_tpm(base: u32, len: u32, gsi: u32) -> Vec<u8> {
     dev
 }
 
-fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template body ----
+fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {
+    // ---- _CRS resource template body ----
     let mut res = Vec::new();
     // Memory32Fixed (LARGE resource item, tag 0x86): tag, LENGTH u16 LE (=9), info u8, base u32, len u32
     res.push(0x86);
@@ -747,7 +817,7 @@ fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template bo
     // Extended Interrupt (LARGE item, tag 0x89): tag, LENGTH u16 LE (=6), flags u8, count u8, irq u32...
     res.push(0x89);
     res.extend_from_slice(&6u16.to_le_bytes()); // payload length (flags+count+one u32 = 6)
-    // flags: bit0 consumer=1, bit1 edge=0 (level), bit2 active-low=0 (active-high), bit3 shared=0
+                                                // flags: bit0 consumer=1, bit1 edge=0 (level), bit2 active-low=0 (active-high), bit3 shared=0
     res.push(0x01);
     res.push(0x01); // count = 1
     res.extend_from_slice(&d.gsi.to_le_bytes());
@@ -763,7 +833,7 @@ fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template bo
     crs.push(0x11); // BufferOp
     let size_obj_len = 2; // 0x0A + byte
     let total = size_obj_len + res.len(); // content after the PkgLength bytes
-    // 1-byte PkgLength holds values < 0x40 and includes itself: value = total + 1.
+                                          // 1-byte PkgLength holds values < 0x40 and includes itself: value = total + 1.
     assert!(total + 1 < 0x40, "buffer too big for 1-byte pkglen");
     crs.push((total + 1) as u8); // PkgLength
     crs.push(0x0A); // BytePrefix for the BufferSize integer
@@ -817,11 +887,17 @@ fn aml_virtio_dev(d: &MmioDev) -> Vec<u8> {    // ---- _CRS resource template bo
 fn aml_ged(ged_gsi: u32) -> Vec<u8> {
     let mut body = Vec::new();
     // Name(_HID, "ACPI0013")
-    body.push(0x08); body.extend_from_slice(b"_HID");
-    body.push(0x0D); body.extend_from_slice(b"ACPI0013"); body.push(0x00);
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"ACPI0013");
+    body.push(0x00);
     // Name(_UID, "GED")
-    body.push(0x08); body.extend_from_slice(b"_UID");
-    body.push(0x0D); body.extend_from_slice(b"GED"); body.push(0x00);
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    body.push(0x0D);
+    body.extend_from_slice(b"GED");
+    body.push(0x00);
     // Name(_CRS, Buffer{ Interrupt(IRQ ged_gsi) })  — same shape as qemu (interrupt only).
     let mut res = Vec::new();
     // Extended Interrupt (0x89): len 6, flags consumer+level+active-high+exclusive, count 1, irq u32.
@@ -830,14 +906,17 @@ fn aml_ged(ged_gsi: u32) -> Vec<u8> {
     res.push(0x01); // flags: consumer, level, active-high, exclusive
     res.push(0x01); // count = 1
     res.extend_from_slice(&ged_gsi.to_le_bytes());
-    res.push(0x79); res.push(0x00); // EndTag
+    res.push(0x79);
+    res.push(0x00); // EndTag
     let mut crs = Vec::new();
     crs.push(0x11); // BufferOp
     crs.extend_from_slice(&aml_pkg_length(2 + res.len())); // BytePrefix+size + data
     crs.push(0x0A);
     crs.push(res.len() as u8);
     crs.extend_from_slice(&res);
-    body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
     // Method(_EVT, 1) { }  — the guest's acpi_ged driver requires an _EVT method to exist (it looks
     // it up and errors otherwise). We don't generate dynamic GED events (hotplug/power-button IRQs) in
     // this model; poweroff/reset are guest-initiated writes to SLEEP_CTL/RESET, handled by the GED MMIO
@@ -856,7 +935,8 @@ fn aml_ged(ged_gsi: u32) -> Vec<u8> {
     let name = b"GED_"; // AML NameSeg is exactly 4 bytes; qemu's GED_DEVICE is "GED", padded to "GED_".
     let content_len = name.len() + body.len();
     let mut dev = Vec::new();
-    dev.push(0x5B); dev.push(0x82);
+    dev.push(0x5B);
+    dev.push(0x82);
     dev.extend_from_slice(&aml_pkg_length(content_len));
     dev.extend_from_slice(name);
     dev.extend_from_slice(&body);
@@ -869,11 +949,16 @@ fn aml_ged(ged_gsi: u32) -> Vec<u8> {
 fn aml_serial() -> Vec<u8> {
     let mut body = Vec::new();
     // Name(_HID, "PNP0501")
-    body.push(0x08); body.extend_from_slice(b"_HID");
-    body.push(0x0D); body.extend_from_slice(b"PNP0501"); body.push(0x00);
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0501");
+    body.push(0x00);
     // Name(_UID, 1)
-    body.push(0x08); body.extend_from_slice(b"_UID");
-    body.push(0x0A); body.push(0x01);
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    body.push(0x0A);
+    body.push(0x01);
     // _CRS: IO(0x3F8-0x3FF) + IRQ(4)
     let mut res = Vec::new();
     // IO Port descriptor (0x47): IO decode, min 0x3F8, max 0x3FF, align 0, len 8
@@ -883,23 +968,27 @@ fn aml_serial() -> Vec<u8> {
     res.extend_from_slice(&0x3FFu16.to_le_bytes());
     res.push(0x00); // alignment
     res.push(0x08); // length = 8
-    // IRQ descriptor (0x22 = IRQNoFlags small resource): a 2-byte IRQ MASK, not an IRQ number.
-    // IRQ4 => mask (1 << 4) = 0x0010. (Writing 4 here sets bit 2 = IRQ2, the PIC cascade — which is
-    // exactly the bogus "irq = 2" the kernel logged for ttyS0.)
+                    // IRQ descriptor (0x22 = IRQNoFlags small resource): a 2-byte IRQ MASK, not an IRQ number.
+                    // IRQ4 => mask (1 << 4) = 0x0010. (Writing 4 here sets bit 2 = IRQ2, the PIC cascade — which is
+                    // exactly the bogus "irq = 2" the kernel logged for ttyS0.)
     res.push(0x22);
     res.extend_from_slice(&(1u16 << 4).to_le_bytes());
-    res.push(0x79); res.push(0x00); // EndTag
+    res.push(0x79);
+    res.push(0x00); // EndTag
     let mut crs = Vec::new();
     crs.push(0x11);
     crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
     crs.push(0x0A);
     crs.push(res.len() as u8);
     crs.extend_from_slice(&res);
-    body.push(0x08); body.extend_from_slice(b"_CRS"); body.extend_from_slice(&crs);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
     let name = b"COM1";
     let content_len = name.len() + body.len();
     let mut dev = Vec::new();
-    dev.push(0x5B); dev.push(0x82);
+    dev.push(0x5B);
+    dev.push(0x82);
     dev.extend_from_slice(&aml_pkg_length(content_len));
     dev.extend_from_slice(name);
     dev.extend_from_slice(&body);
@@ -912,17 +1001,25 @@ fn aml_serial() -> Vec<u8> {
 fn aml_power_button() -> Vec<u8> {
     let mut body = Vec::new();
     // Name(_HID, "PNP0C0C")
-    body.push(0x08); body.extend_from_slice(b"_HID");
-    body.push(0x0D); body.extend_from_slice(b"PNP0C0C"); body.push(0x00);
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0C0C");
+    body.push(0x00);
     // Name(_UID, 0)
-    body.push(0x08); body.extend_from_slice(b"_UID"); push_aml_int(&mut body, 0);
+    body.push(0x08);
+    body.extend_from_slice(b"_UID");
+    push_aml_int(&mut body, 0);
     // Name(_STA, 0x0F): present+enabled+shown+functioning so the ACPI button driver binds it.
-    body.push(0x08); body.extend_from_slice(b"_STA");
-    body.push(0x0A); body.push(0x0F);
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
     let name = b"PWRB";
     let content_len = name.len() + body.len();
     let mut dev = Vec::new();
-    dev.push(0x5B); dev.push(0x82);
+    dev.push(0x5B);
+    dev.push(0x82);
     dev.extend_from_slice(&aml_pkg_length(content_len));
     dev.extend_from_slice(name);
     dev.extend_from_slice(&body);
@@ -934,19 +1031,19 @@ fn aml_power_button() -> Vec<u8> {
 fn aml_s5() -> Vec<u8> {
     // Name(_S5, Package(4){0,0,0,0})
     let mut name = Vec::new();
-    name.push(0x08);          // NameOp
+    name.push(0x08); // NameOp
     name.extend_from_slice(b"_S5_");
-    name.push(0x12);          // PackageOp
+    name.push(0x12); // PackageOp
     name.extend_from_slice(&aml_pkg_length(1 + 4)); // NumElements + 4 Zero bytes
     name.push(0x04);
     name.extend_from_slice(&[0x00, 0x00, 0x00, 0x00]);
     // Scope(\) { Name(...) } : ScopeOp, PkgLength, RootChar(0x5C) + NullName(0x00)
     let mut scope = Vec::new();
-    scope.push(0x10);         // ScopeOp
-    let name_str_len = 2;     // '\' + NullName
+    scope.push(0x10); // ScopeOp
+    let name_str_len = 2; // '\' + NullName
     scope.extend_from_slice(&aml_pkg_length(name_str_len + name.len()));
-    scope.push(0x5C);         // RootChar '\'
-    scope.push(0x00);         // NullName terminates the scope NameString
+    scope.push(0x5C); // RootChar '\'
+    scope.push(0x00); // NullName terminates the scope NameString
     scope.extend_from_slice(&name);
     scope
 }
@@ -1015,7 +1112,16 @@ mod tests {
 
     #[test]
     fn rsdp_signature_and_checksums() {
-        let a = build(2, 5, &[MmioDev { uid: 0, addr: 0xD000_0000, len: 0x200, gsi: 5 }]);
+        let a = build(
+            2,
+            5,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xD000_0000,
+                len: 0x200,
+                gsi: 5,
+            }],
+        );
         assert_eq!(&a.rsdp[0..8], b"RSD PTR ");
         // v1 checksum over the first 20 bytes sums to zero
         assert!(sum0(&a.rsdp[0..20]));
@@ -1025,7 +1131,16 @@ mod tests {
 
     #[test]
     fn all_tables_checksum() {
-        let a = build(2, 5, &[MmioDev { uid: 0, addr: 0xD000_0000, len: 0x200, gsi: 5 }]);
+        let a = build(
+            2,
+            5,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xD000_0000,
+                len: 0x200,
+                gsi: 5,
+            }],
+        );
         // walk the table blob by Length and check each table's checksum.
         let mut off = 0usize;
         let mut seen = Vec::new();
@@ -1038,7 +1153,11 @@ mod tests {
                 a.tables[off + 7],
             ]) as usize;
             assert!(len >= 36 && off + len <= a.tables.len(), "bad len {len}");
-            assert!(sum0(&a.tables[off..off + len]), "checksum bad for {:?}", sig);
+            assert!(
+                sum0(&a.tables[off..off + len]),
+                "checksum bad for {:?}",
+                sig
+            );
             seen.push(String::from_utf8_lossy(sig).to_string());
             off += len;
         }
@@ -1047,12 +1166,24 @@ mod tests {
 
     #[test]
     fn dump_dsdt_for_iasl() {
-        let a = build(2, 0, &[MmioDev { uid: 0, addr: 0xD000_0000, len: 0x200, gsi: 5 }]);
-        let t = &a.tables; let mut off = 0;
+        let a = build(
+            2,
+            0,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xD000_0000,
+                len: 0x200,
+                gsi: 5,
+            }],
+        );
+        let t = &a.tables;
+        let mut off = 0;
         while off + 36 <= t.len() {
-            let sig = &t[off..off+4];
-            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
-            if sig == b"DSDT" { std::fs::write("/tmp/easyemu-dsdt.aml", &t[off..off+len]).unwrap(); }
+            let sig = &t[off..off + 4];
+            let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
+            if sig == b"DSDT" {
+                std::fs::write("/tmp/easyemu-dsdt.aml", &t[off..off + len]).unwrap();
+            }
             off += len;
         }
     }
@@ -1061,16 +1192,31 @@ mod tests {
     fn dump_all_tables_for_iasl() {
         // Write each generated table to a separate file so `iasl -d` can disassemble it and the
         // key MADT/FADT/DSDT fields can be diffed against a qemu microvm reference by eye/CI.
-        let a = build(1, 0, &[
-            MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 },
-            MmioDev { uid: 1, addr: 0xFEB0_1000, len: 0x200, gsi: 13 },
-        ]);
-        let t = &a.tables; let mut off = 0;
+        let a = build(
+            1,
+            0,
+            &[
+                MmioDev {
+                    uid: 0,
+                    addr: 0xFEB0_0E00,
+                    len: 0x200,
+                    gsi: 12,
+                },
+                MmioDev {
+                    uid: 1,
+                    addr: 0xFEB0_1000,
+                    len: 0x200,
+                    gsi: 13,
+                },
+            ],
+        );
+        let t = &a.tables;
+        let mut off = 0;
         while off + 36 <= t.len() {
-            let sig = String::from_utf8_lossy(&t[off..off+4]).to_string();
-            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
+            let sig = String::from_utf8_lossy(&t[off..off + 4]).to_string();
+            let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
             let path = format!("/tmp/easyemu-{}.aml", sig.trim());
-            std::fs::write(&path, &t[off..off+len]).unwrap();
+            std::fs::write(&path, &t[off..off + len]).unwrap();
             off += len;
         }
         std::fs::write("/tmp/easyemu-rsdp.bin", &a.rsdp).unwrap();
@@ -1081,14 +1227,25 @@ mod tests {
         // Field-level parity with qemu microvm's hardware-reduced FADT (verified with `iasl -d`):
         //   Revision 6, DSDT Address (32-bit @0x28) and X_DSDT (64-bit @0x8C) both set and equal,
         //   PM1/PM2/PM Timer/GPE block lengths all 0, Flags bit20 = HW_REDUCED_ACPI.
-        let a = build(1, 0, &[MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 }]);
+        let a = build(
+            1,
+            0,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xFEB0_0E00,
+                len: 0x200,
+                gsi: 12,
+            }],
+        );
         let t = &a.tables;
         let mut off = 0;
         let mut facp = None;
         while off + 36 <= t.len() {
             let sig = &t[off..off + 4];
-            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
-            if sig == b"FACP" { facp = Some(&t[off..off+len]); }
+            let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
+            if sig == b"FACP" {
+                facp = Some(&t[off..off + len]);
+            }
             off += len;
         }
         let f = facp.expect("FADT present");
@@ -1098,7 +1255,9 @@ mod tests {
         assert_ne!(dsdt32, 0, "DSDT Address set");
         assert_eq!(x_dsdt, dsdt32 as u64, "X_DSDT equals DSDT Address");
         // PM block lengths at 0x58..0x5E all zero (hardware-reduced).
-        for o in 0x58..0x5E { assert_eq!(f[o], 0, "PM length byte {o:#x} zero"); }
+        for o in 0x58..0x5E {
+            assert_eq!(f[o], 0, "PM length byte {o:#x} zero");
+        }
         let flags = u32::from_le_bytes(f[0x70..0x74].try_into().unwrap());
         assert_ne!(flags & (1 << 20), 0, "HW_REDUCED_ACPI (bit 20) set");
     }
@@ -1107,58 +1266,137 @@ mod tests {
     fn madt_x2apic_ioapic_and_override() {
         // Field-level parity with qemu microvm MADT: local APIC 0xFEE00000, PC-AT compat flag=1,
         // type-9 x2APIC for CPU0 (id 0, enabled, UID 0), IOAPIC at 0xFEC00000, IRQ0->GSI2 override.
-        let a = build(1, 0, &[MmioDev { uid: 0, addr: 0xFEB0_0E00, len: 0x200, gsi: 12 }]);
+        let a = build(
+            1,
+            0,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xFEB0_0E00,
+                len: 0x200,
+                gsi: 12,
+            }],
+        );
         let t = &a.tables;
         let mut off = 0;
         let mut madt = None;
         while off + 36 <= t.len() {
             let sig = &t[off..off + 4];
-            let len = u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
-            if sig == b"APIC" { madt = Some(&t[off..off+len]); }
+            let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
+            if sig == b"APIC" {
+                madt = Some(&t[off..off + len]);
+            }
             off += len;
         }
         let m = madt.expect("MADT present");
         // MADT body starts at 36: local APIC addr (u32) then flags (u32).
-        assert_eq!(u32::from_le_bytes(m[36..40].try_into().unwrap()), 0xFEE0_0000, "local APIC addr");
-        assert_eq!(u32::from_le_bytes(m[40..44].try_into().unwrap()), 1, "PC-AT compat flag");
+        assert_eq!(
+            u32::from_le_bytes(m[36..40].try_into().unwrap()),
+            0xFEE0_0000,
+            "local APIC addr"
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[40..44].try_into().unwrap()),
+            1,
+            "PC-AT compat flag"
+        );
         // First subtable at 44: type 9 (x2APIC), len 16.
         assert_eq!(m[44], 9, "type 9 x2APIC");
         assert_eq!(m[45], 16, "len 16");
-        assert_eq!(u32::from_le_bytes(m[48..52].try_into().unwrap()), 0, "x2APIC id 0");
-        assert_eq!(u32::from_le_bytes(m[52..56].try_into().unwrap()), 1, "enabled");
-        assert_eq!(u32::from_le_bytes(m[56..60].try_into().unwrap()), 0, "UID 0");
+        assert_eq!(
+            u32::from_le_bytes(m[48..52].try_into().unwrap()),
+            0,
+            "x2APIC id 0"
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[52..56].try_into().unwrap()),
+            1,
+            "enabled"
+        );
+        assert_eq!(
+            u32::from_le_bytes(m[56..60].try_into().unwrap()),
+            0,
+            "UID 0"
+        );
         // Next subtable: type 1 (IOAPIC) at 44+16=60.
         assert_eq!(m[60], 1, "type 1 IOAPIC");
-        assert_eq!(u32::from_le_bytes(m[64..68].try_into().unwrap()), 0xFEC0_0000, "IOAPIC addr");
+        assert_eq!(
+            u32::from_le_bytes(m[64..68].try_into().unwrap()),
+            0xFEC0_0000,
+            "IOAPIC addr"
+        );
     }
 
     #[test]
     fn dsdt_contains_virtio_hid() {
-        let a = build(1, 5, &[MmioDev { uid: 0, addr: 0xD000_0000, len: 0x200, gsi: 5 }]);
+        let a = build(
+            1,
+            5,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xD000_0000,
+                len: 0x200,
+                gsi: 5,
+            }],
+        );
         assert!(a.tables.windows(8).any(|w| w == b"LNRO0005"));
     }
 
     #[test]
     fn dump_pci_dsdt() {
-        let a = build_with_pci(1, 0, &[MmioDev{uid:0,addr:0xFEB0_0E00,len:0x200,gsi:12}],
-            Some(Ecam{base:0xB000_0000, bus_end:0}), None, &[], false);
-        let t=&a.tables; let mut off=0;
-        while off+36<=t.len(){ let sig=&t[off..off+4];
-            let len=u32::from_le_bytes([t[off+4],t[off+5],t[off+6],t[off+7]]) as usize;
-            if sig==b"DSDT"{ std::fs::write("/tmp/easyemu-pci-dsdt.aml",&t[off..off+len]).unwrap(); }
-            if sig==b"MCFG"{ std::fs::write("/tmp/easyemu-mcfg.aml",&t[off..off+len]).unwrap(); }
-            off+=len; }
+        let a = build_with_pci(
+            1,
+            0,
+            &[MmioDev {
+                uid: 0,
+                addr: 0xFEB0_0E00,
+                len: 0x200,
+                gsi: 12,
+            }],
+            Some(Ecam {
+                base: 0xB000_0000,
+                bus_end: 0,
+            }),
+            None,
+            &[],
+            false,
+        );
+        let t = &a.tables;
+        let mut off = 0;
+        while off + 36 <= t.len() {
+            let sig = &t[off..off + 4];
+            let len = u32::from_le_bytes([t[off + 4], t[off + 5], t[off + 6], t[off + 7]]) as usize;
+            if sig == b"DSDT" {
+                std::fs::write("/tmp/easyemu-pci-dsdt.aml", &t[off..off + len]).unwrap();
+            }
+            if sig == b"MCFG" {
+                std::fs::write("/tmp/easyemu-mcfg.aml", &t[off..off + len]).unwrap();
+            }
+            off += len;
+        }
     }
 }
 
 #[cfg(test)]
 mod loader_tests {
     use super::*;
-    fn sum8(b: &[u8]) -> u8 { b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) }
+    fn sum8(b: &[u8]) -> u8 {
+        b.iter().fold(0u8, |a, &x| a.wrapping_add(x))
+    }
 
     #[test]
     fn loader_script_and_tables_are_consistent() {
-        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[], false);
+        let la = build_loader(
+            1,
+            0,
+            &[],
+            Some(Ecam {
+                base: 0xE000_0000,
+                bus_end: 0,
+            }),
+            Some(0x608),
+            &[],
+            false,
+        );
         // Simulate the loader: allocate base 0x40000000, apply AddPointer, AddChecksum, WritePointer.
         let mut mem = la.tables.clone();
         let base: u64 = 0x4000_0000;
@@ -1170,7 +1408,7 @@ mod loader_tests {
             n_entries += 1;
             if t == CMD_ADD_POINTER {
                 let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
-                let off = u32::from_le_bytes([e[po], e[po+1], e[po+2], e[po+3]]) as usize;
+                let off = u32::from_le_bytes([e[po], e[po + 1], e[po + 2], e[po + 3]]) as usize;
                 let size = e[po + 4] as usize;
                 let mut v = [0u8; 8];
                 v[..size].copy_from_slice(&mem[off..off + size]);
@@ -1178,11 +1416,11 @@ mod loader_tests {
                 mem[off..off + size].copy_from_slice(&val.to_le_bytes()[..size]);
             } else if t == CMD_ADD_CHECKSUM {
                 let p = 4 + QEMU_LOADER_FNAME_SIZE;
-                let res = u32::from_le_bytes([e[p], e[p+1], e[p+2], e[p+3]]) as usize;
-                let start = u32::from_le_bytes([e[p+4], e[p+5], e[p+6], e[p+7]]) as usize;
-                let len = u32::from_le_bytes([e[p+8], e[p+9], e[p+10], e[p+11]]) as usize;
+                let res = u32::from_le_bytes([e[p], e[p + 1], e[p + 2], e[p + 3]]) as usize;
+                let start = u32::from_le_bytes([e[p + 4], e[p + 5], e[p + 6], e[p + 7]]) as usize;
+                let len = u32::from_le_bytes([e[p + 8], e[p + 9], e[p + 10], e[p + 11]]) as usize;
                 mem[res] = 0;
-                let s = sum8(&mem[start..start+len]);
+                let s = sum8(&mem[start..start + len]);
                 mem[res] = (!s).wrapping_add(1);
             }
             i += QEMU_LOADER_ENTRY_SIZE;
@@ -1192,13 +1430,18 @@ mod loader_tests {
         let mut off = 0usize;
         let mut sigs = Vec::new();
         while off + 36 <= mem.len() {
-            let sig = String::from_utf8_lossy(&mem[off..off+4]).to_string();
-            let len = u32::from_le_bytes(mem[off+4..off+8].try_into().unwrap()) as usize;
-            if len < 36 { break; }
-            let table = &mem[off..off+len];
+            let sig = String::from_utf8_lossy(&mem[off..off + 4]).to_string();
+            let len = u32::from_le_bytes(mem[off + 4..off + 8].try_into().unwrap()) as usize;
+            if len < 36 {
+                break;
+            }
+            let table = &mem[off..off + len];
             let cs = sum8(table);
             sigs.push(sig.clone());
-            assert_eq!(cs, 0, "table {sig} checksum must be 0 after loader, got {cs:#x}");
+            assert_eq!(
+                cs, 0,
+                "table {sig} checksum must be 0 after loader, got {cs:#x}"
+            );
             // XSDT entries point within the blob.
             off += len;
         }
@@ -1212,44 +1455,74 @@ mod loader_tests {
 #[cfg(test)]
 mod facp_check {
     use super::*;
-    fn sum8(b: &[u8]) -> u8 { b.iter().fold(0u8, |a, &x| a.wrapping_add(x)) }
+    fn sum8(b: &[u8]) -> u8 {
+        b.iter().fold(0u8, |a, &x| a.wrapping_add(x))
+    }
     #[test]
     fn facp_valid_after_full_load() {
-        let la = build_loader(1, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0 }), Some(0x608), &[], false);
+        let la = build_loader(
+            1,
+            0,
+            &[],
+            Some(Ecam {
+                base: 0xE000_0000,
+                bus_end: 0,
+            }),
+            Some(0x608),
+            &[],
+            false,
+        );
         let mut mem = la.tables.clone();
         let base: u64 = 0x3F000000;
         let mut i = 0usize;
         while i + QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
             let e = &la.loader[i..i + QEMU_LOADER_ENTRY_SIZE];
-            let t = u32::from_le_bytes([e[0],e[1],e[2],e[3]]);
+            let t = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
             if t == CMD_ADD_POINTER {
-                let po = 4 + 2*QEMU_LOADER_FNAME_SIZE;
-                let off = u32::from_le_bytes([e[po],e[po+1],e[po+2],e[po+3]]) as usize;
-                let size = e[po+4] as usize;
-                let mut v=[0u8;8]; v[..size].copy_from_slice(&mem[off..off+size]);
-                let val=u64::from_le_bytes(v)+base;
-                mem[off..off+size].copy_from_slice(&val.to_le_bytes()[..size]);
+                let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+                let off = u32::from_le_bytes([e[po], e[po + 1], e[po + 2], e[po + 3]]) as usize;
+                let size = e[po + 4] as usize;
+                let mut v = [0u8; 8];
+                v[..size].copy_from_slice(&mem[off..off + size]);
+                let val = u64::from_le_bytes(v) + base;
+                mem[off..off + size].copy_from_slice(&val.to_le_bytes()[..size]);
             } else if t == CMD_ADD_CHECKSUM {
-                let p=4+QEMU_LOADER_FNAME_SIZE;
-                let res=u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]) as usize;
-                let st=u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]) as usize;
-                let ln=u32::from_le_bytes([e[p+8],e[p+9],e[p+10],e[p+11]]) as usize;
-                mem[res]=0; let s=sum8(&mem[st..st+ln]); mem[res]=(!s).wrapping_add(1);
+                let p = 4 + QEMU_LOADER_FNAME_SIZE;
+                let res = u32::from_le_bytes([e[p], e[p + 1], e[p + 2], e[p + 3]]) as usize;
+                let st = u32::from_le_bytes([e[p + 4], e[p + 5], e[p + 6], e[p + 7]]) as usize;
+                let ln = u32::from_le_bytes([e[p + 8], e[p + 9], e[p + 10], e[p + 11]]) as usize;
+                mem[res] = 0;
+                let s = sum8(&mem[st..st + ln]);
+                mem[res] = (!s).wrapping_add(1);
             }
             i += QEMU_LOADER_ENTRY_SIZE;
         }
         let fo = find_table(&mem, b"FACP").expect("FACP present");
-        let flen = u32::from_le_bytes(mem[fo+4..fo+8].try_into().unwrap()) as usize;
-        eprintln!("FACP off={} len={} checksum_sum={} sig={:?}", fo, flen, sum8(&mem[fo..fo+flen]), String::from_utf8_lossy(&mem[fo..fo+4]));
-        assert_eq!(sum8(&mem[fo..fo+flen]), 0, "FACP checksum must be 0");
-        assert!(flen >= 36 && flen <= mem.len()-fo);
+        let flen = u32::from_le_bytes(mem[fo + 4..fo + 8].try_into().unwrap()) as usize;
+        eprintln!(
+            "FACP off={} len={} checksum_sum={} sig={:?}",
+            fo,
+            flen,
+            sum8(&mem[fo..fo + flen]),
+            String::from_utf8_lossy(&mem[fo..fo + 4])
+        );
+        assert_eq!(sum8(&mem[fo..fo + flen]), 0, "FACP checksum must be 0");
+        assert!(flen >= 36 && flen <= mem.len() - fo);
         // XSDT entry 0 should point to FACP (base+fo).
         let xso = find_table(&mem, b"XSDT").unwrap();
-        let e0 = u64::from_le_bytes(mem[xso+36..xso+44].try_into().unwrap());
-        eprintln!("XSDT entry0 = {:#x}, FACP at {:#x}", e0, base+fo as u64);
+        let e0 = u64::from_le_bytes(mem[xso + 36..xso + 44].try_into().unwrap());
+        eprintln!("XSDT entry0 = {:#x}, FACP at {:#x}", e0, base + fo as u64);
         // XSDT is now DSDT-first; find the entry that points at the FACP and assert it exists.
         let mut found = false;
-        for k in 0..4 { let o=xso+36+k*8; if o+8<=mem.len() { let e=u64::from_le_bytes(mem[o..o+8].try_into().unwrap()); if e==base+fo as u64 { found=true; } } }
+        for k in 0..4 {
+            let o = xso + 36 + k * 8;
+            if o + 8 <= mem.len() {
+                let e = u64::from_le_bytes(mem[o..o + 8].try_into().unwrap());
+                if e == base + fo as u64 {
+                    found = true;
+                }
+            }
+        }
         assert!(found, "some XSDT entry must point at FACP");
     }
 }
@@ -1259,29 +1532,82 @@ mod loader_dump {
     use super::*;
     #[test]
     fn dump_loader_cmds() {
-        let la = build_loader(1, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0}), Some(0x608), &[], false);
-        let mut i=0; let mut n=0;
-        while i+QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
-            let e=&la.loader[i..i+QEMU_LOADER_ENTRY_SIZE];
-            let t=u32::from_le_bytes([e[0],e[1],e[2],e[3]]);
-            let name=String::from_utf8_lossy(&e[4..4+QEMU_LOADER_FNAME_SIZE]).trim_end_matches('\0').to_string();
+        let la = build_loader(
+            1,
+            0,
+            &[],
+            Some(Ecam {
+                base: 0xE000_0000,
+                bus_end: 0,
+            }),
+            Some(0x608),
+            &[],
+            false,
+        );
+        let mut i = 0;
+        let mut n = 0;
+        while i + QEMU_LOADER_ENTRY_SIZE <= la.loader.len() {
+            let e = &la.loader[i..i + QEMU_LOADER_ENTRY_SIZE];
+            let t = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+            let name = String::from_utf8_lossy(&e[4..4 + QEMU_LOADER_FNAME_SIZE])
+                .trim_end_matches('\0')
+                .to_string();
             match t {
-                1=>eprintln!("ALLOC  {:?} align={} zone={}", name, u32::from_le_bytes([e[60],e[61],e[62],e[63]]), e[64]),
-                2=>{let po=4+2*QEMU_LOADER_FNAME_SIZE; eprintln!("ADDPTR {:?} pointee={:?} off={} size={}", name, String::from_utf8_lossy(&e[4+QEMU_LOADER_FNAME_SIZE..4+2*QEMU_LOADER_FNAME_SIZE]).trim_end_matches('\0'), u32::from_le_bytes([e[po],e[po+1],e[po+2],e[po+3]]), e[po+4]);}
-                3=>{let p=4+QEMU_LOADER_FNAME_SIZE; eprintln!("CHKSUM {:?} res={} start={} len={}", name, u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]), u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]), u32::from_le_bytes([e[p+8],e[p+9],e[p+10],e[p+11]]));}
-                4=>{let p=4+2*QEMU_LOADER_FNAME_SIZE; eprintln!("WRPTR  {:?} pointee={:?} off={} poff={} size={}", name, String::from_utf8_lossy(&e[4+QEMU_LOADER_FNAME_SIZE..4+2*QEMU_LOADER_FNAME_SIZE]).trim_end_matches('\0'), u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]), u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]), e[p+8]);}
-                _=>eprintln!("UNK {}",t),
+                1 => eprintln!(
+                    "ALLOC  {:?} align={} zone={}",
+                    name,
+                    u32::from_le_bytes([e[60], e[61], e[62], e[63]]),
+                    e[64]
+                ),
+                2 => {
+                    let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+                    eprintln!(
+                        "ADDPTR {:?} pointee={:?} off={} size={}",
+                        name,
+                        String::from_utf8_lossy(
+                            &e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE]
+                        )
+                        .trim_end_matches('\0'),
+                        u32::from_le_bytes([e[po], e[po + 1], e[po + 2], e[po + 3]]),
+                        e[po + 4]
+                    );
+                }
+                3 => {
+                    let p = 4 + QEMU_LOADER_FNAME_SIZE;
+                    eprintln!(
+                        "CHKSUM {:?} res={} start={} len={}",
+                        name,
+                        u32::from_le_bytes([e[p], e[p + 1], e[p + 2], e[p + 3]]),
+                        u32::from_le_bytes([e[p + 4], e[p + 5], e[p + 6], e[p + 7]]),
+                        u32::from_le_bytes([e[p + 8], e[p + 9], e[p + 10], e[p + 11]])
+                    );
+                }
+                4 => {
+                    let p = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+                    eprintln!(
+                        "WRPTR  {:?} pointee={:?} off={} poff={} size={}",
+                        name,
+                        String::from_utf8_lossy(
+                            &e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE]
+                        )
+                        .trim_end_matches('\0'),
+                        u32::from_le_bytes([e[p], e[p + 1], e[p + 2], e[p + 3]]),
+                        u32::from_le_bytes([e[p + 4], e[p + 5], e[p + 6], e[p + 7]]),
+                        e[p + 8]
+                    );
+                }
+                _ => eprintln!("UNK {}", t),
             }
-            n+=1; i+=QEMU_LOADER_ENTRY_SIZE;
+            n += 1;
+            i += QEMU_LOADER_ENTRY_SIZE;
         }
-        eprintln!("FACP offset in blob = {:?}", find_table(&la.tables, b"FACP"));
+        eprintln!(
+            "FACP offset in blob = {:?}",
+            find_table(&la.tables, b"FACP")
+        );
         eprintln!("total entries {}", n);
     }
 }
-
-
-
-
 
 #[cfg(test)]
 mod extra_dsdt_tests {
@@ -1290,22 +1616,29 @@ mod extra_dsdt_tests {
         // microvm builds a DSDT with virtio-mmio devices; it must also carry the fixed-feature power
         // button (\_SB.PWRB, PNP0C0C) and the root \_S5 package, matching qemu microvm's
         // acpi_dsdt_add_power_button + _S5 so the guest can power off cleanly.
-        let a = super::build(1, 0, &[super::MmioDev { uid: 0, addr: 0xFEB0_0000, len: 0x200, gsi: 16 }]);
-        let dsdt = a.tables.windows(4).position(|w| w == b"DSDT").and_then(|off| {
-            let len = u32::from_le_bytes(a.tables[off+4..off+8].try_into().unwrap()) as usize;
-            Some(&a.tables[off..off+len])
-        }).expect("DSDT present");
+        let a = super::build(
+            1,
+            0,
+            &[super::MmioDev {
+                uid: 0,
+                addr: 0xFEB0_0000,
+                len: 0x200,
+                gsi: 16,
+            }],
+        );
+        let dsdt = a
+            .tables
+            .windows(4)
+            .position(|w| w == b"DSDT")
+            .and_then(|off| {
+                let len =
+                    u32::from_le_bytes(a.tables[off + 4..off + 8].try_into().unwrap()) as usize;
+                Some(&a.tables[off..off + len])
+            })
+            .expect("DSDT present");
         let contains = |needle: &[u8]| dsdt.windows(needle.len()).any(|w| w == needle);
         assert!(contains(b"PWRB"), "power button device PWRB");
         assert!(contains(b"PNP0C0C"), "power button _HID");
         assert!(contains(b"_S5_"), "_S5 package (4-char padded name)");
     }
 }
-
-
-
-
-
-
-
-

@@ -84,8 +84,7 @@ const CAPABILITIES_SUPPORTED2_0: u32 = CAP_INTERRUPT_LOW_LEVEL
 const IFACE_ID_CAP_5_LOCALITIES: u32 = 1 << 8;
 const IFACE_ID_CAP_TIS_SUPPORTED: u32 = 1 << 13;
 const IFACE_ID_INT_SEL_LOCK: u32 = 1 << 19;
-const IFACE_ID_SUPPORTED_FLAGS2_0: u32 =
-    IFACE_ID_CAP_5_LOCALITIES | IFACE_ID_CAP_TIS_SUPPORTED;
+const IFACE_ID_SUPPORTED_FLAGS2_0: u32 = IFACE_ID_CAP_5_LOCALITIES | IFACE_ID_CAP_TIS_SUPPORTED;
 
 const TPM_DID: u32 = 0x0001;
 const TPM_VID: u32 = 0x0001; // PCI_VENDOR_ID_IBM
@@ -180,7 +179,9 @@ impl TpmTis {
     }
 
     /// Whether a real swtpm backend is connected (used by tests / diagnostics).
-    pub fn has_backend(&self) -> bool { self.sock.is_some() }
+    pub fn has_backend(&self) -> bool {
+        self.sock.is_some()
+    }
 
     fn sts_set(&mut self, locty: usize, flags: u32) {
         let l = &mut self.loc[locty];
@@ -400,7 +401,9 @@ impl TpmTis {
             }
             REG_INT_VECTOR => { /* hard-wired, ignore */ }
             REG_INT_STATUS => {
-                if (val & INTERRUPTS_SUPPORTED) != 0 && (self.loc[locty].ints & INTERRUPTS_SUPPORTED) != 0 {
+                if (val & INTERRUPTS_SUPPORTED) != 0
+                    && (self.loc[locty].ints & INTERRUPTS_SUPPORTED) != 0
+                {
                     self.loc[locty].ints &= !val;
                     if self.loc[locty].ints == 0 {
                         self.deassert = true;
@@ -515,7 +518,9 @@ impl TpmTis {
 
 /// TPM 2.0 command/response header: tag u16, size u32, so the total length is bytes 2..6.
 fn tpm_cmd_size(buf: &[u8; BUFFER_MAX]) -> usize {
-    if buf.len() < 6 { return 0; }
+    if buf.len() < 6 {
+        return 0;
+    }
     u32::from_be_bytes([buf[2], buf[3], buf[4], buf[5]]) as usize
 }
 
@@ -596,19 +601,30 @@ mod tests {
         let sock = format!("{dir}/sock");
         let mut child = match std::process::Command::new("swtpm")
             .args([
-                "socket", "--tpm2", "--tpmstate", &format!("dir={dir}"),
-                "--server", &format!("type=unixio,path={sock}"),
-                "--ctrl", &format!("type=unixio,path={dir}/ctrl"),
-                "--flags", "not-need-init,startup-clear",
+                "socket",
+                "--tpm2",
+                "--tpmstate",
+                &format!("dir={dir}"),
+                "--server",
+                &format!("type=unixio,path={sock}"),
+                "--ctrl",
+                &format!("type=unixio,path={dir}/ctrl"),
+                "--flags",
+                "not-need-init,startup-clear",
             ])
             .spawn()
         {
             Ok(c) => c,
-            Err(e) => { eprintln!("swtpm not available ({e}); skipping"); return; }
+            Err(e) => {
+                eprintln!("swtpm not available ({e}); skipping");
+                return;
+            }
         };
         // Wait for the socket to appear.
         for _ in 0..100 {
-            if std::path::Path::new(&sock).exists() { break; }
+            if std::path::Path::new(&sock).exists() {
+                break;
+            }
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
         let stream = UnixStream::connect(&sock).expect("connect swtpm");
@@ -624,11 +640,17 @@ mod tests {
         cmd.extend_from_slice(&6u32.to_be_bytes());
         cmd.extend_from_slice(&0x105u32.to_be_bytes());
         cmd.extend_from_slice(&1u32.to_be_bytes());
-        for chunk in cmd.chunks(4) { t.write(REG_DATA_FIFO, chunk); }
+        for chunk in cmd.chunks(4) {
+            t.write(REG_DATA_FIFO, chunk);
+        }
         t.write(REG_STS, &(STS_TPM_GO as u32).to_le_bytes());
         let mut s = [0u8; 4];
         t.read(REG_STS, &mut s);
-        assert_ne!(u32::from_le_bytes(s) & STS_DATA_AVAILABLE, 0, "dataAvail not set");
+        assert_ne!(
+            u32::from_le_bytes(s) & STS_DATA_AVAILABLE,
+            0,
+            "dataAvail not set"
+        );
         let mut resp = Vec::new();
         let mut need = 6;
         while resp.len() < need {
@@ -641,11 +663,18 @@ mod tests {
         }
         resp.truncate(need);
         assert_eq!(&resp[0..2], &[0x80, 0x01], "tag");
-        assert_eq!(u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]), 0, "rc");
+        assert_eq!(
+            u32::from_be_bytes([resp[6], resp[7], resp[8], resp[9]]),
+            0,
+            "rc"
+        );
         // Header(10) + moreData(1) + count(4) + property(4) = value at offset 19..23; the manufacturer
         // is a 4-byte big-endian id (swtpm reports "IBM" = 0x49424d00).
         let mfg = u32::from_be_bytes([resp[19], resp[20], resp[21], resp[22]]);
-        eprintln!("TPM_PT_MANUFACTURER = {mfg:#x} ({})", String::from_utf8_lossy(&mfg.to_be_bytes()));
+        eprintln!(
+            "TPM_PT_MANUFACTURER = {mfg:#x} ({})",
+            String::from_utf8_lossy(&mfg.to_be_bytes())
+        );
         assert_eq!(mfg, 0x4942_4d00, "swtpm manufacturer id");
         let _ = child.kill();
         let _ = std::fs::remove_dir_all(&dir);

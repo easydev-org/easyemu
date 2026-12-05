@@ -37,9 +37,15 @@ struct Rte {
 }
 
 impl Rte {
-    fn masked(&self) -> bool { self.lo & (1 << 16) != 0 }
-    fn vector(&self) -> u8 { (self.lo & 0xff) as u8 }
-    fn dest(&self) -> u8 { (self.hi >> 24) as u8 }
+    fn masked(&self) -> bool {
+        self.lo & (1 << 16) != 0
+    }
+    fn vector(&self) -> u8 {
+        (self.lo & 0xff) as u8
+    }
+    fn dest(&self) -> u8 {
+        (self.hi >> 24) as u8
+    }
 }
 
 pub struct IoApic2 {
@@ -51,30 +57,52 @@ pub struct IoApic2 {
 }
 
 impl Default for IoApic2 {
-    fn default() -> Self { Self::new() }
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl IoApic2 {
     pub fn new() -> Self {
-        IoApic2 { id: 1, ioregsel: 0, rte: [Rte::default(); NUM_RTE], base: IOAPIC2_BASE, gsi_base: IOAPIC2_GSI_BASE }
+        IoApic2 {
+            id: 1,
+            ioregsel: 0,
+            rte: [Rte::default(); NUM_RTE],
+            base: IOAPIC2_BASE,
+            gsi_base: IOAPIC2_GSI_BASE,
+        }
     }
 
     /// Build a userspace IOAPIC at an arbitrary base / GSI base / id. IOAPIC0 =
     /// `with(IOAPIC0_BASE, 0, 0)`; IOAPIC2 = `new()`.
     pub fn with(base: u64, gsi_base: u32, id: u32) -> Self {
-        IoApic2 { id, ioregsel: 0, rte: [Rte::default(); NUM_RTE], base, gsi_base }
+        IoApic2 {
+            id,
+            ioregsel: 0,
+            rte: [Rte::default(); NUM_RTE],
+            base,
+            gsi_base,
+        }
     }
 
-    pub fn owns(addr: u64) -> bool { addr >= IOAPIC2_BASE && addr < IOAPIC2_BASE + IOAPIC2_SIZE }
-    pub fn owns_addr(&self, addr: u64) -> bool { addr >= self.base && addr < self.base + IOAPIC2_SIZE }
+    pub fn owns(addr: u64) -> bool {
+        addr >= IOAPIC2_BASE && addr < IOAPIC2_BASE + IOAPIC2_SIZE
+    }
+    pub fn owns_addr(&self, addr: u64) -> bool {
+        addr >= self.base && addr < self.base + IOAPIC2_SIZE
+    }
     /// Current IOREGSEL index (diagnostic).
-    pub fn sel(&self) -> u32 { self.ioregsel }
+    pub fn sel(&self) -> u32 {
+        self.ioregsel
+    }
 
     /// GSIs whose RTE is programmed (vector != 0) and unmasked (diagnostic + generic delivery).
     pub fn programmed_gsis(&self) -> Vec<u32> {
         let mut v = Vec::new();
         for (i, r) in self.rte.iter().enumerate() {
-            if !r.masked() && r.vector() != 0 { v.push(self.gsi_base + i as u32); }
+            if !r.masked() && r.vector() != 0 {
+                v.push(self.gsi_base + i as u32);
+            }
         }
         v
     }
@@ -91,8 +119,14 @@ impl IoApic2 {
             r if r >= RTE_BASE => {
                 let idx = ((r - RTE_BASE) / 2) as usize;
                 if idx < NUM_RTE {
-                    if (r - RTE_BASE) % 2 == 0 { self.rte[idx].lo } else { self.rte[idx].hi }
-                } else { 0 }
+                    if (r - RTE_BASE) % 2 == 0 {
+                        self.rte[idx].lo
+                    } else {
+                        self.rte[idx].hi
+                    }
+                } else {
+                    0
+                }
             }
             _ => 0,
         }
@@ -104,7 +138,11 @@ impl IoApic2 {
             r if r >= RTE_BASE => {
                 let idx = ((r - RTE_BASE) / 2) as usize;
                 if idx < NUM_RTE {
-                    if (r - RTE_BASE) % 2 == 0 { self.rte[idx].lo = val } else { self.rte[idx].hi = val }
+                    if (r - RTE_BASE) % 2 == 0 {
+                        self.rte[idx].lo = val
+                    } else {
+                        self.rte[idx].hi = val
+                    }
                 }
             }
             _ => {}
@@ -113,7 +151,13 @@ impl IoApic2 {
 
     pub fn read(&mut self, addr: u64, data: &mut [u8]) {
         let off = addr - self.base;
-        let v = if off == IOREGSEL { self.ioregsel } else if off == IOWIN { self.reg_read(self.ioregsel) } else { 0 };
+        let v = if off == IOREGSEL {
+            self.ioregsel
+        } else if off == IOWIN {
+            self.reg_read(self.ioregsel)
+        } else {
+            0
+        };
         for (i, b) in data.iter_mut().enumerate() {
             *b = (v >> (8 * (i & 3))) as u8; // little-endian lane within a dword access
         }
@@ -121,21 +165,36 @@ impl IoApic2 {
 
     pub fn write(&mut self, addr: u64, data: &[u8]) {
         let off = addr - self.base;
-        let v = data.iter().take(4).enumerate().fold(0u32, |a, (i, b)| a | ((*b as u32) << (8 * i)));
-        if off == IOREGSEL { self.ioregsel = v; }
-        else if off == IOWIN { self.reg_write(self.ioregsel, v); }
+        let v = data
+            .iter()
+            .take(4)
+            .enumerate()
+            .fold(0u32, |a, (i, b)| a | ((*b as u32) << (8 * i)));
+        if off == IOREGSEL {
+            self.ioregsel = v;
+        } else if off == IOWIN {
+            self.reg_write(self.ioregsel, v);
+        }
     }
 
     /// Translate a raised GSI (>= our GSI base) into an MSI (LAPIC address, data) to inject, if the
     /// corresponding RTE is programmed and unmasked. Returns None if masked or out of range.
     pub fn msi_for_gsi(&self, gsi: u32, level: bool) -> Option<(u64, u32)> {
-        if gsi < self.gsi_base { return None; }
+        if gsi < self.gsi_base {
+            return None;
+        }
         let idx = (gsi - self.gsi_base) as usize;
-        if idx >= NUM_RTE { return None; }
+        if idx >= NUM_RTE {
+            return None;
+        }
         let rte = self.rte[idx];
-        if rte.masked() { return None; }
+        if rte.masked() {
+            return None;
+        }
         let vec = rte.vector();
-        if vec == 0 { return None; }
+        if vec == 0 {
+            return None;
+        }
         // Fixed-delivery to the destination LAPIC: MSI address = 0xFEE00000 | (dest << 12).
         let dest = rte.dest();
         let addr = 0xFEE0_0000u64 | ((dest as u64) << 12);
@@ -161,7 +220,11 @@ mod tests {
         io.read(IOAPIC2_BASE + IOWIN, &mut b);
         let ver = u32::from_le_bytes(b);
         assert_eq!(ver & 0xff, 0x20, "version 0x20 (matches qemu)");
-        assert_eq!((ver >> 16) & 0xff, NUM_RTE as u32 - 1, "max redirection = 23");
+        assert_eq!(
+            (ver >> 16) & 0xff,
+            NUM_RTE as u32 - 1,
+            "max redirection = 23"
+        );
     }
 
     #[test]

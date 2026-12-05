@@ -16,7 +16,7 @@ use crate::GuestMem;
 // BAR0 layout (same silicon as the gpu/blk transports).
 const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
 const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
-const ISR_OFF: u64 = 0x2000;    // interrupt status (u8)
+const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
 const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-net config space
 const BAR0_SIZE: u64 = 0x4000;
 
@@ -29,12 +29,22 @@ pub struct VirtioPciNet {
 
 impl VirtioPciNet {
     pub fn new(gsi: u32) -> Self {
-        VirtioPciNet { core: VirtioNetMmio::new(gsi), queue_select: 0 }
+        VirtioPciNet {
+            core: VirtioNetMmio::new(gsi),
+            queue_select: 0,
+        }
     }
 
-    fn u16_at(data: &[u8]) -> u16 { u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)]) }
+    fn u16_at(data: &[u8]) -> u16 {
+        u16::from_le_bytes([data[0], *data.get(1).unwrap_or(&0)])
+    }
     fn u32_at(data: &[u8]) -> u32 {
-        u32::from_le_bytes([data[0], *data.get(1).unwrap_or(&0), *data.get(2).unwrap_or(&0), *data.get(3).unwrap_or(&0)])
+        u32::from_le_bytes([
+            data[0],
+            *data.get(1).unwrap_or(&0),
+            *data.get(2).unwrap_or(&0),
+            *data.get(3).unwrap_or(&0),
+        ])
     }
 
     fn read_common(&self, off: u64, data: &mut [u8]) {
@@ -58,7 +68,11 @@ impl VirtioPciNet {
         img[0x14] = self.core.status as u8;
         img[0x15] = self.core.config_generation as u8;
         img[0x16..0x18].copy_from_slice(&self.queue_select.to_le_bytes());
-        let qsize = if q.num == 0 { QUEUE_MAX as u16 } else { q.num as u16 };
+        let qsize = if q.num == 0 {
+            QUEUE_MAX as u16
+        } else {
+            q.num as u16
+        };
         img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
         img[0x1a..0x1c].copy_from_slice(&0u16.to_le_bytes()); // queue_msix_vector
         img[0x1c..0x1e].copy_from_slice(&(q.ready as u16).to_le_bytes());
@@ -67,7 +81,9 @@ impl VirtioPciNet {
         img[0x28..0x30].copy_from_slice(&q.avail.to_le_bytes());
         img[0x30..0x38].copy_from_slice(&q.used.to_le_bytes());
         let o = off as usize;
-        for (k, b) in data.iter_mut().enumerate() { *b = img.get(o + k).copied().unwrap_or(0); }
+        for (k, b) in data.iter_mut().enumerate() {
+            *b = img.get(o + k).copied().unwrap_or(0);
+        }
     }
 
     fn write_common(&mut self, off: u64, data: &[u8]) {
@@ -78,15 +94,19 @@ impl VirtioPciNet {
             0x08 => self.core.driver_features_sel = Self::u32_at(data),
             0x0c => {
                 if self.core.driver_features_sel == 0 {
-                    self.core.driver_features = (self.core.driver_features & !0xffff_ffff) | Self::u32_at(data) as u64;
+                    self.core.driver_features =
+                        (self.core.driver_features & !0xffff_ffff) | Self::u32_at(data) as u64;
                 } else {
-                    self.core.driver_features = (self.core.driver_features & 0xffff_ffff) | ((Self::u32_at(data) as u64) << 32);
+                    self.core.driver_features = (self.core.driver_features & 0xffff_ffff)
+                        | ((Self::u32_at(data) as u64) << 32);
                 }
             }
             0x14 => {
                 if !data.is_empty() {
                     self.core.status = data[0] as u32;
-                    if self.core.status == 0 { self.core.queues = [Queue::new(), Queue::new()]; }
+                    if self.core.status == 0 {
+                        self.core.queues = [Queue::new(), Queue::new()];
+                    }
                 }
             }
             0x16 => self.queue_select = Self::u16_at(data).min(NUM_QUEUES - 1),
@@ -98,27 +118,61 @@ impl VirtioPciNet {
                 let en = Self::u16_at(data) != 0;
                 self.core.queues[qi].set_ready(en);
             }
-            0x20 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
-            0x24 => { let q = &mut self.core.queues[qi]; q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
-            0x28 => { let q = &mut self.core.queues[qi]; q.avail = (q.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
-            0x2c => { let q = &mut self.core.queues[qi]; q.avail = (q.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
-            0x30 => { let q = &mut self.core.queues[qi]; q.used = (q.used & !0xFFFFFFFF) | Self::u32_at(data) as u64; }
-            0x34 => { let q = &mut self.core.queues[qi]; q.used = (q.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32); }
+            0x20 => {
+                let q = &mut self.core.queues[qi];
+                q.desc = (q.desc & !0xFFFFFFFF) | Self::u32_at(data) as u64;
+            }
+            0x24 => {
+                let q = &mut self.core.queues[qi];
+                q.desc = (q.desc & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32);
+            }
+            0x28 => {
+                let q = &mut self.core.queues[qi];
+                q.avail = (q.avail & !0xFFFFFFFF) | Self::u32_at(data) as u64;
+            }
+            0x2c => {
+                let q = &mut self.core.queues[qi];
+                q.avail = (q.avail & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32);
+            }
+            0x30 => {
+                let q = &mut self.core.queues[qi];
+                q.used = (q.used & !0xFFFFFFFF) | Self::u32_at(data) as u64;
+            }
+            0x34 => {
+                let q = &mut self.core.queues[qi];
+                q.used = (q.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32);
+            }
             _ => {}
         }
     }
 }
 
 impl PciDevice for VirtioPciNet {
-    fn vendor_id(&self) -> u16 { 0x1AF4 }
-    fn device_id(&self) -> u16 { 0x1041 } // virtio-net modern (0x1040 + 0x01)
-    fn class(&self) -> (u8, u8, u8) { (0x02, 0x00, 0x00) } // network, ethernet
-    fn bars(&self) -> Vec<Bar> { vec![Bar::mem(BAR0_SIZE)] }
+    fn vendor_id(&self) -> u16 {
+        0x1AF4
+    }
+    fn device_id(&self) -> u16 {
+        0x1041
+    } // virtio-net modern (0x1040 + 0x01)
+    fn class(&self) -> (u8, u8, u8) {
+        (0x02, 0x00, 0x00)
+    } // network, ethernet
+    fn bars(&self) -> Vec<Bar> {
+        vec![Bar::mem(BAR0_SIZE)]
+    }
 
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => { self.read_common(o - COMMON_OFF, data); return; }
-            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => { for b in data.iter_mut() { *b = 0; } return; }
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
+                self.read_common(o - COMMON_OFF, data);
+                return;
+            }
+            o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
+                for b in data.iter_mut() {
+                    *b = 0;
+                }
+                return;
+            }
             o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
                 if !data.is_empty() {
                     // Reading ISR acks and deasserts the level INTx (see virtio_pci_gpu for the storm).
@@ -127,24 +181,32 @@ impl PciDevice for VirtioPciNet {
                     self.core.irq_pending = false;
                     self.core.deassert = true;
                     data[0] = v as u8;
-                    for b in data.iter_mut().skip(1) { *b = 0; }
+                    for b in data.iter_mut().skip(1) {
+                        *b = 0;
+                    }
                 }
                 return;
             }
             o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
                 let cfg = self.core.config_bytes();
                 let i = (o - DEVICE_CFG_OFF) as usize;
-                for (k, b) in data.iter_mut().enumerate() { *b = cfg.get(i + k).copied().unwrap_or(0); }
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = cfg.get(i + k).copied().unwrap_or(0);
+                }
                 return;
             }
             _ => {}
         }
-        for b in data.iter_mut() { *b = 0; }
+        for b in data.iter_mut() {
+            *b = 0;
+        }
     }
 
     fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
         match offset {
-            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => self.write_common(o - COMMON_OFF, data),
+            o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
+                self.write_common(o - COMMON_OFF, data)
+            }
             o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
                 // Queue notify: the written u16 value is the virtqueue index (0=rx, 1=tx).
                 let idx = Self::u16_at(data) as u32;
@@ -184,12 +246,18 @@ impl PciDevice for VirtioPciNet {
         Some(caps)
     }
 
-    fn gsi(&self) -> Option<u32> { Some(self.core.gsi) }
-    fn interrupt_pin(&self) -> u8 { 1 } // INTA
+    fn gsi(&self) -> Option<u32> {
+        Some(self.core.gsi)
+    }
+    fn interrupt_pin(&self) -> u8 {
+        1
+    } // INTA
     fn irq_actions(&mut self) -> (bool, bool) {
         let assert = self.core.irq_pending && !self.core.deassert;
         let deassert = std::mem::take(&mut self.core.deassert);
-        if deassert { self.core.irq_pending = false; }
+        if deassert {
+            self.core.irq_pending = false;
+        }
         (assert, deassert)
     }
 }

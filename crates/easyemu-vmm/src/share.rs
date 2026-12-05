@@ -58,9 +58,13 @@ fn serve(mut s: TcpStream, root: &Path) -> std::io::Result<()> {
     let mut buf = [0u8; 1024];
     loop {
         let n = s.read(&mut buf)?;
-        if n == 0 { return Ok(()); }
+        if n == 0 {
+            return Ok(());
+        }
         head.extend_from_slice(&buf[..n]);
-        if head.windows(4).any(|w| w == b"\r\n\r\n") { break; }
+        if head.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
         if head.len() > 64 * 1024 {
             return respond(&mut s, 431, "text/plain", b"request head too large");
         }
@@ -90,7 +94,14 @@ fn serve(mut s: TcpStream, root: &Path) -> std::io::Result<()> {
     let name = match target.strip_prefix("/shared/") {
         Some(n) => n,
         None if target == "/shared" => "",
-        None => return respond(&mut s, 404, "text/plain", b"not found; try /shared/<file>\n"),
+        None => {
+            return respond(
+                &mut s,
+                404,
+                "text/plain",
+                b"not found; try /shared/<file>\n",
+            )
+        }
     };
     // Strip any query string (clients sometimes append cache-busters).
     let name = name.split('?').next().unwrap_or("");
@@ -122,12 +133,18 @@ fn serve(mut s: TcpStream, root: &Path) -> std::io::Result<()> {
             if clen == 0 {
                 return respond(&mut s, 411, "text/plain", b"Content-Length required\n");
             }
-            let body_start = head.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4).unwrap_or(head.len());
+            let body_start = head
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|p| p + 4)
+                .unwrap_or(head.len());
             let mut body = Vec::with_capacity(clen);
             body.extend_from_slice(&head[body_start.min(head.len())..]);
             while body.len() < clen {
                 let n = s.read(&mut buf)?;
-                if n == 0 { break; }
+                if n == 0 {
+                    break;
+                }
                 body.extend_from_slice(&buf[..n]);
             }
             if let Some(parent) = path.parent() {
@@ -135,7 +152,12 @@ fn serve(mut s: TcpStream, root: &Path) -> std::io::Result<()> {
             }
             match std::fs::write(&path, &body[..body.len().min(clen)]) {
                 Ok(()) => respond(&mut s, 201, "text/plain", b"stored\n"),
-                Err(e) => respond(&mut s, 500, "text/plain", format!("write failed: {e}\n").as_bytes()),
+                Err(e) => respond(
+                    &mut s,
+                    500,
+                    "text/plain",
+                    format!("write failed: {e}\n").as_bytes(),
+                ),
             }
         }
         _ => respond(&mut s, 405, "text/plain", b"method not allowed\n"),
@@ -158,15 +180,21 @@ fn parse_content_length(head: &str) -> Option<usize> {
 /// escapes are rejected by joining then checking the canonical prefix.
 fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
     let rel = name.trim_start_matches('/');
-    if rel.is_empty() { return Some(root.to_path_buf()); }
+    if rel.is_empty() {
+        return Some(root.to_path_buf());
+    }
     // Reject any component that is `..` outright (do not rely on canonicalize to catch it, since the
     // target may not exist for a PUT).
-    if rel.split('/').any(|c| c == "..") { return None; }
+    if rel.split('/').any(|c| c == "..") {
+        return None;
+    }
     let joined = root.join(rel);
     // For existing paths, confirm the canonical form is still under root (catches symlink escapes).
     if joined.exists() {
         if let Ok(canon) = std::fs::canonicalize(&joined) {
-            if !canon.starts_with(root) { return None; }
+            if !canon.starts_with(root) {
+                return None;
+            }
             return Some(canon);
         }
     }
@@ -175,9 +203,15 @@ fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
 
 fn respond(s: &mut TcpStream, status: u16, ctype: &str, body: &[u8]) -> std::io::Result<()> {
     let reason = match status {
-        200 => "OK", 201 => "Created", 400 => "Bad Request", 404 => "Not Found",
-        405 => "Method Not Allowed", 411 => "Length Required", 431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error", _ => "OK",
+        200 => "OK",
+        201 => "Created",
+        400 => "Bad Request",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        411 => "Length Required",
+        431 => "Request Header Fields Too Large",
+        500 => "Internal Server Error",
+        _ => "OK",
     };
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
@@ -195,10 +229,15 @@ mod tests {
     #[test]
     fn safe_join_confines_to_root() {
         let root = Path::new("/srv/share");
-        assert_eq!(safe_join(root, "a/b.txt"), Some(PathBuf::from("/srv/share/a/b.txt")));
+        assert_eq!(
+            safe_join(root, "a/b.txt"),
+            Some(PathBuf::from("/srv/share/a/b.txt"))
+        );
         assert_eq!(safe_join(root, "../etc/passwd"), None);
         assert_eq!(safe_join(root, "a/../../etc/passwd"), None);
-        assert!(safe_join(root, "/etc/passwd").map(|p| p.starts_with("/srv/share")).unwrap_or(true));
+        assert!(safe_join(root, "/etc/passwd")
+            .map(|p| p.starts_with("/srv/share"))
+            .unwrap_or(true));
     }
 
     #[test]

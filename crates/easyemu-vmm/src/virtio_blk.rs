@@ -118,7 +118,7 @@ const CFG_LEN: u64 = 48;
 
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTQ_DESC_F_INDIRECT: u16 = 4; // descriptor points at a table of descriptors (test only)
-const VIRTQ_DESC_F_NEXT2: u16 = 1;    // VIRTQ_DESC_F_NEXT (test helper: chain within a table)
+const VIRTQ_DESC_F_NEXT2: u16 = 1; // VIRTQ_DESC_F_NEXT (test helper: chain within a table)
 
 const QUEUE_MAX: u32 = virtio_ring::QUEUE_MAX as u32;
 
@@ -215,7 +215,8 @@ impl VirtioBlkMmio {
                 if self.driver_features_sel == 0 {
                     self.driver_features = (self.driver_features & !0xffff_ffff) | val as u64;
                 } else {
-                    self.driver_features = (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
+                    self.driver_features =
+                        (self.driver_features & 0xffff_ffff) | ((val as u64) << 32);
                 }
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
@@ -228,11 +229,17 @@ impl VirtioBlkMmio {
                 self.queue.set_ready(val != 0);
             }
             QUEUE_DESC_LOW => self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64,
-            QUEUE_DESC_HIGH => self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32),
+            QUEUE_DESC_HIGH => {
+                self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32)
+            }
             QUEUE_DRIVER_LOW => self.queue.avail = (self.queue.avail & !0xffff_ffff) | val as u64,
-            QUEUE_DRIVER_HIGH => self.queue.avail = (self.queue.avail & 0xffff_ffff) | ((val as u64) << 32),
+            QUEUE_DRIVER_HIGH => {
+                self.queue.avail = (self.queue.avail & 0xffff_ffff) | ((val as u64) << 32)
+            }
             QUEUE_DEVICE_LOW => self.queue.used = (self.queue.used & !0xffff_ffff) | val as u64,
-            QUEUE_DEVICE_HIGH => self.queue.used = (self.queue.used & 0xffff_ffff) | ((val as u64) << 32),
+            QUEUE_DEVICE_HIGH => {
+                self.queue.used = (self.queue.used & 0xffff_ffff) | ((val as u64) << 32)
+            }
             QUEUE_NOTIFY => {
                 self.process(mem);
                 return true;
@@ -351,13 +358,16 @@ impl VirtioBlkMmio {
         // returns the used length; the adapter posts the used-ring entry and advances the cursor.
         // Take the Ring out so the closure can borrow `self` mutably (handle_chain needs &mut self).
         let mut ring = std::mem::take(&mut self.queue);
-        let drained = ring.drain(mem, |_head, chain| {
-            Some(self.handle_chain(mem, chain))
-        });
+        let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
         self.queue = ring;
         if tracing::enabled!(tracing::Level::DEBUG) {
             let (na, nu) = self.queue.indices();
-            tracing::debug!(next_avail=na, next_used=nu, serviced=drained.serviced, "BLK idx");
+            tracing::debug!(
+                next_avail = na,
+                next_used = nu,
+                serviced = drained.serviced,
+                "BLK idx"
+            );
         }
         if drained.any_used {
             // raise the interrupt for the completions we just posted
@@ -368,18 +378,26 @@ impl VirtioBlkMmio {
 
     /// Serve one descriptor chain: header / data / status, per the virtio-blk request layout.
     fn handle_chain(&mut self, mem: &GuestMemoryMmap, chain: &[virtio_ring::Desc]) -> u32 {
-        crate::metrics::global().blk_requests.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::metrics::global()
+            .blk_requests
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if chain.len() < 2 {
             return 0;
         }
         // header: {type u32, reserved u32, sector u64}
         let mut hdr = [0u8; 16];
         mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
-        let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else { return 0 };
-        let Some(sector) = virtio_ring::le_u64(&hdr, 8) else { return 0 };
+        let Some(req_type) = virtio_ring::le_u32(&hdr, 0) else {
+            return 0;
+        };
+        let Some(sector) = virtio_ring::le_u64(&hdr, 8) else {
+            return 0;
+        };
         // the last descriptor is the status byte (chain.len() >= 2 checked above; use split_last so
         // there is no unwrap to trust).
-        let Some((status_desc, data_descs)) = chain.split_last() else { return 0 };
+        let Some((status_desc, data_descs)) = chain.split_last() else {
+            return 0;
+        };
         let status_desc = *status_desc;
         // between header (index 0) and status (last) are the data descriptors.
         let data_descs = &data_descs[1..];
@@ -423,9 +441,15 @@ impl VirtioBlkMmio {
                     for i in 0..n {
                         let base = d.addr + (i as u64) * 16;
                         let mut rec = [0u8; 16];
-                        if mem.read_slice(&mut rec, GuestAddress(base)).is_err() { break; }
-                        let Some(sec) = virtio_ring::le_u64(&rec, 0) else { break };
-                        let Some(num) = virtio_ring::le_u32(&rec, 8) else { break };
+                        if mem.read_slice(&mut rec, GuestAddress(base)).is_err() {
+                            break;
+                        }
+                        let Some(sec) = virtio_ring::le_u64(&rec, 0) else {
+                            break;
+                        };
+                        let Some(num) = virtio_ring::le_u32(&rec, 8) else {
+                            break;
+                        };
                         let _ = self.discard(sec * SECTOR, num as u64 * SECTOR);
                     }
                 }
@@ -442,8 +466,14 @@ impl VirtioBlkMmio {
         if tracing::enabled!(tracing::Level::DEBUG) {
             let ndesc = data_descs.len();
             let first_len = data_descs.first().map(|d| d.len).unwrap_or(0);
-            tracing::debug!(req_type, sector = format!("{:#x}", sector), ndesc,
-                first_len, status, "BLK REQ");
+            tracing::debug!(
+                req_type,
+                sector = format!("{:#x}", sector),
+                ndesc,
+                first_len,
+                status,
+                "BLK REQ"
+            );
         }
         if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
             let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
@@ -468,10 +498,9 @@ mod tests {
 
     fn dev() -> VirtioBlkMmio {
         // An empty temp file used as the backing disk; capacity is irrelevant to register semantics.
-        let f = std::fs::File::create(std::env::temp_dir().join(format!(
-            "easyemu-vblk-test-{}.img",
-            std::process::id()
-        )))
+        let f = std::fs::File::create(
+            std::env::temp_dir().join(format!("easyemu-vblk-test-{}.img", std::process::id())),
+        )
         .unwrap();
         VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap()
     }
@@ -502,7 +531,11 @@ mod tests {
         let mut d = dev();
         let m = mem();
         wr(&mut d, DEVICE_FEATURES_SEL, 1, &m);
-        assert_eq!(rd(&d, DEVICE_FEATURES) & 1, 1, "VIRTIO_F_VERSION_1 (bit 32) offered");
+        assert_eq!(
+            rd(&d, DEVICE_FEATURES) & 1,
+            1,
+            "VIRTIO_F_VERSION_1 (bit 32) offered"
+        );
     }
 
     #[test]
@@ -546,23 +579,39 @@ mod tests {
         let m = mem();
         wr(&mut d, DEVICE_FEATURES_SEL, 0, &m);
         let f = rd(&d, DEVICE_FEATURES);
-        for bit in [BLK_F_SEG_MAX, BLK_F_GEOMETRY, BLK_F_BLK_SIZE, BLK_F_FLUSH, BLK_F_TOPOLOGY] {
+        for bit in [
+            BLK_F_SEG_MAX,
+            BLK_F_GEOMETRY,
+            BLK_F_BLK_SIZE,
+            BLK_F_FLUSH,
+            BLK_F_TOPOLOGY,
+        ] {
             assert_ne!(f & (1 << bit), 0, "feature bit {bit} offered");
         }
         // Exactly those bits (no RO/MQ/DISCARD/WRITE_ZEROES/SCSI on this minimal device).
-        assert_ne!(f & (1 << VIRTIO_F_INDIRECT_DESC), 0, "INDIRECT_DESC offered");
+        assert_ne!(
+            f & (1 << VIRTIO_F_INDIRECT_DESC),
+            0,
+            "INDIRECT_DESC offered"
+        );
         assert_ne!(f & (1 << BLK_F_DISCARD), 0, "DISCARD offered");
         assert_ne!(f & (1 << BLK_F_CONFIG_WCE), 0, "CONFIG_WCE offered");
-        let expect = (1u32 << BLK_F_SEG_MAX) | (1u32 << BLK_F_GEOMETRY) | (1u32 << BLK_F_BLK_SIZE)
-            | (1u32 << BLK_F_FLUSH) | (1u32 << BLK_F_TOPOLOGY) | (1u32 << VIRTIO_F_INDIRECT_DESC)
-            | (1u32 << BLK_F_DISCARD) | (1u32 << BLK_F_CONFIG_WCE);
+        let expect = (1u32 << BLK_F_SEG_MAX)
+            | (1u32 << BLK_F_GEOMETRY)
+            | (1u32 << BLK_F_BLK_SIZE)
+            | (1u32 << BLK_F_FLUSH)
+            | (1u32 << BLK_F_TOPOLOGY)
+            | (1u32 << VIRTIO_F_INDIRECT_DESC)
+            | (1u32 << BLK_F_DISCARD)
+            | (1u32 << BLK_F_CONFIG_WCE);
         assert_eq!(f, expect, "exact feature word 0");
     }
 
     #[test]
     fn config_space_matches_qemu_layout() {
         // Backing file sized to a known number of 512-byte sectors.
-        let path = std::env::temp_dir().join(format!("easyemu-vblk-cfg-{}.img", std::process::id()));
+        let path =
+            std::env::temp_dir().join(format!("easyemu-vblk-cfg-{}.img", std::process::id()));
         let f = std::fs::File::create(&path).unwrap();
         f.set_len(4096).unwrap(); // 8 sectors
         let d = VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap();
@@ -578,12 +627,27 @@ mod tests {
         // physical_block_exp at 24, alignment_offset at 25, min_io at 26, opt_io at 28.
         assert_eq!(cfg[24], PHYSICAL_BLOCK_EXP);
         assert_eq!(cfg[25], ALIGNMENT_OFFSET);
-        assert_eq!(u16::from_le_bytes(cfg[26..28].try_into().unwrap()), MIN_IO_SIZE);
-        assert_eq!(u32::from_le_bytes(cfg[28..32].try_into().unwrap()), OPT_IO_SIZE);
+        assert_eq!(
+            u16::from_le_bytes(cfg[26..28].try_into().unwrap()),
+            MIN_IO_SIZE
+        );
+        assert_eq!(
+            u32::from_le_bytes(cfg[28..32].try_into().unwrap()),
+            OPT_IO_SIZE
+        );
         // discard config (guarded by DISCARD): @36 max sectors, @40 max seg, @44 alignment.
-        assert_eq!(u32::from_le_bytes(cfg[36..40].try_into().unwrap()), MAX_DISCARD_SECTORS);
-        assert_eq!(u32::from_le_bytes(cfg[40..44].try_into().unwrap()), MAX_DISCARD_SEG);
-        assert_eq!(u32::from_le_bytes(cfg[44..48].try_into().unwrap()), DISCARD_SECTOR_ALIGNMENT);
+        assert_eq!(
+            u32::from_le_bytes(cfg[36..40].try_into().unwrap()),
+            MAX_DISCARD_SECTORS
+        );
+        assert_eq!(
+            u32::from_le_bytes(cfg[40..44].try_into().unwrap()),
+            MAX_DISCARD_SEG
+        );
+        assert_eq!(
+            u32::from_le_bytes(cfg[44..48].try_into().unwrap()),
+            DISCARD_SECTOR_ALIGNMENT
+        );
         let _ = std::fs::remove_file(&path);
     }
 
@@ -622,11 +686,16 @@ mod tests {
         {
             let mut f = std::fs::File::create(&path).unwrap();
             use std::io::Write;
-            f.write_all(&[0u8; 512]).unwrap();          // sector 0
-            f.write_all(&[0xAB; 512]).unwrap();         // sector 1 (the one we read)
+            f.write_all(&[0u8; 512]).unwrap(); // sector 0
+            f.write_all(&[0xAB; 512]).unwrap(); // sector 1 (the one we read)
         }
-        let f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
-        let mut d = VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap();
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
+        let mut d =
+            VirtioBlkMmio::new(Box::new(crate::disk::RawDisk::new(f).unwrap()), 12).unwrap();
         let m = mem();
 
         // Layout in guest memory:
@@ -649,7 +718,13 @@ mod tests {
         // Per virtio 1.2 2.7.5.3 the table's descriptors form a chain via the NEXT flag (the crate
         // honours this; a flat table without NEXT would be a single-descriptor chain).
         write_desc(ind + 0, 0x2000, 16, VIRTQ_DESC_F_NEXT2, 1);
-        write_desc(ind + 16, 0x3000, 512, VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT2, 2);
+        write_desc(
+            ind + 16,
+            0x3000,
+            512,
+            VIRTQ_DESC_F_WRITE | VIRTQ_DESC_F_NEXT2,
+            2,
+        );
         write_desc(ind + 32, 0x4000, 1, VIRTQ_DESC_F_WRITE, 0);
         // header: type=VIRTIO_BLK_T_IN(0), reserved, sector=1
         let mut hdr = [0u8; 16];
@@ -684,12 +759,14 @@ mod tests {
         // Verify: data buffer contains 0xAB bytes, status==0, used idx advanced.
         let mut data = [0u8; 512];
         m.read_slice(&mut data, GuestAddress(0x3000)).unwrap();
-        assert!(data.iter().all(|&b| b == 0xAB), "indirect data read from sector 1");
+        assert!(
+            data.iter().all(|&b| b == 0xAB),
+            "indirect data read from sector 1"
+        );
         let status: u8 = m.read_obj(GuestAddress(0x4000)).unwrap();
         assert_eq!(status, 0, "status OK");
         let used_idx: u16 = m.read_obj(GuestAddress(used + 2)).unwrap();
         assert_eq!(used_idx, 1, "used ring advanced");
         let _ = std::fs::remove_file(&path);
     }
-
 }

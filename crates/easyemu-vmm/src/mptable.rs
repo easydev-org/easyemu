@@ -171,7 +171,11 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
         body.extend_from_slice(&as_bytes(&e));
     }
     {
-        let e = MpcBus { type_: MP_BUS, busid: 0, bustype: BUS_TYPE_ISA };
+        let e = MpcBus {
+            type_: MP_BUS,
+            busid: 0,
+            bustype: BUS_TYPE_ISA,
+        };
         body.extend_from_slice(&as_bytes(&e));
     }
     {
@@ -273,8 +277,13 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
     mem.write_slice(&fp_bytes, GuestAddress(MP_FP_ADDR))
         .map_err(|e| VmmError::Memory(e.to_string()))?;
 
-    tracing::info!(fp = format!("{:#x}", MP_FP_ADDR), table = format!("{:#x}", MPC_TABLE_ADDR),
-        len = total_len, entries = entry_count, "MP table installed (for non-ACPI guests)");
+    tracing::info!(
+        fp = format!("{:#x}", MP_FP_ADDR),
+        table = format!("{:#x}", MPC_TABLE_ADDR),
+        len = total_len,
+        entries = entry_count,
+        "MP table installed (for non-ACPI guests)"
+    );
     let _ = header.checksum;
     Ok(())
 }

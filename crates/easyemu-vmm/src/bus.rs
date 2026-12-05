@@ -72,7 +72,9 @@ pub struct Bus {
 
 impl Bus {
     pub fn new() -> Self {
-        Bus { devices: RwLock::new(BTreeMap::new()) }
+        Bus {
+            devices: RwLock::new(BTreeMap::new()),
+        }
     }
 
     /// Register a device occupying `[base, base+len)`.
@@ -97,7 +99,9 @@ impl Bus {
     /// Remove whatever is registered starting at `base`.
     pub fn remove(&self, base: u64) -> Result<()> {
         let mut devs = self.devices.write().unwrap_or_else(|e| e.into_inner());
-        devs.remove(&base).map(|_| ()).ok_or(BusError::Unassigned(base))
+        devs.remove(&base)
+            .map(|_| ())
+            .ok_or(BusError::Unassigned(base))
     }
 
     /// Resolve an address to `(base, offset, device)`.
@@ -118,7 +122,9 @@ impl Bus {
     pub fn read(&self, addr: u64, data: &mut [u8]) -> Result<()> {
         if let Some((base, offset, dev)) = self.resolve(addr) {
             data.fill(BUS_DEFAULT_READ_VALUE);
-            dev.write().unwrap_or_else(|e| e.into_inner()).read(base, offset, data);
+            dev.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .read(base, offset, data);
             Ok(())
         } else {
             data.fill(BUS_UNASSIGNED_READ_VALUE);
@@ -129,7 +135,9 @@ impl Bus {
     /// Write `data` at `addr`. Never panics.
     pub fn write(&self, addr: u64, data: &[u8]) -> Result<()> {
         if let Some((base, offset, dev)) = self.resolve(addr) {
-            dev.write().unwrap_or_else(|e| e.into_inner()).write(base, offset, data);
+            dev.write()
+                .unwrap_or_else(|e| e.into_inner())
+                .write(base, offset, data);
             Ok(())
         } else {
             Err(BusError::Unassigned(addr))
@@ -150,7 +158,8 @@ mod tests {
             }
         }
         fn write(&mut self, _base: u64, offset: u64, data: &[u8]) {
-            self.0.store((offset as u8).wrapping_add(data[0]), Ordering::Relaxed);
+            self.0
+                .store((offset as u8).wrapping_add(data[0]), Ordering::Relaxed);
         }
     }
 
@@ -172,7 +181,10 @@ mod tests {
     fn unassigned_read_fills_ff_without_panic() {
         let bus = Bus::new();
         let mut buf = [0u8; 4];
-        assert!(matches!(bus.read(0xdead, &mut buf), Err(BusError::Unassigned(0xdead))));
+        assert!(matches!(
+            bus.read(0xdead, &mut buf),
+            Err(BusError::Unassigned(0xdead))
+        ));
         assert_eq!(buf, [0xff; 4]);
         assert!(bus.write(0xdead, &[1]).is_err());
     }
@@ -180,9 +192,17 @@ mod tests {
     #[test]
     fn rejects_overlap_and_zero_len() {
         let bus = Bus::new();
-        let mk = || -> Arc<RwLock<dyn BusDevice>> { Arc::new(RwLock::new(Counter(Arc::new(AtomicU8::new(0))))) };
+        let mk = || -> Arc<RwLock<dyn BusDevice>> {
+            Arc::new(RwLock::new(Counter(Arc::new(AtomicU8::new(0)))))
+        };
         bus.insert(mk(), 0x1000, 0x100).unwrap();
-        assert!(matches!(bus.insert(mk(), 0x1080, 0x100), Err(BusError::Overlap { .. })));
-        assert!(matches!(bus.insert(mk(), 0x2000, 0), Err(BusError::ZeroSized { .. })));
+        assert!(matches!(
+            bus.insert(mk(), 0x1080, 0x100),
+            Err(BusError::Overlap { .. })
+        ));
+        assert!(matches!(
+            bus.insert(mk(), 0x2000, 0),
+            Err(BusError::ZeroSized { .. })
+        ));
     }
 }
