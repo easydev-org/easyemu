@@ -503,6 +503,14 @@ if true {
         caps.args[0] = 24;
         vm.enable_cap(&caps).map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
         tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
+        // qemu ALWAYS sets the identity-map address and real-mode TSS address on the VM (strace-confirmed;
+        // it does this for both full and split). With split-irqchip KVM still needs the TSS page for the
+        // in-kernel realmode/BIOS INT emulation and the identity-map page for SMIs; qemu uses the same
+        // constants. Skipping them can leave the kernel's real-mode interrupt path unconfigured.
+        let identity: u64 = 0xfffbc000; // qemu KVM_IDENTITY_MAP_ADDRESS / TSEG area
+        let tss: u64 = 0xfffbd000;      // qemu KVM_TSS_ADDRESS (Firecracker uses the same)
+        let _ = vm.set_identity_map_address(identity);
+        let _ = vm.set_tss_address(tss as usize);
     } else {
         vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
     }
