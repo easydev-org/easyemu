@@ -2886,7 +2886,7 @@ impl MicroVm {
                                 let ap_svr = ap_vcpu.get_lapic().ok().map(|l| {
                                     let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                     let irr_pending = (0..8).any(|w| g(0x200+w*0x10) != 0);
-                                    format!("svr={:#x}(en={}) tpr={:#x} irr_pending={} esr={:#x}", g(0xF0), g(0xF0)&0x100!=0, g(0x80), irr_pending, g(0x280))
+                                    format!("svr={:#x}(en={}) tpr={:#x} id={:#x} irr_pending={} esr={:#x}", g(0xF0), g(0xF0)&0x100!=0, g(0x80), g(0x20)>>24, irr_pending, g(0x280))
                                 }).unwrap_or_default();
                                 tracing::warn!(ap, rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0), mp,
                                     tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl),
@@ -3174,8 +3174,8 @@ impl MicroVm {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                 // SVR(0xF0), TPR(0x80), LVT0(0x350), LVT1(0x360), LVT-timer(0x320),
                                 // timer initial(0x380) & current(0x390) counts.
-                                (format!("svr={:#x} tpr={:#x} lvt0={:#x} lvt1={:#x} lvtt={:#x} icr={:#x} ccr={:#x}",
-                                    g(0xF0), g(0x80), g(0x350), g(0x360), g(0x320), g(0x380), g(0x390)))
+                                (format!("id={:#x} svr={:#x} tpr={:#x} lvt0={:#x} lvt1={:#x} lvtt={:#x} icr={:#x} ccr={:#x}",
+                                    g(0x20)>>24, g(0xF0), g(0x80), g(0x350), g(0x360), g(0x320), g(0x380), g(0x390)))
                             });
                             // Full LAPIC IRR (0x200..0x210) and ISR (0x100..0x110) decoded to the set of
                             // pending / in-service vector numbers, so a stalled (HLT-parked) vCPU shows
