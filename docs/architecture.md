@@ -1052,8 +1052,10 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
 `KVM_SIGNAL_MSI`**（与 GSI≥24 的 ioapic2 同一机制）；virtio 完成在 **QUEUE_NOTIFY 退出点立即投递**（vCPU 可能
 阻塞在 KVM_RUN，等不到 drive_irq_lines）。
 
-**实测（kvmdev pod，裸金属真 KVM，128 核）**：`easyemu run` split 配置 **10/10 到 `easyvm-debian login:`**；
-full 6/6。147 测试、clippy 干净。
+**实测（kvmdev pod，裸金属真 KVM，128 核）**：
+- split 1-vCPU **10/10**、split **2-vCPU 8/8**（`smp: Brought up 1 node, 2 CPUs`）
+- full 1-vCPU 6/6、full 2-vCPU 6/6
+- 全部到 `easyvm-debian login:`；144 测试、clippy 干净。
 
 **环境**：本机 k8s 节点有 `/dev/kvm`（vmx，裸金属），起了 privileged `kvmdev` pod（/dev/kvm + 完整 tracefs +
 rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wait_lapic_expire/kvm_vcpu_wakeup 等），
