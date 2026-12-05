@@ -889,3 +889,17 @@ guest 垃圾数据，是早期偶发卡死的来源之一），改为重踢 BSP 
 （转发是必需的）；`cpuidle.off`/`nmi_watchdog=1` 不改善。表现为**时序敏感**（`RUST_LOG=info` 每轮多干活
 即极少复现）。已加的两处缓解保留：AP 等 BSP 先进入 guest 的屏障；forward 不再短超时返回陈旧数据。
 真正确定化需定位 AP 为何在早期 IF=0 自旋（guest 侧 vs LAPIC 投递），留作后续（需可靠符号化或换裸机）。
+
+**符号化定位（`nokaslr` 启动，栈精确解析）**：卡时两核栈是
+- AP：`asm_common_interrupt → common_interrupt → __common_interrupt → handle_fasteoi_irq →
+  handle_irq_event → __handle_irq_event_percpu → vm_interrupt+0x25`（**正在处理 8250 UART 中断**）；
+- BSP：`tty_port_open → tty_port_block_til_ready → uart_dtr_rts → uart_update_mctrl →
+  _raw_spin_lock_irqsave → __pv_queued_spin_lock_slowpath → kvm_wait → native_halt`（**在 tty
+  open 里等 UART 端口锁，等锁时 vCPU halt**）。
+
+即 **guest 侧 8250 串口的 SMP 锁竞争**：BSP 在 `tty_port_open`(设 DTR/RTS，持端口锁)↔ AP 在处理
+同一 UART 的中断，两者争串口锁；BSP 用 pv-qspinlock 自旋失败后 `kvm_wait` 休眠，等待 AP 释放锁并发
+IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。属**时序敏感**（info 级每轮多干活即极少复现）。
+已验证 **uart IRQ 是必需的**（`EASYEMU_NO_UART_IRQ` 直接 0/8），`irqaffinity=0`(5/8)/`cpuidle.off`(3/6)
+均无改善。下一步：减少 8250 TX-empty 中断风暴（只保留 RX/错误中断，TX 走轮询），或让 guest 的串口 IRQ
+亲和性固定、避免 tty open 与中断跨核抢锁。
