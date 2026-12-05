@@ -2438,24 +2438,10 @@ impl MicroVm {
         // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
         // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
         if let Some(khz) = tsc_khz {
-            if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(cpuid.as_slice().len() + 1) {
-                let src = cpuid.as_slice();
-                {
-                    let dst = cpuid2.as_mut_slice();
-                    dst[..src.len()].copy_from_slice(src);
-                    let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
-                    e.function = 0x4000_0010;
-                    e.index = 0;
-                    e.eax = khz;            // TSC frequency in kHz
-                    e.ebx = 1_000_000;      // local APIC bus frequency (KVM_BUS_LOCK / 1GHz hardcode)
-                    e.ecx = 0;
-                    e.edx = 0;
-                    dst[src.len()] = e;
-                }
-                // Raise the KVM signature leaf's max so the guest probes 0x40000010.
-                for e in cpuid2.as_mut_slice().iter_mut() {
-                    if e.function == KVM_CPUID_SIGNATURE && e.eax < 0x4000_0010 { e.eax = 0x4000_0010; }
-                }
+            let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
+            add_tsc_timing_leaf(&mut v, khz);
+            if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
+                for (slot, ent) in cpuid2.as_mut_slice().iter_mut().zip(v.iter()) { *slot = *ent; }
                 cpuid = cpuid2;
             }
         }
@@ -3489,6 +3475,38 @@ fn warn_unmodeled_io(dir: &str, port: u16) {
 /// the host passed through. Leaves above the model bounds are zeroed (host-leak guard); the model's
 /// identity, topology, feature masks and TSC/XSAVE leaves are set explicitly; leaf 0xD is left alone
 /// because it must match KVM's real XSAVE area.
+/// Add the KVM PV Timing Info leaf (CPUID 0x40000010: EAX = TSC kHz, EBX = local-APIC bus frequency)
+/// to `entries`, raising the KVM signature leaf's max basic leaf so the guest probes it. This is what
+/// Cloud Hypervisor does explicitly; the host-supported CPUID does not include this leaf. A Linux KVM
+/// guest reads it to learn the exact TSC rate instead of calibrating — impossible in split-irqchip,
+/// which has no in-kernel PIT — so without it the TSC-deadline timer is armed against the wrong
+/// frequency and the idle vCPU never wakes.
+fn add_tsc_timing_leaf(entries: &mut Vec<kvm_bindings::kvm_cpuid_entry2>, tsc_khz: u32) {
+    let mut found = false;
+    for e in entries.iter_mut() {
+        if e.function == 0x4000_0010 && e.index == 0 {
+            e.eax = tsc_khz;
+            e.ebx = 1_000_000; // KVM's hardcoded 1GHz APIC bus (APIC_BUS_CYCLE_NS = 1ns)
+            e.ecx = 0;
+            e.edx = 0;
+            found = true;
+        }
+    }
+    if !found {
+        let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+        e.function = 0x4000_0010;
+        e.index = 0;
+        e.eax = tsc_khz;
+        e.ebx = 1_000_000;
+        entries.push(e);
+    }
+    for e in entries.iter_mut() {
+        if e.function == 0x4000_0000 && e.index == 0 && e.eax < 0x4000_0010 {
+            e.eax = 0x4000_0010;
+        }
+    }
+}
+
 fn apply_cpu_model(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadline: bool) {
     apply_cpu_model_n(entries, tsc_deadline, 0, 1, 0)
 }
@@ -4025,6 +4043,25 @@ mod tests {
         let mut es2 = host_like();
         apply_cpu_model(&mut es2, true);
         assert_ne!(find(&es2, 1, 0).ecx & (1 << 24), 0, "set when available");
+    }
+
+    #[test]
+    fn tsc_timing_leaf_added_with_tsc_khz_and_bus() {
+        let mut es = host_like();
+        // The fixture's KVM signature leaf reports only 0x40000001.
+        assert_eq!(find(&es, 0x4000_0000, 0).eax, 0x4000_0001);
+        add_tsc_timing_leaf(&mut es, 2_700_000);
+        // Leaf 0x40000010 exists with EAX=TSC kHz, EBX=APIC bus (1GHz).
+        let t = find(&es, 0x4000_0010, 0);
+        assert_eq!(t.eax, 2_700_000, "EAX = TSC kHz");
+        assert_eq!(t.ebx, 1_000_000, "EBX = APIC bus 1GHz");
+        // Signature max raised so the guest probes it.
+        assert!(find(&es, 0x4000_0000, 0).eax >= 0x4000_0010);
+        // Idempotent: a second call updates in place, does not duplicate.
+        let before = es.len();
+        add_tsc_timing_leaf(&mut es, 2_800_000);
+        assert_eq!(es.len(), before, "no duplicate leaf");
+        assert_eq!(find(&es, 0x4000_0010, 0).eax, 2_800_000, "updated in place");
     }
 }
 
