@@ -524,9 +524,13 @@ if true {
         cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
         // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
         cap.args[0] = 0b11;
+        if std::env::var("EASYEMU_NO_X2APIC").is_ok() {
+            tracing::warn!("KVM_CAP_X2APIC_API SKIPPED (exp)");
+        } else {
         match vm.enable_cap(&cap) {
             Ok(()) => tracing::info!("KVM_CAP_X2APIC_API enabled"),
             Err(e) => tracing::warn!("KVM_CAP_X2APIC_API NOT enabled: {e}"),
+        }
         }
         let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
         cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
@@ -2581,7 +2585,7 @@ impl MicroVm {
             // we never did. With split-irqchip KVM keeps an in-kernel LAPIC; wiring a vAPIC page is
             // what qemu (and CH) do. Give it a scratch page in the low reserved area. Gated so we can
             // A/B it. KVM_SET_VAPIC_ADDR = _IO(KVMIO, 0x93) = 0xae93; arg is a u64 guest-physical addr.
-            if self.split_irqchip {
+            if self.split_irqchip && std::env::var("EASYEMU_VAPIC").is_ok() {
                 use std::os::unix::io::AsRawFd;
                 const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
                 let vapic_addr: u64 = 0xfffbc000; // reuse the identity-map page qemu/CH reserve
