@@ -2368,10 +2368,10 @@ impl MicroVm {
             } else if blk_off < VIRTIO_MMIO_LEN {
                 if let Some(b) = self.blk.as_mut() {
                     b.write(blk_off, data, &self.memory);
-                    // Firecracker/CH model: when the device raised a completion, signal it through the
-                    // irqfd's eventfd so KVM injects the guest interrupt directly — no dependence on the
-                    // BSP looping to drive_irq_lines (which is what wedged 2-vCPU when the BSP HLT-ed).
-                    if b.irq_pending {
+                    // Full/irqfd model: signal completion via the irqfd eventfd (in-kernel IOAPIC0
+                    // routes it). SPLIT model: there is no in-kernel IOAPIC0, so leave irq_pending set
+                    // and let drive_irq_lines() deliver it through the userspace IOAPIC0 + SIGNAL_MSI.
+                    if b.irq_pending && !self.split_irqchip {
                         if let Some(fd) = self.blk_irqfd.as_ref() {
                             let _ = fd.write(1);
                             b.irq_pending = false;
@@ -3453,6 +3453,47 @@ impl MicroVm {
                                 address_hi: (addr >> 32) as u32,
                                 data,
                                 flags: 0, devid: 0, pad: [0; 12],
+                            };
+                            let _ = self.vm.signal_msi(msi);
+                            self.virtio_msi_latch[i] = true;
+                        }
+                    }
+                }
+                return;
+            }
+        } else if self.split_irqchip {
+            // SPLIT-IRQCHIP + virtio on GSI 5..7: there is NO in-kernel IOAPIC0, so neither the irqfd
+            // nor KVM_IRQ_LINE reaches the guest (the completion is silently dropped — the guest then
+            // hangs on its first virtio-blk read, right after "clk:", waiting to mount root). Deliver
+            // the completion through the USERSPACE IOAPIC0 the guest programs: read its RTE for this GSI
+            // and KVM_SIGNAL_MSI the vector. Edge-latched so a level assert injects once per completion.
+            if self.blk.is_some() || self.net.is_some() || self.gpu.is_some() || self.balloon.is_some() || self.hot_blk.is_some() {
+                let base = self.virtio_irq_base;
+                let devs: [(usize, u32, bool, bool); 5] = [
+                    (0, base, self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
+                    (1, base + 1, self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
+                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false)),
+                    (2, base + 2, self.gpu.as_ref().map(|g| g.core.irq_pending).unwrap_or(false),
+                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false)),
+                    (3, base + 5, self.balloon.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false)),
+                    (4, base + 6, self.hot_blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
+                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false)),
+                ];
+                if let Some(b) = self.blk.as_mut() { std::mem::take(&mut b.deassert); }
+                if let Some(n) = self.net.as_mut() { std::mem::take(&mut n.deassert); }
+                if let Some(g) = self.gpu.as_mut() { std::mem::take(&mut g.core.deassert); }
+                if let Some(b) = self.balloon.as_mut() { std::mem::take(&mut b.deassert); }
+                if let Some(b) = self.hot_blk.as_mut() { std::mem::take(&mut b.deassert); }
+                for (i, gsi, pending, deassert) in devs {
+                    if deassert { self.virtio_msi_latch[i] = false; }
+                    if pending && !deassert && !self.virtio_msi_latch[i] {
+                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(gsi, true) {
+                            let msi = kvm_bindings::kvm_msi {
+                                address_lo: (addr & 0xffff_ffff) as u32,
+                                address_hi: (addr >> 32) as u32,
+                                data, flags: 0, devid: 0, pad: [0; 12],
                             };
                             let _ = self.vm.signal_msi(msi);
                             self.virtio_msi_latch[i] = true;
