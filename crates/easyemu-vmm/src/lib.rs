@@ -374,7 +374,9 @@ pub struct Devices {
     pit_pic: pit_pic::PitPic,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
-    virtio_msi_latch: [bool; 7],
+    /// Per-GSI MSI edge latch: a level assert injects one MSI; cleared when the device deasserts.
+    /// Keyed by GSI (0..48) so the single delivery primitive can guard every MSI-routed line.
+    virtio_msi_latch: [bool; 48],
     serial: Option<uart8250::SharedSink>,
     /// The virtio-blk device behind the mmio transport, if a disk was given.
     blk: Option<VirtioBlkMmio>,
@@ -437,17 +439,8 @@ impl Devices {
             }
         }
         for (addr, data) in msgs {
-            let msi = kvm_bindings::kvm_msi {
-                address_lo: (addr & 0xffff_ffff) as u32,
-                address_hi: (addr >> 32) as u32,
-                data,
-                flags: 0,
-                devid: 0,
-                pad: [0; 12],
-            };
-            match ctx.vm.signal_msi(msi) {
-                Ok(_) => {}
-                Err(e) => tracing::warn!(err = %e, "signal_msi failed"),
+            if let Err(e) = signal_msi_raw(&ctx.vm, addr, data) {
+                tracing::warn!(err = %e, "signal_msi failed");
             }
         }
     }
@@ -1251,17 +1244,63 @@ impl Devices {
         ExitAction::Continue
     }
 
+    /// Single IRQ-delivery primitive (the `InterruptManager` of this VMM). Given a GSI and its
+    /// desired level, pick the one transport that can reach the guest:
+    ///  * GSI >= 24  -> userspace IOAPIC2 RTE -> KVM_SIGNAL_MSI (in-kernel irqchip has no route)
+    ///  * split       -> userspace IOAPIC0 RTE -> KVM_SIGNAL_MSI (no in-kernel IOAPIC0)
+    ///  * otherwise   -> KVM_IRQ_LINE (in-kernel IOAPIC0/PIC)
+    /// MSI-routed lines are edge latched (a level that stays high injects one MSI; the guest ACKs and
+    /// the device deasserts), so a level re-asserted every loop does not storm the guest. This replaces
+    /// the four hand-written copies of the same logic that used to live at each device site.
+    fn inject_irq(&mut self, gsi: u32, level: bool, ctx: &DevCtx) {
+        if level {
+            let routed_msi = if gsi >= 24 {
+                Some(self.ioapic2.msi_for_gsi(gsi, true))
+            } else if ctx.split_irqchip {
+                Some(self.ioapic0.msi_for_gsi(gsi, true))
+            } else {
+                None
+            };
+            match routed_msi {
+                Some(Some((addr, data))) => {
+                    let idx = gsi as usize;
+                    if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
+                        if signal_msi_raw(&ctx.vm, addr, data).is_ok() {
+                            self.virtio_msi_latch[idx] = true;
+                        }
+                    }
+                }
+                Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
+                None => {
+                    let _ = ctx.vm.set_irq_line(gsi, true);
+                }
+            }
+        } else {
+            match self.virtio_msi_latch.get_mut(gsi as usize) {
+                Some(latched) if *latched => {
+                    *latched = false;
+                    // MSI lines are edge triggered: lowering is just clearing the latch. (The guest has
+                    // already ACKed; nothing else to do.) A KVM_IRQ_LINE line needs an explicit deassert.
+                }
+                _ => {
+                    if gsi < 24 && !ctx.split_irqchip {
+                        let _ = ctx.vm.set_irq_line(gsi, false);
+                    }
+                }
+            }
+        }
+    }
+
     /// Apply pending assert/deassert actions for every interrupt-capable device to the KVM irq lines.
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self, ctx: &DevCtx) {
-        // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off). Driven before
-        // the virtio-mmio block below, which may `return` early on the ioapic2 layout.
+        // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {
-                let _ = ctx.vm.set_irq_line(TPM_TIS_GSI, false);
+                self.inject_irq(TPM_TIS_GSI, false, ctx);
             } else if t.irq_pending {
-                let _ = ctx.vm.set_irq_line(TPM_TIS_GSI, true);
+                self.inject_irq(TPM_TIS_GSI, true, ctx);
             }
         }
         // Service a pending hotplug request (the daemon can't touch `&mut MicroVm`; the run loop can).
@@ -1333,66 +1372,23 @@ impl Devices {
             // irqchip has no route for those. The latch avoids re-injecting while the level is high.
             let kbd_gsi = ctx.virtio_irq_base + 3;
             let tab_gsi = ctx.virtio_irq_base + 4;
+            let kbd_deassert = self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false);
+            let tab_deassert = self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false);
+            if let Some(k) = self.input_kbd.as_mut() {
+                k.deassert = false;
+            }
+            if let Some(t) = self.input_tab.as_mut() {
+                t.deassert = false;
+            }
             if kbd_irq {
-                if kbd_gsi >= 24 {
-                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(kbd_gsi, true) {
-                        let msi = kvm_bindings::kvm_msi {
-                            address_lo: (addr & 0xffff_ffff) as u32,
-                            address_hi: (addr >> 32) as u32,
-                            data,
-                            flags: 0,
-                            devid: 0,
-                            pad: [0; 12],
-                        };
-                        if ctx.vm.signal_msi(msi).is_ok() {
-                            self.virtio_msi_latch[3] = true;
-                        }
-                    }
-                } else {
-                    let _ = ctx.vm.set_irq_line(kbd_gsi, true);
-                }
+                self.inject_irq(kbd_gsi, true, ctx);
+            } else if kbd_deassert {
+                self.inject_irq(kbd_gsi, false, ctx);
             }
             if tab_irq {
-                if tab_gsi >= 24 {
-                    if let Some((addr, data)) = self.ioapic2.msi_for_gsi(tab_gsi, true) {
-                        let msi = kvm_bindings::kvm_msi {
-                            address_lo: (addr & 0xffff_ffff) as u32,
-                            address_hi: (addr >> 32) as u32,
-                            data,
-                            flags: 0,
-                            devid: 0,
-                            pad: [0; 12],
-                        };
-                        if ctx.vm.signal_msi(msi).is_ok() {
-                            self.virtio_msi_latch[4] = true;
-                        }
-                    }
-                } else {
-                    let _ = ctx.vm.set_irq_line(tab_gsi, true);
-                }
-            }
-            if self.input_kbd.as_ref().map(|k| k.deassert).unwrap_or(false) {
-                if kbd_gsi >= 24 {
-                    self.virtio_msi_latch[3] = false;
-                } else {
-                    let _ = ctx.vm.set_irq_line(kbd_gsi, false);
-                }
-                if let Some(k) = self.input_kbd.as_mut() {
-                    k.deassert = false;
-                }
-            }
-            if self.input_tab.as_ref().map(|t| t.deassert).unwrap_or(false) {
-                if tab_gsi >= 24 {
-                    self.virtio_msi_latch[4] = false;
-                } else {
-                    let _ = ctx.vm.set_irq_line(tab_gsi, false);
-                }
-                if let Some(t) = self.input_tab.as_mut() {
-                    t.deassert = false;
-                }
-                if let Some(t) = self.input_tab.as_mut() {
-                    t.deassert = false;
-                }
+                self.inject_irq(tab_gsi, true, ctx);
+            } else if tab_deassert {
+                self.inject_irq(tab_gsi, false, ctx);
             }
         }
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
@@ -1409,281 +1405,84 @@ impl Devices {
                 .load(std::sync::atomic::Ordering::SeqCst);
             let had = SER_IRQ.swap(want, std::sync::atomic::Ordering::SeqCst);
             if want != had {
-                if ctx.split_irqchip {
-                    // No in-kernel IOAPIC0 under split, so KVM_IRQ_LINE(4) is a no-op. Route the serial
-                    // IRQ through the guest-programmed userspace IOAPIC0 RTE + KVM_SIGNAL_MSI (edge on
-                    // assert). Without this, userspace console I/O (systemd/agetty) blocks — the kernel
-                    // console is polled and kept working, but userspace tty I/O needs IRQ4.
-                    if want {
-                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(4, true) {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: (addr & 0xffff_ffff) as u32,
-                                address_hi: (addr >> 32) as u32,
-                                data,
-                                flags: 0,
-                                devid: 0,
-                                pad: [0; 12],
-                            };
-                            let _ = ctx.vm.signal_msi(msi);
-                        }
-                    }
-                } else {
-                    let _ = ctx.vm.set_irq_line(4, want);
-                }
+                // Route the serial IRQ through the unified delivery primitive: split -> userspace
+                // IOAPIC0 MSI (no in-kernel IOAPIC0), kernel -> KVM_IRQ_LINE.
+                self.inject_irq(4, want, ctx);
             }
         }
 
         // (The userspace i8254 PIT / i8259 PIC tick is serviced in the run loop, not here, so it can
         // inject a real IRQ0 via signal_msi and wake an idle vCPU — see the PIT block before vcpu.run().)
 
-        // microvm + ioapic2 (ACPI-on): virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel
-        // irqchip can't route those, so translate the device's level assert into an MSI via the
-        // guest-programmed IOAPIC2 RTE and inject with KVM_SIGNAL_MSI.
-        if ctx.virtio_irq_base >= 24 {
-            // Enter whenever ANY virtio-mmio device is present — NOT only when blk is. A diskless boot
-            // (initrd-only, or a net-only guest) still has virtio-net/virtio-gpu IRQs to deliver, and
-            // gating this on blk made net RX unreachable on the ioapic2 layout.
-            if self.blk.is_some()
-                || self.net.is_some()
-                || self.gpu.is_some()
-                || self.balloon.is_some()
-                || self.hot_blk.is_some()
-            {
-                let balloon_gsi = ctx.virtio_irq_base + 5;
-                let hot_gsi = ctx.virtio_irq_base + 6;
-                let devs: [(usize, u32, bool, bool); 5] = [
-                    (
-                        0,
-                        VIRTIO_GSI,
-                        self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false),
-                    ),
-                    (
-                        1,
-                        VIRTIO_NET_GSI,
-                        self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
-                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false),
-                    ),
-                    (
-                        2,
-                        VIRTIO_GPU_GSI,
-                        self.gpu
-                            .as_ref()
-                            .map(|g| g.core.irq_pending)
-                            .unwrap_or(false),
-                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false),
-                    ),
-                    (
-                        3,
-                        balloon_gsi,
-                        self.balloon
-                            .as_ref()
-                            .map(|b| b.irq_pending)
-                            .unwrap_or(false),
-                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false),
-                    ),
-                    (
-                        4,
-                        hot_gsi,
-                        self.hot_blk
-                            .as_ref()
-                            .map(|b| b.irq_pending)
-                            .unwrap_or(false),
-                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false),
-                    ),
-                ];
-                if let Some(b) = self.blk.as_mut() {
-                    std::mem::take(&mut b.deassert);
-                }
-                if let Some(n) = self.net.as_mut() {
-                    std::mem::take(&mut n.deassert);
-                }
-                if let Some(g) = self.gpu.as_mut() {
-                    std::mem::take(&mut g.core.deassert);
-                }
-                if let Some(b) = self.balloon.as_mut() {
-                    std::mem::take(&mut b.deassert);
-                }
-                if let Some(b) = self.hot_blk.as_mut() {
-                    std::mem::take(&mut b.deassert);
-                }
-                for (i, gsi, pending, deassert) in devs {
+        // = VIRTIO-mmio IRQ DELIVERY (ONE path for all three layouts) ===================
+        // Every virtio-mmio device signals its completion through the single `inject_irq` primitive,
+        // which picks the transport (IOAPIC2 MSI for GSI>=24, IOAPIC0 MSI under split, else
+        // KVM_IRQ_LINE) and edge-latches MSI lines. The old code had a separate hand-written block for
+        // each layout, which is exactly how a completion path went missing under split before.
+        let base = ctx.virtio_irq_base;
+        {
+            // (blk_gsi, net_gsi, gpu_gsi, balloon_gsi, hot_gsi) -> (present, pending, deassert)
+            let blk = self.blk.as_mut().map(|b| {
+                let p = b.irq_pending;
+                let d = std::mem::take(&mut b.deassert);
+                (p, d)
+            });
+            let net = self.net.as_mut().map(|n| {
+                let p = n.irq_pending;
+                let d = std::mem::take(&mut n.deassert);
+                (p, d)
+            });
+            let gpu = self.gpu.as_mut().map(|g| {
+                let p = g.core.irq_pending;
+                let d = std::mem::take(&mut g.core.deassert);
+                (p, d)
+            });
+            let bal = self.balloon.as_mut().map(|b| {
+                let p = b.irq_pending;
+                let d = std::mem::take(&mut b.deassert);
+                (p, d)
+            });
+            let hot = self.hot_blk.as_mut().map(|b| {
+                let p = b.irq_pending;
+                let d = std::mem::take(&mut b.deassert);
+                (p, d)
+            });
+            let devs: [(u32, Option<(bool, bool)>); 5] = [
+                (base, blk),
+                (base + 1, net),
+                (base + 2, gpu),
+                (base + 5, bal),
+                (base + 6, hot),
+            ];
+            for (gsi, sig) in devs {
+                if let Some((pending, deassert)) = sig {
                     if deassert {
-                        self.virtio_msi_latch[i] = false;
-                    }
-                    if pending && !deassert && !self.virtio_msi_latch[i] {
-                        if let Some((addr, data)) = self.ioapic2.msi_for_gsi(gsi, true) {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: (addr & 0xffff_ffff) as u32,
-                                address_hi: (addr >> 32) as u32,
-                                data,
-                                flags: 0,
-                                devid: 0,
-                                pad: [0; 12],
-                            };
-                            let _ = ctx.vm.signal_msi(msi);
-                            self.virtio_msi_latch[i] = true;
-                        }
+                        self.inject_irq(gsi, false, ctx);
+                    } else if pending {
+                        self.inject_irq(gsi, true, ctx);
                     }
                 }
-                return;
-            }
-        } else if ctx.split_irqchip {
-            // SPLIT-IRQCHIP + virtio on GSI 5..7: there is NO in-kernel IOAPIC0, so neither the irqfd
-            // nor KVM_IRQ_LINE reaches the guest (the completion is silently dropped — the guest then
-            // hangs on its first virtio-blk read, right after "clk:", waiting to mount root). Deliver
-            // the completion through the USERSPACE IOAPIC0 the guest programs: read its RTE for this GSI
-            // and KVM_SIGNAL_MSI the vector. Edge-latched so a level assert injects once per completion.
-            if self.blk.is_some()
-                || self.net.is_some()
-                || self.gpu.is_some()
-                || self.balloon.is_some()
-                || self.hot_blk.is_some()
-            {
-                let base = ctx.virtio_irq_base;
-                let devs: [(usize, u32, bool, bool); 5] = [
-                    (
-                        0,
-                        base,
-                        self.blk.as_ref().map(|b| b.irq_pending).unwrap_or(false),
-                        self.blk.as_ref().map(|b| b.deassert).unwrap_or(false),
-                    ),
-                    (
-                        1,
-                        base + 1,
-                        self.net.as_ref().map(|n| n.irq_pending).unwrap_or(false),
-                        self.net.as_ref().map(|n| n.deassert).unwrap_or(false),
-                    ),
-                    (
-                        2,
-                        base + 2,
-                        self.gpu
-                            .as_ref()
-                            .map(|g| g.core.irq_pending)
-                            .unwrap_or(false),
-                        self.gpu.as_ref().map(|g| g.core.deassert).unwrap_or(false),
-                    ),
-                    (
-                        3,
-                        base + 5,
-                        self.balloon
-                            .as_ref()
-                            .map(|b| b.irq_pending)
-                            .unwrap_or(false),
-                        self.balloon.as_ref().map(|b| b.deassert).unwrap_or(false),
-                    ),
-                    (
-                        4,
-                        base + 6,
-                        self.hot_blk
-                            .as_ref()
-                            .map(|b| b.irq_pending)
-                            .unwrap_or(false),
-                        self.hot_blk.as_ref().map(|b| b.deassert).unwrap_or(false),
-                    ),
-                ];
-                if let Some(b) = self.blk.as_mut() {
-                    std::mem::take(&mut b.deassert);
-                }
-                if let Some(n) = self.net.as_mut() {
-                    std::mem::take(&mut n.deassert);
-                }
-                if let Some(g) = self.gpu.as_mut() {
-                    std::mem::take(&mut g.core.deassert);
-                }
-                if let Some(b) = self.balloon.as_mut() {
-                    std::mem::take(&mut b.deassert);
-                }
-                if let Some(b) = self.hot_blk.as_mut() {
-                    std::mem::take(&mut b.deassert);
-                }
-                for (i, gsi, pending, deassert) in devs {
-                    if deassert {
-                        self.virtio_msi_latch[i] = false;
-                    }
-                    if pending && !deassert && !self.virtio_msi_latch[i] {
-                        if let Some((addr, data)) = self.ioapic0.msi_for_gsi(gsi, true) {
-                            let msi = kvm_bindings::kvm_msi {
-                                address_lo: (addr & 0xffff_ffff) as u32,
-                                address_hi: (addr >> 32) as u32,
-                                data,
-                                flags: 0,
-                                devid: 0,
-                                pad: [0; 12],
-                            };
-                            let _ = ctx.vm.signal_msi(msi);
-                            self.virtio_msi_latch[i] = true;
-                        }
-                    }
-                }
-                return;
-            }
-        } else {
-            // virtio on GSI 5..7 (in-kernel IOAPIC0): drive the level lines via KVM_IRQ_LINE as a
-            // belt-and-suspenders alongside the irqfd completion signals (both target the same GSI; the
-            // kernel coalesces). balloon/hotplug have no irqfd and rely on this path alone.
-            if let Some(b) = self.blk.as_mut() {
-                if std::mem::take(&mut b.deassert) {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base, false);
-                } else if b.irq_pending {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base, true);
-                }
-            }
-            if let Some(net) = self.net.as_mut() {
-                if std::mem::take(&mut net.deassert) {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 1, false);
-                } else if net.irq_pending {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 1, true);
-                }
-            }
-            if let Some(gpu) = self.gpu.as_mut() {
-                if std::mem::take(&mut gpu.core.deassert) {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 2, false);
-                } else if gpu.core.irq_pending {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 2, true);
-                }
-            }
-            if let Some(balloon) = self.balloon.as_mut() {
-                if std::mem::take(&mut balloon.deassert) {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 5, false);
-                } else if balloon.irq_pending {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 5, true);
-                }
-            }
-            if let Some(h) = self.hot_blk.as_mut() {
-                if std::mem::take(&mut h.deassert) {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 6, false);
-                } else if h.irq_pending {
-                    let _ = ctx.vm.set_irq_line(ctx.virtio_irq_base + 6, true);
-                }
-            }
-            if self.blk.is_some() {
-                return;
             }
         }
-        if let Some(net) = self.net.as_mut() {
-            if std::mem::take(&mut net.deassert) {
-                let _ = ctx.vm.set_irq_line(VIRTIO_NET_GSI, false);
-            } else if net.irq_pending {
-                let _ = ctx.vm.set_irq_line(VIRTIO_NET_GSI, true);
-            }
-        }
-        if let Some(gpu) = self.gpu.as_mut() {
-            if std::mem::take(&mut gpu.core.deassert) {
-                let _ = ctx.vm.set_irq_line(VIRTIO_GPU_GSI, false);
-            } else if gpu.core.irq_pending {
-                let _ = ctx.vm.set_irq_line(VIRTIO_GPU_GSI, true);
-            }
-        }
-        if let Some(br) = self.pci.as_mut() {
-            for slot in br.slots.iter_mut() {
-                let (assert, deassert) = slot.dev_obj.irq_actions();
-                let gsi = slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI);
-                if deassert {
-                    let _ = ctx.vm.set_irq_line(gsi, false);
-                } else if assert {
-                    let _ = ctx.vm.set_irq_line(gsi, true);
-                }
+
+        let pci_irqs: Vec<(u32, bool, bool)> = self
+            .pci
+            .as_mut()
+            .map(|br| {
+                br.slots
+                    .iter_mut()
+                    .map(|slot| {
+                        let (assert, deassert) = slot.dev_obj.irq_actions();
+                        (slot.dev_obj.gsi().unwrap_or(PCI_BLK_GSI), assert, deassert)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (gsi, assert, deassert) in pci_irqs {
+            if deassert {
+                self.inject_irq(gsi, false, ctx);
+            } else if assert {
+                self.inject_irq(gsi, true, ctx);
             }
         }
     }
@@ -2749,7 +2548,7 @@ impl MicroVm {
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
-                virtio_msi_latch: [false; 7],
+                virtio_msi_latch: [false; 48],
                 serial: serial,
                 blk: blk,
                 net: net,
@@ -3017,7 +2816,7 @@ impl MicroVm {
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
-                virtio_msi_latch: [false; 7],
+                virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
                 net_irqfd: None,
@@ -3244,7 +3043,7 @@ impl MicroVm {
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
-                virtio_msi_latch: [false; 7],
+                virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
                 net_irqfd: None,
@@ -4729,6 +4528,21 @@ impl MicroVm {
 
 /// Throttled warning for an I/O port we do not model. Keeps each distinct (dir, port) to a handful
 /// of log lines so a real model gap is visible without flooding the console.
+/// Inject one MSI (an (address, data) pair from a guest-programmed IOAPIC RTE) via KVM_SIGNAL_MSI.
+/// The single MSI-injection point for the whole VMM, so the `kvm_msi` struct is built in exactly one
+/// place instead of at every device site.
+fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm_ioctls::Error> {
+    let msi = kvm_bindings::kvm_msi {
+        address_lo: (addr & 0xffff_ffff) as u32,
+        address_hi: (addr >> 32) as u32,
+        data,
+        flags: 0,
+        devid: 0,
+        pad: [0; 12],
+    };
+    vm.signal_msi(msi).map(|_| ())
+}
+
 fn warn_unmodeled_io(dir: &str, port: u16) {
     use std::collections::HashSet;
     use std::sync::Mutex;
