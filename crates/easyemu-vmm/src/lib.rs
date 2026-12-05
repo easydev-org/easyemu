@@ -3095,9 +3095,10 @@ impl MicroVm {
                             // is parked and we never learn the vector. This kick is the equivalent of
                             // qemu's host-loop wakeup; the real interrupt is the SIGNAL_MSI below.
                             let bt = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                            // SAFETY: bt came from BSP_TID (a pthread_self); pthread_kill only signals it.
                             if bt != 0 { unsafe { libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1); } }
                             let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
-                            if vec < 0x20 || vec > 0xff { continue; }
+                            if vec < 0x20 { continue; }
                             // struct kvm_msi { __u32 address_lo, address_hi, data, flags, devid; __u8 pad[12]; }
                             // = 4*5 + 12 = 32 bytes.
                             #[repr(C)]
