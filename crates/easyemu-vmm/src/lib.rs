@@ -3025,24 +3025,12 @@ impl MicroVm {
             // SAFETY: pthread_self() takes no arguments and cannot fail.
             let bsp_tid = unsafe { libc::pthread_self() } as u64;
             BSP_TID.store(bsp_tid, std::sync::atomic::Ordering::Relaxed);
-            // BSP HEARTBEAT: with an in-kernel irqchip, a vCPU HLT-ed inside KVM_RUN is normally woken by
-            // a host timer/IPI. On some hosts (observed under nested KVM) that wake is not delivered, so a
-            // pending guest timer/interrupt that should fire is never noticed until something forces the
-            // vCPU back into KVM_RUN. A tiny periodic kick (default 2ms) re-enters KVM_RUN so the guest
-            // services due events. Cost is ~500 SIGUSR1/s to one thread (negligible); it is the pragmatic
-            // equivalent of "halt polling" and makes 2-vCPU deterministic. Override with EASYEMU_BSP_TICK
-            // (microseconds; 0 disables).
-            {
-                let us: u64 = std::env::var("EASYEMU_BSP_TICK").ok().and_then(|v| v.parse().ok()).unwrap_or(2000);
-                if us > 0 {
-                    let t = bsp_tid;
-                    std::thread::spawn(move || loop {
-                        std::thread::sleep(std::time::Duration::from_micros(us));
-                        // SAFETY: t is the BSP's pthread_t; pthread_kill only signals that thread.
-                        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
-                    });
-                }
-            }
+            // NOTE: there is deliberately NO periodic heartbeat/kick of the BSP. Cloud Hypervisor and
+            // qemu leave each vCPU blocked in vcpu.run() and wake it only on real events (an interrupt
+            // becoming injectable, an exit/reset/debug eventfd, or a pause/kick). A blind periodic
+            // kick burns CPU and is not what the reference VMMs do; the split-irqchip interrupt
+            // routing (virtio + serial via the userspace IOAPIC0) is what actually keeps the guest
+            // moving. If a host-specific HLT-wake bug ever needs a workaround, it is opt-in only.
             // EVENT-DRIVEN WAKE: create the eventfd, publish it, and run ONE epoll thread that blocks on
             // it. Any producer (VNC input, tap RX, serial RX) calls notify_wake(); this thread wakes,
             // immediately kicks the BSP out of KVM_RUN, and the run loop drains the queues. No 5ms poll.
