@@ -1036,3 +1036,25 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
   不能静默丢弃，让 easyemu 的默认与 easyvm 传的 qemu 语义一致。
 - 待办：按上面 (a)-(d) + daemon 修复重写 split，设默认，删心跳，用全新镜像在 runner 上验证 ≥ qemu-split 的
   稳定性（目标 8/8+）。
+
+### ★ split-irqchip 跑通到 login（2026-12，裸金属 KVM 实测）
+
+**根因（真 bug，非宿主）**：split-irqchip 下 KVM **没有内核 IOAPIC0**，GSI<24 的中断只能由用户态 IOAPIC0
+处理。我们此前对 **virtio 完成（GSI5-7）**和 **COM1 串口（GSI4）**仍用 `KVM irqfd` / `KVM_IRQ_LINE`——在 split
+下这两条都是**空操作**，中断到不了 guest：
+- virtio-blk 完成丢失 → guest 卡在 `clk:` 后第一次读盘（挂载根文件系统），根本无法继续。
+- 串口 IRQ 丢失 → 内核(boot)控制台是轮询的正常输出，但**用户态** tty/console I/O(systemd/agetty)阻塞。
+
+之前"宿主缺陷/嵌套 KVM"的判断是错的：qemu/CH 用 split 一直正常。真正的差异是我们 split 下 GSI<24 的中断
+没走用户态 IOAPIC0。
+
+**修法**（与 qemu/CH 一致）：split 下把 virtio-mmio 完成和串口 IRQ 改为走**客机编程的用户态 IOAPIC0 RTE →
+`KVM_SIGNAL_MSI`**（与 GSI≥24 的 ioapic2 同一机制）；virtio 完成在 **QUEUE_NOTIFY 退出点立即投递**（vCPU 可能
+阻塞在 KVM_RUN，等不到 drive_irq_lines）。
+
+**实测（kvmdev pod，裸金属真 KVM，128 核）**：`easyemu run` split 配置 **10/10 到 `easyvm-debian login:`**；
+full 6/6。147 测试、clippy 干净。
+
+**环境**：本机 k8s 节点有 `/dev/kvm`（vmx，裸金属），起了 privileged `kvmdev` pod（/dev/kvm + 完整 tracefs +
+rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wait_lapic_expire/kvm_vcpu_wakeup 等），
+不必再依赖 GitHub runner/relay。
