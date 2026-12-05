@@ -881,3 +881,11 @@ guest 垃圾数据，是早期偶发卡死的来源之一），改为重踢 BSP 
 跨核 30s 超时。下一步：定位该早期竞态（疑似 AP 运行过早 / 唤醒顺序），使其确定化。
 
 **当前状态：1 vCPU 3/3 到 login；2 vCPU 到 login（约 3/4 确定，info 级 5/5）；剩早期启动偶发竞态。**
+
+**早期竞态的进一步定位（复验）：** 卡住时内核打印 `clocksource: Watchdog remote CPU 1 read timed out`
+（clocksource watchdog 向 CPU1=AP 发跨核读 IPI 超时）——即 **AP 不响应 IPI**。抓 AP 状态：`rip` 固定、
+`IF=0`、`mp=RUNNABLE`、`tscdl=0`（未装载），即 **AP 在 guest 内核里 IF=0 忙等/自旋，不再取中断**。
+排除项：AP 的 IO 转发并**未**超时（forward-timeouts=0），`EASYEMU_AP_NOFWD`（关转发）直接 0/8 到 login
+（转发是必需的）；`cpuidle.off`/`nmi_watchdog=1` 不改善。表现为**时序敏感**（`RUST_LOG=info` 每轮多干活
+即极少复现）。已加的两处缓解保留：AP 等 BSP 先进入 guest 的屏障；forward 不再短超时返回陈旧数据。
+真正确定化需定位 AP 为何在早期 IF=0 自旋（guest 侧 vs LAPIC 投递），留作后续（需可靠符号化或换裸机）。
