@@ -1125,3 +1125,25 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
 
 （附：本轮还验证了给 split 加 8254 tick 会**回归 FreeBSD**（boot 无输出），已完整回退；当前 HEAD 干净，
 147 测试通过，4/5 guest split 正常。）
+
+## NetBSD 最终定位（本轮：完整抽取 + makefs + IOAPIC level storm）
+
+本轮按 review 逐条做完，**把 NetBSD 的所有镜像/dev 障碍清除后**，定位到真正的单一剩余阻塞：
+
+1. **/dev 完整填好**：之前 makefs 镜像坏是因为我的 UFS2 抽取器**漏了所有符号链接**（/lib 里 `libc.so.12 -> libc.so.12.224`
+   等 816 个 symlink 全丢）→ 动态二进制无法加载 → `init died exit 1` + mutex panic。修正抽取器（fast-symlink
+   从 di_db 内联读、parent 目录先建）后：**816 symlinks, 0 skip**，makefs 镜像正常启动、无 exit-1/panic。
+2. **/dev/console / tty00 / ttys 各种组合都试过**：console=c0,0 / c8,0 / symlink->tty00；ttys console/constty/tty00
+   全 on。系统都能挂 ffs、跑 init、读大量文件（BLK REQ 1300+）。
+3. **决定性 RIP**：makefs 完整镜像与 pristine 原盘**停在同一个点**，RIP 都在
+   `Xhandle_ioapic_level1`（NetBSD 内核的 IOAPIC 电平触发中断处理桩），`TX 0x3f8` 恒为 192（仅内核输出），
+   用户态一个字节都没写出去。即：**guest 卡在一个电平触发的 IOAPIC 中断风暴里**（进入→mask RTE→处理→EOI→
+   unmask→电平仍高→立刻再次进入），CPU 全耗在中断处理，无法推进到 getty/login。
+   - 注意：`INJECT_IRQ` 调试显示**我们的 inject_irq 在这期间一次都没被调用** —— 风暴来自 guest 对我们
+     userspace IOAPIC0 电平语义的反复重入（unmask 后即时重触发），不是我们主动灌中断。
+4. 结论：剩余阻塞是**我们 userspace IOAPIC0 的电平中断语义不完整**（EOI/remote-IRR/电平撤销 未正确建模，
+   使 guest 的 `Xhandle_ioapic_level1` mask-unmask 循环永不结束）。这是 VMM 侧的 IOAPIC 建模缺陷，且是
+   NetBSD（唯一用 legacy 电平 IOAPIC 中断做时钟/串口的 guest）独占命中——Linux/FreeBSD 走 LAPIC/MSI 不受影响。
+
+**已排除**：/dev 缺失、makefs 抽取、console 节点、ttys 配置、PIT tick（加了反而破坏 FreeBSD，已回退）。
+**剩余单一修复点**：完善 userspace IOAPIC0 的电平中断（mask/unmask/EOI/remote-IRR）语义。
