@@ -55,6 +55,9 @@ struct PitChan {
     /// Accumulator to convert guest-facing 2-byte I/O into a full count write.
     write_state: u8,
     write_low: u8,
+    /// OneShot/Count: set when it has fired, so it doesn't re-fire every advance (a real 8254
+    /// one-shot stays low after the count expires until reprogrammed).
+    fired: bool,
 }
 
 impl Default for PitChan {
@@ -67,6 +70,7 @@ impl Default for PitChan {
             read_low: 0,
             write_state: 0,
             write_low: 0,
+            fired: false,
         }
     }
 }
@@ -76,6 +80,9 @@ pub struct PitPic {
     /// Pending time in PIT input cycles accumulated since the last `tick()`.
     acc: u64,
     ch0_out: bool,
+    /// Free-running counter for unprogrammed channels (so a guest delay() that reads the counter
+    /// sees it change even when no divisor was programmed).
+    free_run: u16,
 
     // i8259 state (master index 0, slave index 1).
     pic: [Pic8259; 2],
@@ -108,6 +115,7 @@ impl PitPic {
             chan: [PitChan::default(); 3],
             acc: 0,
             ch0_out: false,
+            free_run: 0,
             pic: [Pic8259::default(); 2],
             eoi_needs_slave: false,
             last_vector: None,
@@ -164,12 +172,14 @@ impl PitPic {
                             }
                         }
                         PitMode::OneShot => {
-                            if ch == 0 {
+                            if ch == 0 && !c.fired {
+                                c.fired = true;
                                 irq0 = true;
                             }
                         }
                         PitMode::Count => {
-                            if ch == 0 {
+                            if ch == 0 && !c.fired {
+                                c.fired = true;
                                 irq0 = true;
                             }
                         }
@@ -299,6 +309,7 @@ impl PitPic {
                     let v = (val as u16) << 8 | c.write_low as u16;
                     c.reload = v;
                     c.count = if v == 0 { 65536 } else { v as u64 };
+                    c.fired = false;
                     c.write_state = 0;
                 }
             }
@@ -325,6 +336,7 @@ impl PitPic {
                 };
                 let c = &mut self.chan[ch];
                 c.mode = mode;
+                c.fired = false;
                 match access {
                     1 => {
                         c.write_state = 0;
@@ -403,7 +415,12 @@ impl PitPic {
                     c.read_state = 0;
                 }
                 let v = if c.reload == 0 {
-                    0
+                    // Unprogrammed channel still has a free-running counter in real hardware;
+                    // NetBSD's delay() reads ch0 to measure elapsed time and spins forever if it
+                    // never changes. Derive a live value from a monotonic counter so successive
+                    // reads differ.
+                    self.free_run = self.free_run.wrapping_add(1);
+                    self.free_run
                 } else {
                     (c.count.max(1) - 1) as u16
                 };

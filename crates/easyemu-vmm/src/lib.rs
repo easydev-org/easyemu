@@ -1329,6 +1329,23 @@ impl Devices {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self, ctx: &DevCtx) {
+        // Advance the userspace i8254 PIT by the wall-clock elapsed since the last call, so its
+        // counters actually decrement and IRQ0 fires. NetBSD's `delay()` polls the PIT counter; if
+        // the counter never decreases (because we never advanced it), delay() spins forever writing
+        // to the PIT control port (0x43) — the observed NetBSD freeze. Linux/FreeBSD use TSC/LAPIC
+        // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
+        // model is the only source of IRQ0.
+        {
+            let now = std::time::Instant::now();
+            let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
+            self.split_last_tick = now;
+            if ns > 0 && self.pit_pic.advance(ns) {
+                // IRQ0 fired: deliver via the guest's timer GSI. Under split the guest routes IRQ0
+                // to GSI2 (IOAPIC0 RTE2); inject one edge (assert+deassert) so it doesn't storm.
+                self.inject_irq(2, true, ctx);
+                self.inject_irq(2, false, ctx);
+            }
+        }
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {

@@ -1166,3 +1166,25 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
   写 com 正常，userspace 走 /dev/console→com tty 不输出），与本 VMM 的 virtio/中断模型无关（同模型下 Linux/FreeBSD
   split 均到 login）。尝试过：完整 /dev、console=c0,0/c8,0/symlink→tty00、ttys 全 on、单用户 -s、rirr —— 均无法让
   userspace 写出首字节。这是 guest 内核 com-tty console 侧的缺陷，需要该镜像/内核修复或改用带可用串口 getty 的镜像。
+
+## ★ 全 5 guest split 模式成功（含 NetBSD 到 login）— 本轮定位并修复 8254 PIT delay 死循环
+
+**根因（决定性 RIP+端口追踪）**：NetBSD 内核 `delay()` 通过**读取 8254 PIT 通道 0 计数器（端口 0x40）**
+做忙等计时。我们的 `PitPic::read(0x40)` 在通道**未编程**时恒返回 0（`reload==0 => 0`），且 `advance()` 从不在
+run loop 里被调用 —— 于是计数器永不变化，NetBSD `delay()` 永远读不到进度，卡在 0x40 轮询（实测 7220 次）
+/ `Xhandle_ioapic_level1`。Linux/FreeBSD 用 TSC/LAPIC 计时，不受影响，所以只有 NetBSD 卡。
+
+**修复**（`pit_pic.rs` + `lib.rs`）：
+1. `drive_irq_lines()` 每轮用 wall-clock 增量调用 `pit_pic.advance(ns)`，让计数器真正递减、IRQ0 正常触发。
+2. 未编程通道的 `read()` 返回**自由运行计数器**（`free_run` 自增），使连续两次读不同 —— delay() 得以完成。
+3. OneShot/Count 模式加 `fired` 标志，编程后只触发一次，避免每轮 advance 重复灌 IRQ0。
+
+**实测（裸金属 KVM，split）全集**：
+```
+1 linux:    PASS-LOGIN
+2 wasm3:    PASS-WASM3-OK
+3 unikraft: PASS-iwasm
+4 freebsd:  PASS-LOGIN
+5 netbsd:   PASS-LOGIN   (NetBSD/amd64 (easyvm-netbsd) (tty00) → login:)
+```
+147 单元测试通过、clippy 干净。
