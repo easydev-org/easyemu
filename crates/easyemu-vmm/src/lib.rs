@@ -497,20 +497,21 @@ if true {
     // default (default_kernel_irqchip_split=true), and in this pod it is what lets -smp 2 boot to login
     // (our in-kernel-irqchip path freezes at kernel_init_freeable). Selected by `machine.irqchip`.
     if use_split {
+        // ORDER MATTERS (Cloud Hypervisor create_hypervisor_vm does identity-map -> tss -> split in that
+        // order): set the identity-map and real-mode TSS addresses BEFORE enabling split-irqchip. With
+        // split-irqchip KVM keeps the realmode/BIOS INT emulation, which needs the TSS page; setting
+        // them after the split cap (as we did) could leave that path unconfigured. Same constants as
+        // qemu/CH (KVM_IDENTITY_MAP_START=0xfffbc000, KVM_TSS_START=0xfffbd000).
+        let identity: u64 = 0xfffbc000;
+        let tss: u64 = 0xfffbd000;
+        let _ = vm.set_identity_map_address(identity);
+        let _ = vm.set_tss_address(tss as usize);
         // Enable before any vCPU. args[0] = number of GSI lines routed to the userspace IOAPIC.
         let mut caps: kvm_bindings::kvm_enable_cap = Default::default();
         caps.cap = kvm_bindings::KVM_CAP_SPLIT_IRQCHIP;
         caps.args[0] = 24;
         vm.enable_cap(&caps).map_err(|e| VmmError::Kvm(format!("SPLIT_IRQCHIP: {e}")))?;
         tracing::info!("KVM_CAP_SPLIT_IRQCHIP enabled (userspace IOAPIC, 24 lines)");
-        // qemu ALWAYS sets the identity-map address and real-mode TSS address on the VM (strace-confirmed;
-        // it does this for both full and split). With split-irqchip KVM still needs the TSS page for the
-        // in-kernel realmode/BIOS INT emulation and the identity-map page for SMIs; qemu uses the same
-        // constants. Skipping them can leave the kernel's real-mode interrupt path unconfigured.
-        let identity: u64 = 0xfffbc000; // qemu KVM_IDENTITY_MAP_ADDRESS / TSEG area
-        let tss: u64 = 0xfffbd000;      // qemu KVM_TSS_ADDRESS (Firecracker uses the same)
-        let _ = vm.set_identity_map_address(identity);
-        let _ = vm.set_tss_address(tss as usize);
     } else {
         vm.create_irq_chip().map_err(|e| VmmError::Kvm(e.to_string()))?;
     }
