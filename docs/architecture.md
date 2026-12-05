@@ -916,3 +916,23 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 **正确修法**：把设备改为 `Arc<Mutex<...>>`（或统一的 `Arc<Bus>`），让**每个 vCPU 线程自己服务自己的 MMIO/PIO exit**，设备自己触发 IRQ——即回到 FC/CH 的模型，取消 AP→BSP 转发与阻塞。这是把 SMP 确定化的唯一正确路径。当前提交（`b8021c3`/`6d3d1c4`）的转发+加固只是让 2-vCPU **多数情况下**能到 login 的过渡方案。
 
 **`nokaslr` 符号化的栈**（旧转发模型下）确实是 `BSP: tty_port_open→…→kvm_wait`、`AP: …→vm_interrupt`——但根因是**我们的 AP 阻塞式转发把 AP 拽出了 guest 执行**，而非 guest 或宿主的问题。
+
+
+### 继续：UART 本地共享(有效),virtio-blk 本地共享(无效,需异步后端)
+
+按 FC/CH 的模型"每个 vCPU 线程自己服务自己的 IO exit、设备 `Arc<Mutex>` 共享"逐步改造：
+
+- **UART（有效，已提交 `7dee23b`）**：串口寄存器无阻塞 I/O，AP 用 `Arc<Mutex<UART>>` 在自己线程
+  读写 COM1、不再往返 BSP。实测 2-vCPU 到 login 从 ~2-4/10 提到 **7/10**——直接打断了
+  "BSP 在 tty_port_open 持锁 / AP 的 uart 中断必须拿同一把锁"的死锁。
+- **`handle_exit` 抽取（重构，已提交 `446655f`）**：把 run 循环里 500 行的 `match VcpuExit` 抽成
+  `MicroVm::handle_exit(&mut self, ex) -> ExitAction`，作为"BSP 与 AP 各自服务 exit 对同一台机器"的
+  接缝；纯重构，1-vCPU 3/3 无回归。
+- **virtio-blk 本地共享（无效，已回退）**：把 blk 也 `Arc<Mutex>` 共享、让 AP 本地服务它的 MMIO 后，
+  2-vCPU **0/10**。原因：blk 的 `write`/`handle_chain` 在 vCPU 线程内**同步做真实的文件/磁盘 I/O**，
+  AP 会长时间离开 KVM_RUN（并和 BSP 争同一设备/后端），比转发更糟。**结论：blk/net 这类带阻塞 I/O 的
+  设备，要像 Firecracker 那样做异步后端**（vCPU 线程只投递请求就返回，后端线程完成 I/O 后用 eventfd
+  注入中断），**不能**把阻塞 I/O 直接搬进 vCPU 线程。
+
+**当前状态**：1 vCPU 稳定到 login；2 vCPU 到 login ~7/10（串口死锁已解，残留为 blk 转发/早期竞态）。
+下一步明确：给 virtio-blk 做异步 I/O 后端，之后 AP 才能安全地本地服务磁盘，把 2-vCPU 确定化。
