@@ -2585,8 +2585,9 @@ impl MicroVm {
             // the in-kernel LAPIC handles the real TSC-deadline. (If a guest chooses PIT/periodic instead,
             // it programs IOAPIC0 GSI2, which the userspace IOAPIC tick below services.)
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
+                let early = std::env::var("EASYEMU_PIT_EARLY").is_ok();
                 std::thread::spawn(move || {
-                    if !uefi_tick {
+                    if !uefi_tick && !early {
                         loop {
                             if let Ok(t) = std::fs::read_to_string(&cpath) {
                                 if t.contains("Coldplug") || t.contains("Reached target") { break; }
