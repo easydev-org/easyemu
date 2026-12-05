@@ -958,4 +958,3 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 **结论**：2-vCPU 现已稳定可用（到 login）。真·零拷贝/超低延迟仍需后续 io_uring 后端（Firecracker/CH/
 OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker 的“irqfd + 事件驱动”一致。
 
-<!-- dev-on-runner probe 1796447389 -->
