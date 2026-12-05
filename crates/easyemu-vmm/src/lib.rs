@@ -2701,6 +2701,13 @@ impl MicroVm {
                     tracing::warn!(ap, err = %e, "AP set_cpuid2 failed");
                     continue;
                 }
+                // TSC frequency parity (qemu does KVM_GET_TSC_KHZ then KVM_SET_TSC_KHZ on EVERY vCPU
+                // fd, not just the BSP). Without a matching TSC rate on the AP, its TSC-deadline timer
+                // is armed against the wrong frequency, never fires on time, and the AP stays HLT — so
+                // the BSP's cross-CPU call hangs and the guest freezes at "clk: Disabling unused clocks".
+                if let Ok(khz) = ap_vcpu.get_tsc_khz() {
+                    if khz > 0 { let _ = ap_vcpu.set_tsc_khz(khz); }
+                }
                 {
                     // SAFETY: `xsave` was just produced by get_xsave() for this same AP vcpu; set_xsave only reads it.
                     if let Ok(xsave) = ap_vcpu.get_xsave() { let _ = unsafe { ap_vcpu.set_xsave(&xsave) }; }
