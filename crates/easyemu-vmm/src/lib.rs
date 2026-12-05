@@ -3175,21 +3175,10 @@ impl MicroVm {
                 if stop { return Ok(()); }
             }
             self.drive_irq_lines();
-            // = publish the guest's LAPIC-timer vector for the host timer thread =====
-            // The host timer thread (spawned before the loop) injects this vector ~1kHz via KVM_SIGNAL_MSI
-            // to wake an idle vCPU — the split-mode timer source (the loop itself is parked in KVM_RUN
-            // when idle, so it cannot inject). Publish whatever the guest has programmed in LAPIC 0x320.
-            {
-                if let Ok(l) = vcpu.get_lapic() {
-                    let o = 0x320usize;
-                    let lvtt = u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]);
-                    let m = lvtt & 0x10000 != 0; // masked
-                    let vec = (lvtt & 0xff) as u8;
-                    if !m && vec >= 0x20 { BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed); }
-                }
-                let now = std::time::Instant::now();
-                self.split_last_tick = now; // keep field used
-            }
+            // (No per-iteration get_lapic here: KVM_GET_LAPIC can mutate LAPIC state, and reading it
+            // every loop iteration stole/clobbered the pending timer interrupt. The optional host
+            // timer thread is disabled by default; split relies on the in-kernel LAPIC timer.)
+            self.split_last_tick = std::time::Instant::now(); // keep field used
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
