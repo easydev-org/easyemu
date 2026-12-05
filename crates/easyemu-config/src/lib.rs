@@ -97,10 +97,12 @@ fn default_height() -> u32 {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Irqchip {
-    /// KVM's in-kernel PIC/IOAPIC/PIT (the default).
-    #[default]
+    /// KVM's in-kernel PIC/IOAPIC/PIT.
     Kernel,
-    /// KVM_CAP_SPLIT_IRQCHIP: in-kernel LAPIC, userspace PIC/IOAPIC/PIT (qemu's microvm default).
+    /// KVM_CAP_SPLIT_IRQCHIP: in-kernel LAPIC, userspace PIC/IOAPIC/PIT. This is qemu's `-M microvm`
+    /// default (`default_kernel_irqchip_split=true`) and Cloud Hypervisor's only mode, so easyemu
+    /// defaults to it to match the reference behaviour for microvm guests.
+    #[default]
     Split,
 }
 
