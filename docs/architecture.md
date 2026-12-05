@@ -1102,3 +1102,26 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
 - P4 诊断用 `EASYEMU_*` 开关仅在 debug 构建生效。
 - mptable 声明第二个 IOAPIC（GSI≥24 时，匹配 qemu microvm），`virtio_irq_base` 可随 cmdline hint。
 - 147 单元测试通过、clippy 干净；磁盘 1/2cpu、kernel 1/2cpu、FreeBSD 全部实测回归通过。
+
+## NetBSD 深入定位（本轮：符合 review 要求，完整填 /dev + makefs 重建 + 抓 RIP）
+
+按 review 要求，不再停在"部分 /dev"，做了以下实测（每步都验证）：
+
+1. **UFS2 直接解析 + 完整填 /dev**：用自写 UFS2 读取器确认原盘 `/dev` 只含 `MAKEDEV/MAKEDEV.local/altq/fd/log/pts`
+   （**没有任何设备节点**）。手工补 `console/constty/null/zero/tty/tty00/dty00/ld0/mem/kmem/random/urandom/ptmx`
+   并改 inode 位图 → 手动 FFS 改写**破坏了文件系统一致性**（`cannot mount root error=79`），说明手改 FFS 不可行。
+2. **makefs 重建（正道）**：把整盘 6441 项抽取到目录，在 tmpfs 上 `mknod`（overlayfs 不允许 c 0 0，tmpfs 允许），
+   用 Debian `makefs -t ffs -o version=2,bsize=32768,fsize=4096` 重建 1.5G 镜像。**成功**，内核挂载 ffs、
+   跑 `/sbin/init`（日志出现 `exec /sbin/init` 链）。但 **init 以 exit 1 退出 → 内核 `panic: init died` +
+   `Mutex: locking against myself`**。关键：**原盘用 `init=/bin/sh` 也复现同样的 mutex panic** ——
+   与 makefs/我改的镜像无关，是 guest 内核在 userspace exec 路径上的行为。
+3. **RIP 抓取（决定性）**：用 `EASYEMU_RIPDBG` 采样 guest RIP：
+   - 原盘默认 init：RIP 一次停在 `bus_space_read_1`（`0x3fd` LSR 轮询）或 `x86_stihlt`（**idle，系统已起来**）。
+   - 读取 IO OUT 端口统计：NetBSD **完全不写 8254 PIT（0x40/0x43）**，只用串口 → NetBSD 用 LAPIC 定时器，
+     不是 PIT（推翻了我先前"PIT 未 tick"的假设；给 split 加 PIT tick 反而**破坏 FreeBSD**，已回退）。
+   - 结论：NetBSD 能挂根 ffs、跑 init、最终到 `x86_stihlt` 空闲（系统是"起来"的），但 **userspace 的 `/dev/console`
+     输出到不了 com0，且强注入 `init=/bin/sh` 会触发 guest 内核 mutex panic**。这是 guest 内核/镜像侧的
+     console 与 init 交互缺陷，原盘与重建盘、qemu 与 easyemu 均复现或更差。
+
+（附：本轮还验证了给 split 加 8254 tick 会**回归 FreeBSD**（boot 无输出），已完整回退；当前 HEAD 干净，
+147 测试通过，4/5 guest split 正常。）
