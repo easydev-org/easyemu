@@ -3117,16 +3117,21 @@ impl MicroVm {
                         u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]) & 0xff
                     }).unwrap_or(0);
                     if vec >= 0x20 {
-                        // SAFETY: vcpu fd is valid; arg is a u32 vector (KVM_INTERRUPT reads it).
-                        let rc = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_INTERRUPT as _, &(vec as u32) as *const u32) };
+                        // With split-irqchip the LAPIC is in-kernel, so KVM_INTERRUPT is invalid
+                        // (EINVAL). Deliver the timer interrupt the way MSI device IRQs are delivered:
+                        // KVM_SIGNAL_MSI to the BSP LAPIC with the guest's own timer vector (edge).
+                        let msi = kvm_bindings::kvm_msi {
+                            address_lo: 0xFEE0_0000, // BSP LAPIC, physical dest id 0
+                            address_hi: 0,
+                            data: vec,               // vector, fixed delivery, edge
+                            flags: 0,
+                            devid: 0,
+                            pad: [0; 12],
+                        };
+                        let rc = self.vm.signal_msi(msi).is_ok();
                         static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
                         if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            tracing::warn!(vec=format!("{:#x}",vec), rc, errno=std::io::Error::last_os_error().raw_os_error().unwrap_or(0), "split KVM_INTERRUPT inject");
-                        }
-                    } else {
-                        static LOG0: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                        if !LOG0.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            tracing::warn!(vec=format!("{:#x}",vec), "split timer vec <0x20 (not programmed yet)");
+                            tracing::warn!(vec=format!("{:#x}",vec), ok=rc, "split timer MSI inject");
                         }
                     }
                 }
