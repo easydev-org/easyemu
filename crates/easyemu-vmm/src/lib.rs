@@ -2428,6 +2428,36 @@ impl MicroVm {
         // for -cpu host, but be explicit so kvm-clock never silently disables.
         for e in entries.iter_mut() { if e.function == 1 && e.index == 0 { e.ecx |= 1 << 31; } }
         apply_cpu_model_n(entries, TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed), 0, self.vcpus as u32, tsc_khz.unwrap_or(0));
+        // = KVM PV TIMING INFO (CPUID 0x40000010): TSC + local-APIC bus frequency ==========
+        // MEASURED/参照 CH (arch/src/x86_64/mod.rs): the host's KVM supported-CPUID does NOT include
+        // 0x40000010; Cloud Hypervisor APPENDS it explicitly with EAX=tsc_khz, EBX=1000000 (KVM's
+        // hardcoded 1GHz APIC bus). A Linux KVM guest reads THIS leaf to learn the exact TSC rate
+        // instead of calibrating. WITHOUT it (and with no in-kernel PIT to calibrate against, i.e.
+        // split-irqchip) the guest derives the wrong TSC frequency, arms MSR_IA32_TSC_DEADLINE too late,
+        // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
+        // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
+        if let Some(khz) = tsc_khz {
+            if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(cpuid.as_slice().len() + 1) {
+                let src = cpuid.as_slice();
+                {
+                    let dst = cpuid2.as_mut_slice();
+                    dst[..src.len()].copy_from_slice(src);
+                    let mut e: kvm_bindings::kvm_cpuid_entry2 = Default::default();
+                    e.function = 0x4000_0010;
+                    e.index = 0;
+                    e.eax = khz;            // TSC frequency in kHz
+                    e.ebx = 1_000_000;      // local APIC bus frequency (KVM_BUS_LOCK / 1GHz hardcode)
+                    e.ecx = 0;
+                    e.edx = 0;
+                    dst[src.len()] = e;
+                }
+                // Raise the KVM signature leaf's max so the guest probes 0x40000010.
+                for e in cpuid2.as_mut_slice().iter_mut() {
+                    if e.function == KVM_CPUID_SIGNATURE && e.eax < 0x4000_0010 { e.eax = 0x4000_0010; }
+                }
+                cpuid = cpuid2;
+            }
+        }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
         // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
