@@ -3098,6 +3098,27 @@ impl MicroVm {
                 if stop { return Ok(()); }
             }
             self.drive_irq_lines();
+            // split-irqchip timer (qemu-parity): with no in-kernel PIT/IOAPIC, the guest's LAPIC
+            // timer interrupt is not delivered on this host, so the idle vCPU never makes progress
+            // (kernel_init waits forever at "clk:"). qemu's host event loop provides this by polling
+            // and firing its userspace timer; do the same: read the guest's chosen LVT-timer vector
+            // from the LAPIC (0x320) and, ~1kHz, post it to the IRR with KVM_INTERRUPT. This is a REAL
+            // timer interrupt (edge into IRR), not merely a wake, so the guest services its clock.
+            if self.split_irqchip {
+                use std::os::unix::io::AsRawFd;
+                const KVM_INTERRUPT: libc::c_ulong = 0xae86;
+                if self.split_last_tick.elapsed().as_micros() >= 1000 {
+                    self.split_last_tick = std::time::Instant::now();
+                    let vec = vcpu.get_lapic().ok().map(|l| {
+                        let o = 0x320usize;
+                        u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]) & 0xff
+                    }).unwrap_or(0);
+                    if vec >= 0x20 {
+                        // SAFETY: vcpu fd is valid; arg is a u32 vector (KVM_INTERRUPT reads it).
+                        let _ = unsafe { libc::ioctl(vcpu.as_raw_fd(), KVM_INTERRUPT as _, &(vec as u32) as *const u32) };
+                    }
+                }
+            }
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = SD.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
