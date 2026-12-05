@@ -3085,7 +3085,7 @@ impl MicroVm {
                 let us: u64 = std::env::var("EASYEMU_TIMER_TICK").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
                 if us > 0 {
                     std::thread::spawn(move || {
-                        const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_ae46; // _IOW(KVMIO, 0xa5, struct kvm_msi)
+                        const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5; // _IOW(0xAE, 0xa5, struct kvm_msi[32])
                         loop {
                             std::thread::sleep(std::time::Duration::from_micros(us));
                             // Kick the BSP out of KVM_RUN so the run loop iterates and PUBLISHES the
