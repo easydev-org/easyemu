@@ -2547,7 +2547,7 @@ impl MicroVm {
         // (strace: a 135-entry KVM_SET_MSRS after the boot set). This forces KVM to materialize/initialize
         // all per-vCPU MSRs — including the LAPIC-timer / TSC-deadline MSRs — instead of leaving some at
         // an uninitialized state that can prevent the idle-vCPU timer from being armed. Replicate it.
-        {
+        if std::env::var("EASYEMU_NO_MSR_RT").is_err() {
             use kvm_bindings::{kvm_msr_entry, Msrs};
             if let Ok(list) = self._kvm.get_msr_index_list() {
                 let n = list.as_slice().len();
