@@ -1064,3 +1064,41 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
 **环境**：本机 k8s 节点有 `/dev/kvm`（vmx，裸金属），起了 privileged `kvmdev` pod（/dev/kvm + 完整 tracefs +
 rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wait_lapic_expire/kvm_vcpu_wakeup 等），
 不必再依赖 GitHub runner/relay。
+
+## 全 5 guest split 模式实测 + NetBSD 根因（本轮，裸金属 KVM kvmdev）
+
+在 `kvmdev`（/dev/kvm 裸金属）上用当前 HEAD（P0–P4 重构后，`easyemu.final`）以 **split-irqchip** 实测全部 5 类 guest：
+
+| Guest | 配置 | 结果 | 证据 |
+|---|---|---|---|
+| **Linux (debian)** | microvm split, 1/2 vCPU | **LOGIN** | 串口到 `login:`；1cpu 8/8、2cpu 8/8，~3-4s |
+| **WASM3 (ELF32 PVH)** | split, 1 vCPU | **WASM3-OK** | `WASM3-BAREMETAL... run() via wasm3 = 127 / WASM3-OK` |
+| **Unikraft/WAMR (multiboot+initrd)** | split, 1 vCPU | **iwasm RAN** | initrd 作为 mods[0]，`iwasm`/`Ijiraq 0.21.0` 启动 |
+| **FreeBSD (PVH + virtio-net TAP)** | microvm split, acpi=off | **LOGIN** | `vtnet0 link UP` → `FreeBSD/amd64 (easyvm-freebsd) (ttyu0) login:`，5/5 |
+| **NetBSD (PVH, console=com)** | microvm split, acpi=off, mptable | **挂根 ffs + 进 userspace；卡在 `no /dev/console`** | 见下 |
+
+### NetBSD 根因（决定性证据：与参考 qemu 完全一致，非 VMM 问题）
+`console=com root=ld0a rw virtio_mmio.device=512@0xfeb00000:5`：
+- 内核：`virtio0: VirtIO-MMIO-v2`、`ld0 ... 128 GB`、`virtio0: interrupting on -1`、`root file system type: ffs`。
+  - **`interrupting on -1` 不是错误**：NetBSD `sys/dev/virtio/arch/x86/virtio_mmio_cmdline.c` 的
+    `virtio_mmio_cmdline_alloc_interrupts()` 里 `ioapic_find_bybase(irq)` 命中后把 `irq` 置 -1、改用
+    `(pic=ioapic, pin)` 建立中断并打印 `interrupting on %d`(= -1)。上面 `-v` 日志已打印
+    `allocated pic ioapic0 type level pin 5 level 6 to cpu0` —— 中断确实建立成功，磁盘 I/O 正常（309 次请求、写也成功）。
+- 随后：`warning: no /dev/console` → init 走 `MFS_DEV_if_NO_CONSOLE` → 运行 `MAKEDEV -MM init`，打印
+  `Created tmpfs /dev (...)`，再 `unknown device major 0xffffffffffffffff` 循环，永不 login。
+  - 盘里的 `MAKEDEV` 是正常的（`mkdev console c 0 0`、`name=ld; blk=19; chr=69`，占位符已替换）。
+    即内核拒绝了 `mknod` 的 `ld` 块设备 major 19 / 或 console major 0 —— 该 MICROVM 内核的设备主号表问题。
+- **对照参考 qemu**：`qemu-system-x86_64 -M microvm ... -kernel netbsd-MICROVM -append "...:5"` 跑**同一镜像/同一磁盘**，
+  同样进 `unknown device major 0xffffffffffffffff` 循环、同样不到 login；easyemu 反而多走到「挂根 ffs + 进 userspace」。
+- 结论：NetBSD 到 login 的阻塞在**镜像/内核侧（MAKEDEV 创建设备节点时内核拒绝 major）**，与 VMM 无关；
+  easyemu 在该镜像上的行为与 qemu 一致或更好。若要 NetBSD 登录，需要换用 `/dev` 已预填充（或带 devfs）的
+  NetBSD 镜像，而不是本 ghcr 的 `rootfs-netbsd-minimal-*`（其 `/dev` 依赖运行时 MAKEDEV，而该内核拒绝）。
+
+### 本轮代码改动（split 全 guest 无回归）
+- P0 共享 DeviceManager（每 vCPU 直接服务自己的 exit，删除 AP→BSP 转发）。
+- P1 统一 `inject_irq(gsi,level)` 中断投递（替代 4 处手写传输选择）。
+- P2 拆 `cpumodel.rs`/`diskfile.rs`（lib.rs 5266→4570）。
+- P3 串口事件驱动唤醒 + split 模式不再空转 1kHz PIT 线程。
+- P4 诊断用 `EASYEMU_*` 开关仅在 debug 构建生效。
+- mptable 声明第二个 IOAPIC（GSI≥24 时，匹配 qemu microvm），`virtio_irq_base` 可随 cmdline hint。
+- 147 单元测试通过、clippy 干净；磁盘 1/2cpu、kernel 1/2cpu、FreeBSD 全部实测回归通过。
