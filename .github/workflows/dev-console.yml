@@ -2,37 +2,51 @@ name: dev-console
 
 # A LIVE CONSOLE INTO A RUNNING JOB, driven by ghactrl (easydev-org/ghactrl/action@main).
 #
-# WHY: all easyemu development runs on the GitHub runner, not on a laptop. Dispatching this workflow via
-# `ghactrl-cli dispatch` starts a job whose steps check out the repo, confirm /dev/kvm, install the
-# toolchain, then hand the job to the ghactrl agent. The operator (holding the operator key LOCALLY,
-# never in this repo) joins the same job name and runs arbitrary bash inside this runner — edit, build,
-# run the KVM tests, and push — while the job is alive.
+# This is the CANONICAL console shape (see ghactrl action/examples/console-one.yml): the action runs the
+# agent in the FOREGROUND, so that step IS the console and blocks for the whole job. Everything we need on
+# the machine (KVM, toolchain) is set up in the steps BEFORE it. The operator (holding the operator key
+# locally, never in this repo) drives the job with `ghactrl-cli operator --job <jobname>`.
 #
-# NO SECRETS IN THIS REPO. The action reads jobname/secret/server from the DISPATCH INPUTS (never from
-# `with:` and never from a repository secret); the secret is minted by `ghactrl-cli dispatch` and is
-# single-use. The relay address is a public endpoint (not a credential).
+# NO SECRETS IN THIS REPO: the action reads jobname/secret/server from the DISPATCH INPUTS, never from
+# `with:` or a repo secret; the secret is minted per dispatch and single-use. The relay is public.
 #
-# MANUAL ONLY: the action refuses any non-dispatch run and any dispatch missing jobname/secret/server,
-# so a push/schedule can never open a console.
+# MANUAL ONLY: the action refuses any non-dispatch run and any dispatch missing jobname/secret/server.
 on:
   workflow_dispatch:
     inputs:
-      jobname: { required: true, type: string }
-      secret:  { required: true, type: string }
-      server:  { required: true, type: string }
-      proxy-target: { required: false, type: string }
+      os:
+        description: "runner label (exactly one runner); defaults to ubuntu-24.04"
+        required: false
+        type: string
+        default: ubuntu-24.04
+      jobname:
+        description: "console name (required by the action)"
+        required: true
+        type: string
+      secret:
+        description: "one-time secret (minted by ghactrl-cli dispatch)"
+        required: true
+        type: string
+      server:
+        description: "wss://<relay>/ws"
+        required: true
+        type: string
+      proxy-target:
+        description: "optional local service to publish, e.g. http://localhost:8080"
+        required: false
+        type: string
 
 permissions:
-  contents: write   # the operator pushes development commits from inside the console
+  contents: write   # the console may commit+push; drop it if this repo should be read-only
 
 concurrency:
-  # One console per jobname; a second dispatch for the same name is refused by the server's name claim.
   group: dev-console-${{ github.event.inputs.jobname }}
   cancel-in-progress: false
 
 jobs:
   console:
-    runs-on: ubuntu-24.04
+    runs-on: ${{ inputs.os }}
+    name: ${{ inputs.os }}
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -41,26 +55,19 @@ jobs:
           persist-credentials: true   # so `git push` from the console works
 
       - name: runner prerequisites (KVM + toolchain)
+        if: runner.os == 'Linux'
         run: |
           set -euo pipefail
-          echo "runner: $(uname -a)"
-          echo "cpus: $(nproc)"
+          echo "runner: $(uname -a)"; echo "cpus: $(nproc)"
           ls -l /dev/kvm || { echo "::error::/dev/kvm missing on this runner"; exit 1; }
-          # The hosted runner's user is not in the kvm group; open the node for this job so the console
-          # can run easyemu (KVM-only) without a manual chmod every session.
           sudo chmod 666 /dev/kvm
           command -v cargo || (curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal)
           grep -q '. "$HOME/.cargo/env"' "$HOME/.bashrc" 2>/dev/null || echo '. "$HOME/.cargo/env"' >> "$HOME/.bashrc"
           command -v protoc || (sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends protobuf-compiler qemu-system-x86)
 
-      - name: start ghactrl-agent (background, returns at once)
+      - name: ghactrl console (FOREGROUND; this step blocks until the job ends)
         uses: easydev-org/ghactrl/action@main
         with:
           release: v0.0.3
           proxy-target: ${{ inputs.proxy-target }}
-
-      - name: hold the job open so the agent stays alive
-        run: |
-          set -euo pipefail
-          echo "console is live; holding the job open"
-          sleep 10800
+          max-seconds: "10500"   # ends ~15 min before the 180-min job timeout
