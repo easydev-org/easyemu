@@ -2784,7 +2784,13 @@ impl MicroVm {
                     // vCPU). MEASURED: without a valid LAPIC state the AP never received the BSP's
                     // smp_call_function IPI, so smp_init blocked forever. Round-tripping the LAPIC makes
                     // the in-kernel LAPIC deliver IPIs/timer to the AP.
-                    if let Ok(lapic) = ap_vcpu.get_lapic() {
+                    // CRITICAL: force the AP's LAPIC ID (reg 0x20 bits 24-31) to its own vCPU id. If left
+                    // at 0 (the reset value we read back), the AP shares the BSP's APIC ID 0, so an IPI
+                    // the BSP sends to "CPU 1" (APIC ID 1) targets a non-existent LAPIC and is dropped —
+                    // the AP never wakes ("Watchdog remote CPU 1 read timed out"). This is the SMP root cause.
+                    if let Ok(mut lapic) = ap_vcpu.get_lapic() {
+                        let o = 0x20usize;
+                        for (i, b) in ((ap as u32) << 24).to_le_bytes().iter().enumerate() { lapic.regs[o+i] = *b as i8; }
                         let _ = ap_vcpu.set_lapic(&lapic);
                     }
                     // PER-AP MSR ROUND-TRIP (qemu parity): qemu does KVM_GET_MSR_INDEX_LIST +
