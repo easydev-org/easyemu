@@ -27,18 +27,25 @@ pub const MULTIBOOT_BOOT_MAGIC: u32 = 0x2BAD_B002;
 pub const MB_INFO_ADDR: u64 = 0x9000;
 pub const MB_MMAP_ADDR: u64 = 0xA000;
 pub const MB_CMDLINE_ADDR: u64 = 0x8000;
+/// multiboot module list (array of `multiboot_mod_list`) + where the initrd itself is copied. The
+/// initrd goes high (top of RAM, page-aligned, set by the caller-supplied address) so it never
+/// collides with the kernel segments or the low info structs.
+pub const MB_MODS_ADDR: u64 = 0xB000;
 
 // multiboot_info field offsets (32-bit little-endian; see multiboot.h).
 const MBI_FLAGS: u64 = 0;
 const MBI_MEM_LOWER: u64 = 4;
 const MBI_MEM_UPPER: u64 = 8;
 const MBI_CMDLINE: u64 = 16;
+const MBI_MODS_COUNT: u64 = 20;
+const MBI_MODS_ADDR: u64 = 24;
 const MBI_MMAP_LENGTH: u64 = 44;
 const MBI_MMAP_ADDR: u64 = 48;
 const MBI_SIZE: u64 = 88;
 
 const MB_FLAG_MEMORY: u32 = 1 << 0;
 const MB_FLAG_CMDLINE: u32 = 1 << 2;
+const MB_FLAG_MODS: u32 = 1 << 3;
 const MB_FLAG_MMAP: u32 = 1 << 6;
 
 const E820_RAM: u32 = 1;
@@ -98,6 +105,7 @@ pub fn load(
     image: &[u8],
     cmdline: &str,
     mem_size: u64,
+    initrd: Option<(u64, u64)>, // (guest address the caller already copied the initrd to, length)
 ) -> Result<u64, MultibootError> {
     find_header(image)?;
 
@@ -139,12 +147,30 @@ pub fn load(
 
     let mut info = vec![0u8; MBI_SIZE as usize];
     let mut set_u32 = |off: u64, v: u32| info[off as usize..off as usize + 4].copy_from_slice(&v.to_le_bytes());
-    set_u32(MBI_FLAGS, MB_FLAG_MEMORY | MB_FLAG_MMAP | if cmdline.is_empty() { 0 } else { MB_FLAG_CMDLINE });
     set_u32(MBI_MEM_LOWER, 640); // KiB below 1 MiB
     set_u32(MBI_MEM_UPPER, (mem_size.saturating_sub(0x10_0000) / 1024) as u32); // KiB above 1 MiB
     if !cmdline.is_empty() { set_u32(MBI_CMDLINE, MB_CMDLINE_ADDR as u32); }
     set_u32(MBI_MMAP_LENGTH, mmap.len() as u32);
     set_u32(MBI_MMAP_ADDR, MB_MMAP_ADDR as u32);
+    // Multiboot module(s): Unikraft (CONFIG_KVM_BOOT_PROTO_MULTIBOOT) expects its initrd (.cpio) as
+    // mods[0]. multiboot_mod_list entry = { mod_start u32, mod_end u32, cmdline u32, pad u32 }.
+    let mut flags = MB_FLAG_MEMORY | MB_FLAG_MMAP | if cmdline.is_empty() { 0 } else { MB_FLAG_CMDLINE };
+    if let Some((iaddr, ilen)) = initrd {
+        if ilen > 0 {
+            // one module: [mod_start, mod_end, cmdline_ptr(0), pad(0)]
+            let mut m = Vec::with_capacity(16);
+            m.extend_from_slice(&(iaddr as u32).to_le_bytes());
+            m.extend_from_slice(&((iaddr + ilen) as u32).to_le_bytes());
+            m.extend_from_slice(&0u32.to_le_bytes());
+            m.extend_from_slice(&0u32.to_le_bytes());
+            mem.write_slice(&m, GuestAddress(MB_MODS_ADDR))
+                .map_err(|e| MultibootError::Memory(e.to_string()))?;
+            set_u32(MBI_MODS_COUNT, 1);
+            set_u32(MBI_MODS_ADDR, MB_MODS_ADDR as u32);
+            flags |= MB_FLAG_MODS;
+        }
+    }
+    set_u32(MBI_FLAGS, flags);
     mem.write_slice(&info, GuestAddress(MB_INFO_ADDR))
         .map_err(|e| MultibootError::Memory(e.to_string()))?;
 
@@ -293,7 +319,7 @@ mod tests {
         // Pre-dirty the .bss tail so we can prove it gets zeroed.
         mem.write_slice(&[0xAA; 16], GuestAddress(payload_paddr as u64 + filesz as u64)).unwrap();
 
-        let entry = load(&mem, &img, "console=ttyS0", 0x20_0000).unwrap();
+        let entry = load(&mem, &img, "console=ttyS0", 0x20_0000, None).unwrap();
         assert_eq!(entry, payload_paddr as u64);
         // Segment contents landed.
         let mut got = [0u8; 4];
@@ -310,5 +336,53 @@ mod tests {
         assert_eq!(f & MB_FLAG_MEMORY, MB_FLAG_MEMORY);
         assert_eq!(f & MB_FLAG_MMAP, MB_FLAG_MMAP);
         assert_eq!(f & MB_FLAG_CMDLINE, MB_FLAG_CMDLINE);
+    }
+
+    #[test]
+    fn initrd_is_a_multiboot_module() {
+        // Minimal ELF32 multiboot kernel (reuse the builder inline).
+        let payload_paddr: u32 = 0x10_0000;
+        let ehdr_size = 52usize; let phdr_size = 32usize;
+        let file_off = ehdr_size + phdr_size;
+        let filesz: u32 = 4; let memsz: u32 = 4;
+        let mut img = vec![0u8; file_off + filesz as usize];
+        img[0..4].copy_from_slice(b"\x7fELF");
+        img[4] = 1; img[5] = 1;
+        img[0x18..0x1c].copy_from_slice(&payload_paddr.to_le_bytes());
+        img[0x1c..0x20].copy_from_slice(&(ehdr_size as u32).to_le_bytes());
+        img[0x2a..0x2c].copy_from_slice(&(phdr_size as u16).to_le_bytes());
+        img[0x2c..0x2e].copy_from_slice(&1u16.to_le_bytes());
+        let mut ph = [0u8; 32];
+        ph[0..4].copy_from_slice(&1u32.to_le_bytes());
+        ph[4..8].copy_from_slice(&(file_off as u32).to_le_bytes());
+        ph[0x0c..0x10].copy_from_slice(&payload_paddr.to_le_bytes());
+        ph[0x10..0x14].copy_from_slice(&filesz.to_le_bytes());
+        ph[0x14..0x18].copy_from_slice(&memsz.to_le_bytes());
+        img[ehdr_size..ehdr_size + phdr_size].copy_from_slice(&ph);
+        for b in img[file_off..file_off + 4].iter_mut() { *b = 0x90; }
+        // multiboot header (magic, flags=0, checksum) appended AFTER the payload (find_header scans
+        // the first 8 KiB for it; putting it at offset 0 would clobber the ELF header).
+        let magic = MULTIBOOT_HEADER_MAGIC; let hflags: u32 = 0;
+        let sum = 0u32.wrapping_sub(magic).wrapping_sub(hflags);
+        img.extend_from_slice(&magic.to_le_bytes());
+        img.extend_from_slice(&hflags.to_le_bytes());
+        img.extend_from_slice(&sum.to_le_bytes());
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_0000)]).unwrap();
+        // Put an initrd in guest RAM at 0x180000.
+        let initrd = b"CPIO-DATA-HERE";
+        mem.write_slice(initrd, GuestAddress(0x18_0000)).unwrap();
+        let _ = load(&mem, &img, "x", 0x20_0000, Some((0x18_0000, initrd.len() as u64))).unwrap();
+
+        // flags has MODS; mods_count=1; module start/end correct.
+        let mut b = [0u8; 4];
+        mem.read_slice(&mut b, GuestAddress(MB_INFO_ADDR + MBI_FLAGS)).unwrap();
+        assert_ne!(u32::from_le_bytes(b) & MB_FLAG_MODS, 0, "MODS flag");
+        mem.read_slice(&mut b, GuestAddress(MB_INFO_ADDR + MBI_MODS_COUNT)).unwrap();
+        assert_eq!(u32::from_le_bytes(b), 1, "mods_count");
+        mem.read_slice(&mut b, GuestAddress(MB_MODS_ADDR)).unwrap();
+        assert_eq!(u32::from_le_bytes(b), 0x18_0000, "mod_start");
+        mem.read_slice(&mut b, GuestAddress(MB_MODS_ADDR + 4)).unwrap();
+        assert_eq!(u32::from_le_bytes(b), 0x18_0000 + initrd.len() as u32, "mod_end");
     }
 }

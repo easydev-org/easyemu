@@ -852,10 +852,25 @@ impl MicroVm {
         let (kernel_format, setup_header, pvh_entry) = if is_elf && mb_header.is_some() {
             // MULTIBOOT: load PT_LOAD segments (ELF32/64) and build multiboot_info.
             let all = mb_header.as_ref().unwrap();
-            let entry = multiboot::load(&mem, all, config.cmdline.as_deref().unwrap_or(""), mem_size)
+            // Load the initrd high in RAM (page-aligned, below 4G) and pass it as mods[0], because
+            // Unikraft's CONFIG_KVM_BOOT_PROTO_MULTIBOOT expects its .cpio initrd as a multiboot module.
+            let mut initrd_loc: Option<(u64, u64)> = None;
+            if let Some(ipath) = &config.initrd {
+                let initrd = std::fs::read(ipath)
+                    .map_err(|e| VmmError::Load(format!("initrd {ipath}: {e}")))?;
+                let size = initrd.len() as u64;
+                if size > 0 {
+                    let addr = ((mem_size.saturating_sub(size).saturating_sub(0x10_0000)) & !0xFFFu64) & 0xFFFF_FFFFu64;
+                    mem.write_slice(&initrd, GuestAddress(addr))
+                        .map_err(|e| VmmError::Memory(e.to_string()))?;
+                    tracing::info!(addr = format!("{:#x}", addr), size, "loaded multiboot initrd module");
+                    initrd_loc = Some((addr, size));
+                }
+            }
+            let entry = multiboot::load(&mem, all, config.cmdline.as_deref().unwrap_or(""), mem_size, initrd_loc)
                 .map_err(|e| VmmError::Load(format!("multiboot: {e}")))?;
             tracing::info!(entry = format!("{:#x}", entry),
-                info = format!("{:#x}", multiboot::MB_INFO_ADDR), "loaded Multiboot kernel");
+                info = format!("{:#x}", multiboot::MB_INFO_ADDR), mods = initrd_loc.is_some(), "loaded Multiboot kernel");
             (KernelFormat::Multiboot, None, Some(entry))
         } else if is_elf {
             // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
