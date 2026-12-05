@@ -150,9 +150,13 @@ fn as_bytes<T: Copy>(v: &T) -> Vec<u8> {
 
 /// Build and install the MP table (floating pointer at 0xF0000, config table at 0xF1000).
 /// `ncpus` processors, one ISA bus, one ioapic, legacy IRQ routing 0..=15, and the two LINT entries.
-pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
+/// When `virtio_gsi_base >= 24`, a SECOND IOAPIC (GSI base 24 at 0xfed00000, matching qemu microvm)
+/// is declared, so a guest that established a virtio IRQ >= 24 routes it to IOAPIC2 (which our
+/// userspace model delivers) instead of writing an out-of-range RTE on IOAPIC0.
+pub fn install(mem: &GuestMemoryMmap, ncpus: u8, virtio_gsi_base: u32) -> Result<(), VmmError> {
     let ioapicid: u8 = ncpus.wrapping_add(1);
     let gsi_legacy_end: u8 = 15;
+    let have_ioapic2 = virtio_gsi_base >= 24;
 
     // ---- configuration table body ----
     let mut body: Vec<u8> = Vec::new();
@@ -188,6 +192,21 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
         };
         body.extend_from_slice(&as_bytes(&e));
     }
+    // Second IOAPIC (qemu microvm's default: IO_APIC[1] at 0xfed00000, GSI base 24). A guest that
+    // established a virtio IRQ >= 24 (e.g. NetBSD/MICROVM with `virtio_mmio.device=...:24`) then
+    // programs IOAPIC2's RTE, which our userspace ioapic2 model delivers as an MSI — instead of
+    // writing an out-of-range RTE on IOAPIC0 (pins 0-23) that is silently dropped.
+    let ioapic2id: u8 = ioapicid.wrapping_add(1);
+    if have_ioapic2 {
+        let e = MpcIoapic {
+            type_: MP_IOAPIC,
+            apicid: ioapic2id,
+            apicver: APIC_VERSION,
+            flags: MPC_APIC_USABLE,
+            apicaddr: 0xFED0_0000,
+        };
+        body.extend_from_slice(&as_bytes(&e));
+    }
     // Legacy ISA IRQ routing (INT entries), matching kvm_setup_default_irq_routing(). virtio-mmio
     // lines (GSI 5..7 in the acpi=off layout) are LEVEL-triggered, so mark those level (MP irqflag
     // bit1); the rest stay bus-default (edge). Without level, NetBSD/FreeBSD program the line as edge
@@ -196,16 +215,41 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
     // (conforming) flags: NetBSD's MP parser rejects explicit level/trigger encodings (it panics on
     // "unknown MPS interrupt trigger"), and the guest programs the virtio IOAPIC RTE itself anyway.
     for i in 0..=gsi_legacy_end {
+        // virtio-mmio lines (GSI 5..7 in the acpi=off layout) are LEVEL-triggered. NetBSD's
+        // virtio_mmio calls intr_establish(IST_LEVEL) on that IRQ and FAILS ("interrupting on -1")
+        // when the MP table declares the line edge-triggered, so it must be level here. MP `irqflag`
+        // encoding (Intel MP 1.4): bits 0-1 polarity (0=default,1=high,3=low), bits 2-3 trigger
+        // (0=default,1=edge,3=level). Level + active-high = 0b1101 = 13. (A bare 2 sets a reserved
+        // polarity and NetBSD panics "unknown MPS interrupt polarity 2", so the field must be exact.)
+        let level = (5..=7).contains(&i);
+        let flag = if level { 0b1101 } else { MP_IRQPOL_DEFAULT };
         let e = MpcIntsrc {
             type_: MP_INTSRC,
             irqtype: MP_INT,
-            irqflag: MP_IRQPOL_DEFAULT,
+            irqflag: flag,
             srcbus: 0,
             srcbusirq: i,
             dstapic: ioapicid,
             dstirq: i,
         };
         body.extend_from_slice(&as_bytes(&e));
+    }
+    // virtio-mmio ISA IRQ -> IOAPIC2 GSI mapping (only when the second IOAPIC is declared). Route the
+    // guest's virtio ISA IRQs (24,25,26) to IOAPIC2's pins 0,1,2 (GSI 24,25,26), level-triggered.
+    if have_ioapic2 {
+        for k in 0..3u8 {
+            let src = (virtio_gsi_base as u8).wrapping_add(k);
+            let e = MpcIntsrc {
+                type_: MP_INTSRC,
+                irqtype: MP_INT,
+                irqflag: 0b1101, // level, active-high
+                srcbus: 0,
+                srcbusirq: src,
+                dstapic: ioapic2id,
+                dstirq: k, // IOAPIC2 local pin k -> global GSI 24+k (NetBSD sums preceding pin counts)
+            };
+            body.extend_from_slice(&as_bytes(&e));
+        }
     }
     // LINT0 = ExtINT (to the 8259), LINT1 = NMI.
     {
@@ -234,7 +278,14 @@ pub fn install(mem: &GuestMemoryMmap, ncpus: u8) -> Result<(), VmmError> {
     }
 
     // ---- configuration table header ----
-    let entry_count = ncpus as u16 + 1 + 1 + (gsi_legacy_end as u16 + 1) + 2;
+    let ioapic_count: u16 = if have_ioapic2 { 2 } else { 1 };
+    let virtio_int_count: u16 = if have_ioapic2 { 3 } else { 0 };
+    let entry_count = ncpus as u16
+        + 1 /* bus */
+        + ioapic_count
+        + (gsi_legacy_end as u16 + 1)
+        + virtio_int_count
+        + 2 /* LINT */;
     let total_len = size_of::<MpcTable>() + body.len();
     let mut header = MpcTable {
         signature: MPC_SIGNATURE,

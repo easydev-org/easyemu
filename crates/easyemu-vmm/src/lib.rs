@@ -1820,12 +1820,17 @@ impl MicroVm {
         // `machine.acpi = false` selects the acpi=off layout (MP table + virtio on GSI 5..); ACPI on
         // (default) uses ioapic2/GSI24+.
         let acpi_off = !config.acpi;
-        // virtio-mmio lives on GSI 5-7 (< 24, inside the in-kernel IOAPIC0) in BOTH ACPI and acpi=off
-        // modes, and completions are delivered via KVM irqfd (the Firecracker / Cloud Hypervisor model:
-        // the device writes its irqfd eventfd and KVM injects the guest interrupt directly). We do NOT
-        // put virtio on a userspace second IOAPIC (GSI 24+) + KVM_SIGNAL_MSI: that required the BSP run
-        // loop to poll and inject, which wedged the guest whenever the BSP was HLT-ed in KVM_RUN.
-        let virtio_irq_base: u32 = 5;
+        // Base GSI for the virtio-mmio transports. The default is 5 (in-kernel IOAPIC0, irqfd
+        // delivery). A caller may pin a different base with an explicit `virtio_mmio.device=...:N`
+        // hint in the cmdline (e.g. NetBSD/MICROVM wants GSI >= 24 routed through a second IOAPIC —
+        // its virtio_mmio intr_establish fails for legacy ISA IRQs 5..10 but succeeds for 24+). When
+        // the base is >= 24 we declare a second IOAPIC (qemu microvm layout) so those GSIs route to
+        // IOAPIC2, which our userspace model delivers as MSIs.
+        let virtio_irq_base: u32 = config
+            .cmdline
+            .as_deref()
+            .and_then(parse_virtio_mmio_irq)
+            .unwrap_or(5);
         let blk_gsi = virtio_irq_base;
         let net_gsi = virtio_irq_base + 1;
         let gpu_gsi = virtio_irq_base + 2;
@@ -2209,7 +2214,7 @@ impl MicroVm {
         }
         // Legacy MP table for non-ACPI guests (NetBSD/FreeBSD MICROVM kernels). Harmless for Linux.
         if config.mptable {
-            mptable::install(&mem, config.vcpus.max(1))?;
+            mptable::install(&mem, config.vcpus.max(1), virtio_irq_base)?;
         }
 
         // 2. WRITE THE BOOT PARAMETERS FOR THE CHOSEN PROTOCOL ===============================
@@ -4406,6 +4411,22 @@ impl MicroVm {
 /// Inject one MSI (an (address, data) pair from a guest-programmed IOAPIC RTE) via KVM_SIGNAL_MSI.
 /// The single MSI-injection point for the whole VMM, so the `kvm_msi` struct is built in exactly one
 /// place instead of at every device site.
+/// Parse the IRQ number from a `virtio_mmio.device=512@0xADDR:IRQ` cmdline token, if present.
+/// Lets a guest select a virtio GSI base different from the default 5 (e.g. NetBSD/MICROVM on 24).
+fn parse_virtio_mmio_irq(cmdline: &str) -> Option<u32> {
+    for tok in cmdline.split_whitespace() {
+        if let Some(rest) = tok.strip_prefix("virtio_mmio.device=") {
+            // rest = "<size>@<addr>:<irq>"
+            if let Some(irq) = rest.rsplit(':').next() {
+                if let Ok(v) = irq.parse::<u32>() {
+                    return Some(v);
+                }
+            }
+        }
+    }
+    None
+}
+
 fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm_ioctls::Error> {
     let msi = kvm_bindings::kvm_msi {
         address_lo: (addr & 0xffff_ffff) as u32,
