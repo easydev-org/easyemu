@@ -141,7 +141,12 @@ pub fn build_with_pci(ncpus: u8, ioapic_gsi_base: u32, mmio: &[MmioDev], ecam: O
             io_apic_addr: 0xFED0_0000, gsi_base: 24 });
     }
     // TYPE 2 interrupt source override: ISA IRQ0 -> GSI2 (the 8254 timer line).
-    madt.add_structure(IsoOverride { r#type: 2, length: 10, bus: 0, source: 0, gsi: 2, flags: 0 });
+    // qemu-microvm does NOT emit this (apic_xrupt_override is pc-only); keeping IRQ0=IRQ0 lets the
+    // guest use the in-kernel LAPIC TSC-deadline, whereas forcing IRQ0->GSI2 in split points the legacy
+    // timer at a GSI nothing delivers. Gate it off in split (no in-kernel PIT) for the experiment.
+    if std::env::var("EASYEMU_NO_IRQ0_OVERRIDE").is_err() {
+        madt.add_structure(IsoOverride { r#type: 2, length: 10, bus: 0, source: 0, gsi: 2, flags: 0 });
+    }
     let mut madt_tbl: Vec<u8> = Vec::new();
     madt.to_aml_bytes(&mut madt_tbl);
     // The crate's MADT serializes a *complete* APIC table (its own 36-byte header + structures), so we
