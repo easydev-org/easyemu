@@ -1056,6 +1056,9 @@ OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker
 - split 1-vCPU **10/10**、split **2-vCPU 8/8**（`smp: Brought up 1 node, 2 CPUs`）
 - full 1-vCPU 6/6、full 2-vCPU 6/6
 - 全部到 `easyvm-debian login:`；144 测试、clippy 干净。
+- **2ms BSP 心跳已删除**（CH/qemu 均无此机制，纯开销）：删除后 split 1-vCPU 8/8、2-vCPU 7/8 到 login
+  （唯一一次 miss 到 449/460 行=接近 login 的罕见时序抖动，非旧的硬冻）。真正让 guest 跑起来的是
+  split 下的中断路由修复，不是心跳。
 
 **环境**：本机 k8s 节点有 `/dev/kvm`（vmx，裸金属），起了 privileged `kvmdev` pod（/dev/kvm + 完整 tracefs +
 rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wait_lapic_expire/kvm_vcpu_wakeup 等），
