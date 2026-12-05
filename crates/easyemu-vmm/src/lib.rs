@@ -2484,10 +2484,6 @@ impl MicroVm {
             let e = |index: u32, data: u64| kvm_msr_entry { index, reserved: 0, data };
             let entries = [
                 e(0xFE, 0x508),               // MTRRcap: 8 variable ranges, fixed, WC
-                e(0x10, 0),                   // IA32_TSC = 0 (Firecracker sets this). KVM arms the
-                                              // TSC-deadline timer relative to this TSC; a stale/absurd
-                                              // TSC base makes KVM wrongly skip priming the deadline, so
-                                              // the idle vCPU never wakes. Start the guest TSC at 0.
                 e(0x8b, 0xd00042100000000),   // IA32_BIOS_SIGN_ID (microcode signature)
                 e(0x10a, 0xc02a0eb),          // IA32_ARCH_CAPABILITIES
                 e(0x1a0, 1),                  // MISC_ENABLE: fast-string
