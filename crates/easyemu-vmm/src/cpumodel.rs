@@ -232,7 +232,12 @@ pub(crate) fn apply_cpu_model_n(
                 // IPIs via KVM's paravirt MSR instead of the LAPIC ICR. If our MSR plumbing mishandles
                 // that, the AP never sees the IPI ("Watchdog remote CPU 1 read timed out"). Gate it off
                 // to test falling back to the plain ICR path.
-                if std::env::var("EASYEMU_NO_PV_IPI").is_ok() {
+                // DIAGNOSTIC (debug builds only): disable PV IPI with EASYEMU_NO_PV_IPI.
+                #[cfg(debug_assertions)]
+                let no_pv_ipi = std::env::var("EASYEMU_NO_PV_IPI").is_ok();
+                #[cfg(not(debug_assertions))]
+                let no_pv_ipi = false;
+                if no_pv_ipi {
                     e.eax &= !(1 << 11) & !(1 << 17);
                 }
             }

@@ -187,6 +187,38 @@ fn now_millis() -> u64 {
         .unwrap_or(0)
 }
 
+/// Read a DIAGNOSTIC env switch. These are escape hatches used only while debugging a specific guest
+/// on a specific host (e.g. EASYEMU_NO_X2APIC, EASYEMU_NO_TSD) to A/B one hypothesis at a time. They
+/// are honoured ONLY in debug builds: a release binary ignores them, so production behaviour is fixed
+/// and cannot be silently altered by a stray environment variable (Cloud Hypervisor / Firecracker have
+/// no such runtime behaviour switches either). A real feature is a Config field or a compile feature.
+#[inline]
+fn dbg_env(name: &str) -> bool {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var(name).is_ok()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = name;
+        false
+    }
+}
+
+/// Like [`dbg_env`] but returns the string value (debug builds only; release always None).
+#[inline]
+fn dbg_env_var(name: &str) -> Option<String> {
+    #[cfg(debug_assertions)]
+    {
+        std::env::var(name).ok()
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        let _ = name;
+        None
+    }
+}
+
 /// Set by the SIGTERM/SIGINT handler. The run loop checks it each iteration and exits cleanly so the
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
@@ -1603,7 +1635,7 @@ fn setup_irqchip(
             cap.cap = kvm_bindings::KVM_CAP_X2APIC_API;
             // KVM_X2APIC_API_USE_32BIT_IDS (1<<0) | KVM_X2APIC_API_DISABLE_BROADCAST_QUIRK (1<<1)
             cap.args[0] = 0b11;
-            if std::env::var("EASYEMU_NO_X2APIC").is_ok() {
+            if dbg_env("EASYEMU_NO_X2APIC") {
                 tracing::warn!("KVM_CAP_X2APIC_API SKIPPED (exp)");
             } else {
                 match vm.enable_cap(&cap) {
@@ -1629,7 +1661,7 @@ fn setup_irqchip(
             // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
             // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
             if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-                && std::env::var("EASYEMU_NO_TSD").is_err()
+                && !dbg_env("EASYEMU_NO_TSD")
             {
                 tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
                 TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1711,7 +1743,7 @@ fn setup_irqchip(
             for (slot, ent) in routing.as_mut_slice().iter_mut().zip(entries.iter()) {
                 *slot = *ent;
             }
-            if std::env::var("EASYEMU_NO_SPLIT_ROUTING").is_ok() {
+            if dbg_env("EASYEMU_NO_SPLIT_ROUTING") {
                 tracing::info!("split gsi routing SKIPPED (exp)");
             } else {
                 vm.set_gsi_routing(&routing)
@@ -3322,7 +3354,7 @@ impl MicroVm {
         // does NOT — it sets only boot_msr_entries. The full round-trip reads each MSR then writes it
         // back (including IA32_TSC = the live host value), which can perturb the TSC-deadline priming.
         // Default OFF (CH parity); opt in with EASYEMU_MSR_RT.
-        if std::env::var("EASYEMU_MSR_RT").is_ok() {
+        if dbg_env("EASYEMU_MSR_RT") {
             use kvm_bindings::{kvm_msr_entry, Msrs};
             if let Ok(list) = self._kvm.get_msr_index_list() {
                 let n = list.as_slice().len();
@@ -3374,7 +3406,7 @@ impl MicroVm {
                     }
                 };
                 // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
-                if std::env::var("EASYEMU_NO_LVT_FORCE").is_err() {
+                if !dbg_env("EASYEMU_NO_LVT_FORCE") {
                     let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
                     let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
                     set(&mut lapic, 0x350, l0);
@@ -3386,7 +3418,7 @@ impl MicroVm {
             // we never did. With split-irqchip KVM keeps an in-kernel LAPIC; wiring a vAPIC page is
             // what qemu (and CH) do. Give it a scratch page in the low reserved area. Gated so we can
             // A/B it. KVM_SET_VAPIC_ADDR = _IO(KVMIO, 0x93) = 0xae93; arg is a u64 guest-physical addr.
-            if self.split_irqchip && std::env::var("EASYEMU_VAPIC").is_ok() {
+            if self.split_irqchip && dbg_env("EASYEMU_VAPIC") {
                 use std::os::unix::io::AsRawFd;
                 const KVM_SET_VAPIC_ADDR: libc::c_ulong = 0xae93;
                 let vapic_addr: u64 = 0xfffbc000; // reuse the identity-map page qemu/CH reserve
@@ -3556,7 +3588,7 @@ impl MicroVm {
                     use std::os::unix::io::AsRawFd;
                     // AP_SERFILE: capture the AP's serial output to its own file so it can be read in
                     // isolation from the BSP's (diagnostic for the 2-vCPU stall).
-                    if let Ok(path) = std::env::var("AP_SERFILE") {
+                    if let Some(path) = dbg_env_var("AP_SERFILE") {
                         return std::fs::OpenOptions::new()
                             .create(true)
                             .append(true)
@@ -3765,7 +3797,7 @@ impl MicroVm {
                         std::thread::sleep(std::time::Duration::from_micros(100));
                     }
                     let mut cnt = [0u64; 8];
-                    let stall_dbg = std::env::var("EASYEMU_STALL").is_ok();
+                    let stall_dbg = dbg_env("EASYEMU_STALL");
                     let mut last_dump = std::time::Instant::now();
                     loop {
                         if stall_dbg && last_dump.elapsed().as_secs() >= 6 {
@@ -4035,8 +4067,7 @@ impl MicroVm {
             // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
             let dup_fd = unsafe { libc::dup(vm_fd) };
             if dup_fd >= 0 {
-                let us: u64 = std::env::var("EASYEMU_TIMER_TICK")
-                    .ok()
+                let us: u64 = dbg_env_var("EASYEMU_TIMER_TICK")
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
                 if us > 0 {
@@ -4101,7 +4132,7 @@ impl MicroVm {
         }
         // STALL WATCHDOG (diagnostic): if EASYEMU_STALL is set, kick the BSP + all AP threads with
         // SIGUSR1 when no vCPU exit has happened for ~8s, so each dumps its kernel stack in-thread.
-        if std::env::var("EASYEMU_STALL").is_ok() {
+        if dbg_env("EASYEMU_STALL") {
             LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -4194,7 +4225,7 @@ impl MicroVm {
             // drive_irq_lines() and then re-enters KVM_RUN.
             if let Err(e) = &run_result {
                 if e.errno() == libc::EINTR {
-                    if std::env::var("EASYEMU_STALL").is_ok() {
+                    if dbg_env("EASYEMU_STALL") {
                         if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                             let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip)
                                 .unwrap_or_default();

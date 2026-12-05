@@ -170,7 +170,12 @@ pub fn build_with_pci(
     // qemu-microvm does NOT emit this (apic_xrupt_override is pc-only); keeping IRQ0=IRQ0 lets the
     // guest use the in-kernel LAPIC TSC-deadline, whereas forcing IRQ0->GSI2 in split points the legacy
     // timer at a GSI nothing delivers. Gate it off in split (no in-kernel PIT) for the experiment.
-    if std::env::var("EASYEMU_NO_IRQ0_OVERRIDE").is_err() {
+    // DIAGNOSTIC (debug builds only): skip the IRQ0->GSI2 ISO override with EASYEMU_NO_IRQ0_OVERRIDE.
+    #[cfg(debug_assertions)]
+    let skip_irq0 = std::env::var("EASYEMU_NO_IRQ0_OVERRIDE").is_ok();
+    #[cfg(not(debug_assertions))]
+    let skip_irq0 = false;
+    if !skip_irq0 {
         madt.add_structure(IsoOverride {
             r#type: 2,
             length: 10,
