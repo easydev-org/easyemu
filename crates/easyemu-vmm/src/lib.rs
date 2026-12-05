@@ -3753,6 +3753,13 @@ fn apply_cpu_model_n(entries: &mut [kvm_bindings::kvm_cpuid_entry2], tsc_deadlin
             }
             KVM_CPUID_FEATURES => {
                 e.eax |= (1 << 0) | (1 << 3) | (1 << 24);
+                // KVM_FEATURE_PV_SEND_IPI (bit 11) / PV_SEND_IPI_NOPV (bit 17): the guest then sends
+                // IPIs via KVM's paravirt MSR instead of the LAPIC ICR. If our MSR plumbing mishandles
+                // that, the AP never sees the IPI ("Watchdog remote CPU 1 read timed out"). Gate it off
+                // to test falling back to the plain ICR path.
+                if std::env::var("EASYEMU_NO_PV_IPI").is_ok() {
+                    e.eax &= !(1 << 11) & !(1 << 17);
+                }
             }
             0x8000_0000 => {
                 have_ext_max = true;
