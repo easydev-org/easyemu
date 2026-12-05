@@ -3107,6 +3107,9 @@ impl MicroVm {
             if self.split_irqchip {
                 use std::os::unix::io::AsRawFd;
                 const KVM_INTERRUPT: libc::c_ulong = 0xae86;
+                static TICKCOUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let tc = TICKCOUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if tc < 3 { tracing::warn!(tc, elapsed_us=self.split_last_tick.elapsed().as_micros(), "split loop iter"); }
                 if self.split_last_tick.elapsed().as_micros() >= 1000 {
                     self.split_last_tick = std::time::Instant::now();
                     let vec = vcpu.get_lapic().ok().map(|l| {
