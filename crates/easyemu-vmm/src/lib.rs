@@ -2460,20 +2460,7 @@ impl MicroVm {
         // through the LAPIC, and a guest that (re)programs the PIC (systemd/rc) can wedge waiting for
         // an IRQ that never arrives.
         {
-            if let Ok(mut lapic) = vcpu.get_lapic() {
-                let get = |l: &kvm_bindings::kvm_lapic_state, o: usize| -> u32 {
-                    u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8])
-                };
-                let set = |l: &mut kvm_bindings::kvm_lapic_state, o: usize, v: u32| {
-                    for (i, b) in v.to_le_bytes().iter().enumerate() { l.regs[o+i] = *b as i8; }
-                };
-                // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
-                let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
-                let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
-                set(&mut lapic, 0x350, l0);
-                set(&mut lapic, 0x360, l1);
-                let _ = vcpu.set_lapic(&lapic);
-            }
+            // (KVM_SET_LAPIC moved to AFTER set_sregs/set_regs below — see the note there.)
         }
         // qemu issues KVM_SET_VCPU_EVENTS + KVM_SET_MP_STATE after SET_LAPIC (strace-confirmed). The
         // vCPU_EVENTS reset clears the pending interrupt/NMI/SMI shadow state; MP_STATE=RUNNABLE lets
@@ -2568,6 +2555,28 @@ impl MicroVm {
             KernelFormat::Pvh => self.setup_pvh_boot(&vcpu, self.entry_rip, false)?,
             KernelFormat::Multiboot => self.setup_pvh_boot(&vcpu, self.entry_rip, true)?,
             KernelFormat::Uefi => self.setup_uefi_reset(&vcpu)?,
+        }
+        // = KVM_SET_LAPIC MUST COME AFTER SET_SREGS/SET_REGS (Cloud Hypervisor ordering) =====
+        // CH set_state() does set_sregs BEFORE set_lapic because "SET_LAPIC must come after SET_SREGS,
+        // because the latter restores the apic base msr". We used to set LAPIC BEFORE setup_long_mode()
+        // (which does set_sregs), so the SREGS write of the APIC base MSR ran after and could reset the
+        // LAPIC we configured -> the in-kernel LAPIC timer never arms. In full-irqchip the PIT masks
+        // this; in split-irqchip (no PIT) the guest freezes at "clk: Disabling unused clocks".
+        {
+            if let Ok(mut lapic) = vcpu.get_lapic() {
+                let get = |l: &kvm_bindings::kvm_lapic_state, o: usize| -> u32 {
+                    u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8])
+                };
+                let set = |l: &mut kvm_bindings::kvm_lapic_state, o: usize, v: u32| {
+                    for (i, b) in v.to_le_bytes().iter().enumerate() { l.regs[o+i] = *b as i8; }
+                };
+                // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
+                let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
+                let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
+                set(&mut lapic, 0x350, l0);
+                set(&mut lapic, 0x360, l1);
+                let _ = vcpu.set_lapic(&lapic);
+            }
         }
         // DIAG: read MSR_IA32_APICBASE (0x1B) back to confirm the LAPIC is enabled (bit 11) and in
         // x2apic mode (bit 10). If bit 11 is clear, no APIC timer can fire.
