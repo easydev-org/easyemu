@@ -631,10 +631,28 @@ fn scale(v: i64, dim: u32) -> u32 {
 /// an HTTP agent on :47590), so both deployments keep working.
 /// `agent` when there may be no VM slot: uses only the daemon-wide listener (or the forward fallback
 /// without a guest address). Used by `dispatch` before the needs-a-VM guard.
-fn agent_cmd_standalone(req: &serde_json::Value) -> String {
-    let path = req.get("agent_path").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let body = req.get("agent_body").and_then(|v| v.as_str()).unwrap_or("").to_string();
+/// Parse an easyvm `agent` request: the PATH is in `text` (easyvm client) or `agent_path` (legacy),
+/// the BODY in `agent_body` (JSON string) or `body` (JSON string or value → serialized), the timeout
+/// in `timeout_sec`. Returns (path, body, timeout_secs).
+fn parse_agent_request(req: &serde_json::Value) -> (String, String, u64) {
+    let path = req.get("text").and_then(|v| v.as_str())
+        .or_else(|| req.get("agent_path").and_then(|v| v.as_str()))
+        .unwrap_or("").to_string();
+    let body = if let Some(s) = req.get("agent_body").and_then(|v| v.as_str()) {
+        s.to_string()
+    } else {
+        match req.get("body") {
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(v) if !v.is_null() => serde_json::to_string(v).unwrap_or_default(),
+            _ => String::new(),
+        }
+    };
     let timeout = req.get("timeout_sec").and_then(|v| v.as_u64()).unwrap_or(120);
+    (path, body, timeout)
+}
+
+fn agent_cmd_standalone(req: &serde_json::Value) -> String {
+    let (path, body, timeout) = parse_agent_request(req);
     match agent_listener() {
         Some(listener) => match listener.session() {
             Some(sess) => match agent_reverse_dispatch(&sess, &path, &body, timeout) {
@@ -841,5 +859,24 @@ mod tests {
         assert_eq!(base64(b"abc"), "YWJj");
         assert_eq!(base64(b"ab"), "YWI=");
         assert_eq!(base64(b"a"), "YQ==");
+    }
+
+    #[test]
+    fn agent_request_easyvm_dropin_fields() {
+        // easyvm client: path in `text`, body in `agent_body` (JSON string).
+        let r = serde_json::json!({"command":"agent","text":"/exec","agent_body":"{\"cmd\":\"id\"}","timeout_sec":30});
+        let (p, b, t) = parse_agent_request(&r);
+        assert_eq!(p, "/exec");
+        assert_eq!(b, "{\"cmd\":\"id\"}");
+        assert_eq!(t, 30);
+        // legacy names still work.
+        let r = serde_json::json!({"agent_path":"/healthz"});
+        let (p, b, t) = parse_agent_request(&r);
+        assert_eq!((p.as_str(), b.as_str(), t), ("/healthz", "", 120));
+        // `body` as a JSON VALUE is serialized; `text` wins over `agent_path`.
+        let r = serde_json::json!({"text":"/exec","agent_path":"/x","body":{"cmd":"ls"}});
+        let (p, b, _) = parse_agent_request(&r);
+        assert_eq!(p, "/exec");
+        assert_eq!(b, "{\"cmd\":\"ls\"}");
     }
 }
