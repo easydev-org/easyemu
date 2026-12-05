@@ -534,9 +534,7 @@ if true {
         // (leaf1 ECX bit24 = 0) and the guest fell back to a PIT/LAPIC tick that does not fire once a
         // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
         // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
-        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-            && std::env::var("EASYEMU_NO_TSD").is_err()
-        {
+        if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0 {
             tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
             TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
         } else {
@@ -2585,9 +2583,8 @@ impl MicroVm {
             // the in-kernel LAPIC handles the real TSC-deadline. (If a guest chooses PIT/periodic instead,
             // it programs IOAPIC0 GSI2, which the userspace IOAPIC tick below services.)
             if let (Some(tickfd), Some(cpath)) = (mk(0), self.serial_path_for_tick.clone()) {
-                let early = std::env::var("EASYEMU_PIT_EARLY").is_ok();
                 std::thread::spawn(move || {
-                    if !uefi_tick && !early {
+                    if !uefi_tick {
                         loop {
                             if let Ok(t) = std::fs::read_to_string(&cpath) {
                                 if t.contains("Coldplug") || t.contains("Reached target") { break; }
@@ -3061,14 +3058,21 @@ impl MicroVm {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
                                 (g(0x320), g(0x380), g(0x390))
                             });
-                            // Full LAPIC IRR(0x200..0x210) and ISR(0x100..0x110) as 8 words each, then
-                            // the vector numbers that are pending/in-service, so we can see exactly
-                            // which interrupt KVM is refusing to inject into a halted vCPU.
+                            // Full LAPIC IRR (0x200..0x210) and ISR (0x100..0x110) decoded to the set of
+                            // pending / in-service vector numbers, so a stalled (HLT-parked) vCPU shows
+                            // exactly which interrupt KVM is or is not deferring.
                             let (irr, isr) = vcpu.get_lapic().ok().map(|l| {
-                                let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
-                                let mut iv=Vec::new(); let mut sv=Vec::new();
-                                for w in 0..8 { let ir=g(0x200+w*0x10); let sr=g(0x100+w*0x10);
-                                    for b in 0..32 { if ir&(1<<b)!=0 { iv.push(w*32+b); } if sr&(1<<b)!=0 { sv.push(w*32+b); } } }
+                                let g = |o: usize| u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]);
+                                let mut iv = Vec::new();
+                                let mut sv = Vec::new();
+                                for w in 0..8 {
+                                    let ir = g(0x200 + w * 0x10);
+                                    let sr = g(0x100 + w * 0x10);
+                                    for b in 0..32 {
+                                        if ir & (1 << b) != 0 { iv.push(w * 32 + b); }
+                                        if sr & (1 << b) != 0 { sv.push(w * 32 + b); }
+                                    }
+                                }
                                 (iv, sv)
                             }).unwrap_or((Vec::new(), Vec::new()));
                             tracing::warn!(rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0),
@@ -3790,6 +3794,9 @@ mod tests {
         assert_eq!(p.e820_entries, 2);
         // `boot_params` is a packed struct: read the field through a raw pointer rather than forming
         // an unaligned reference (E0793).
+        // SAFETY: `e820_table` is a fixed-size array inside the packed `boot_params`; `as_ptr().add(1)`
+        // stays within it, and `read_unaligned` reads a u64 without forming a reference to a misaligned
+        // packed field.
         let addr = unsafe {
             let base = p.e820_table.as_ptr().add(1) as *const u8;
             (base as *const u64).read_unaligned()

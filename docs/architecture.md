@@ -955,6 +955,65 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 **实测**：2-vCPU **20/20** 到 `easyvm-debian login:`（纯 irqfd 时 26/30）；1-vCPU 3/3。`EASYEMU_BSP_TICK`
 可调心跳间隔（微秒，0 关闭）。147 测试、clippy 0。
 
+> ⚠️ **修正（见下文 "D：2ms 心跳的根因调查"）**：上述 20/20 是在**被污染的共享 `debian.raw`** 上测得的
+> （每轮 `kill -9` 损坏 ext4 → journal replay 造成假象），不可信。用**每轮全新 reflink 镜像**复测的真实数字：
+> full+HB=2ms 8/8、full+HB=0 ~4/8、1-vCPU 6/6；且本机 full-irqchip 连 qemu 都 0/4，故心跳本质是绕过
+> **嵌套宿主**的 HLT 唤醒缺陷。"SMP 已稳定"应理解为"在本 runner 上靠心跳可用"，不是"零 hack 稳定"。
+
 **结论**：2-vCPU 现已稳定可用（到 login）。真·零拷贝/超低延迟仍需后续 io_uring 后端（Firecracker/CH/
 OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker 的“irqfd + 事件驱动”一致。
 
+
+### D：2ms 心跳的根因调查（2026-12，GitHub Actions 嵌套 runner）
+
+目标：判断 2ms BSP 心跳究竟是"掩盖我们自己的 bug"，还是"掩盖这台宿主的环境缺陷"，据此决定去留。
+**方法纠错（关键）**：此前所有多轮 cmdline/时钟源"结论"都建立在**同一份被污染的 `debian.raw`** 上
+——每次 `kill -9` 正写到一半就损坏 ext4，下次启动走 journal replay/fsck，表现为随机的"卡在
+`clk:`/`Watchdog remote CPU`"。这类数据全部作废。**此后一律每次全新 reflink 镜像**，结果才可信。
+
+干净镜像、同 kernel+disk、GitHub 托管 ubuntu-24.04（**嵌套 KVM**：`hypervisor` flag、`kvm_intel/nested=Y`、
+`enable_apicv=Y`）实测：
+
+| 配置（2 vCPU, smp=true） | 结果 |
+|---|---|
+| 1 vCPU（smp=false，任何配置） | **6/6** ✅ |
+| 我们 full-irqchip + HB=0 | ~4/8（不稳定） |
+| 我们 full-irqchip + HB=2ms | **8/8** ✅ |
+| 我们 split-irqchip（**含** HB） | **0/x** ❌（更深 bug，见下） |
+| qemu microvm `kernel-irqchip=on`（full） | **0/4** ❌ |
+| qemu microvm `kernel-irqchip=split`（qemu 默认） | **7/8** ✅ |
+| **Cloud Hypervisor v55.0**（split-irqchip） | **8/8** ✅ |
+
+- **卡死签名一致**：`smp: Brought up ... 2 CPUs` → `clk: Disabling unused clocks` → ~1.2s `clocksource:
+  Watchdog remote CPU 1 read timed out` →（干净停止时）两 vCPU 都停在 host `kvm_vcpu_block`（即 KVM_RUN 内 HLT），
+  BSP `irr=[]`、TSC-deadline 在未来 ~11ms，guest **硬冻结**（不是变慢）。
+- 可靠性**随心跳频率连续变化**：2ms→8/8、10ms→5/6、50ms→2/6、100ms→1/6；不同 cmdline（nohz/highres/
+  noapictimer/nohlt/clocksource=tsc|pit）、PIT 有无、APICv 开关、TSC=0 与否 **均不能解**。
+- **本机的 full-irqchip 连 qemu 都挂（0/4），而 qemu-split / CH-split 能过**。即：这台**嵌套宿主**上，
+  full in-kernel irqchip 的 "HALT vCPU 被 timer/IPI 唤醒" 不可靠——是宿主 KVM 缺陷，不是我们用错 API。
+  2ms 心跳是"把 vCPU 周期踢出 HLT、让 KVM 重检查到期事件"，等价于 halt polling，能稳定绕过它。
+
+**FC/CH 的真实做法（读源码确认）**：
+- **Firecracker = full in-kernel irqchip**（`arch/x86_64/vm.rs::setup_irqchip`：`create_irq_chip()` +
+  `create_pit2(KVM_PIT_SPEAKER_DUMMY)`），与我们默认一致，**没有** split、也**没有**任何宿主定时器踢 vCPU。
+  FC 生产在真 KVM 上跑 full+SMP。→ 说明**裸机 full-irqchip 的 HLT 唤醒是好的**，2ms 只是迁就本嵌套 runner。
+- **Cloud Hypervisor = 强制 split-irqchip**（`vmm/src/vm.rs` 里 x86_64 无条件 `enable_split_irq()`，
+  `KVM_CAP_SPLIT_IRQCHIP` + 24 pin），但 `devices/src/legacy/` **没有用户态 i8254 PIT、没有 i8259 PIC**，
+  只有一个用户态 **IOAPIC**（`devices/src/ioapic.rs`，并按客机写入的 RTE **动态** `make_routing_entry` 生成
+  `KVM_IRQ_ROUTING_MSI` 后 `KVM_SIGNAL_MSI`）。CH 的 MADT 对 IRQ4 做 source-override，**不改 GSI2/IRQ0**。
+
+**我们的 split 为什么 0/x（独立于上面 HLT 缺陷的真 bug）**：即使开心跳也挂，两 vCPU 都 HLT。与 CH 的差异：
+1. 我们的 split 装了 **"24 条静态 MSI 路由，vector 0、addr 0xFEE00000、data 0"** —— 无效路由；CH 从客机
+   编程的 RTE 动态生成带真实 vector/dest 的路由。
+2. 我们的用户态 IOAPIC0 `version=0x20`；Intel 82093AA 与 qemu 实际是 **0x11**。
+3. 我们 split 的 timer 靠 `drive_irq_lines` 每 1ms 读 IOAPIC0 GSI2 的 RTE 再 `KVM_SIGNAL_MSI`（用户态 PIT
+   替代），但这依赖 BSP 循环持续跑；若 BSP 已 HLT，同样没人投递——与上面 HLT 唤醒问题是同一根。
+
+**结论与去向**：
+- 2ms 心跳**掩盖的是宿主缺陷**（full-irqchip + 嵌套 KVM 的 HLT 唤醒），qemu-full 同机 0/4 是铁证；
+  生产是**裸机**、用 FC 同款 full-irqchip，裸机很可能**本就不需要**心跳。
+- 若要在**本 runner 上**去掉心跳，唯一被验证可行的方向是**补齐 split-irqchip 到 CH 的水平**（用户态
+  IOAPIC 动态 RTE→MSI 投递、修 version=0x11、让 timer 注入不依赖 BSP 循环），CH 同机 8/8 证明可行；
+  但不是 qemu 的"用户态 PIT/PIC"那套（FC/CH 都不做）。
+- 待办：(a) 裸机复验 full+HB=0 是否天然正常；(b) 若仍需本 runner，则按 CH 重写 split；(c) 心跳保留为
+  显式 opt-in 兜底（默认关或仅在检测到异常时开），不再作为默认 hack。
