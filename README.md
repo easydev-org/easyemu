@@ -17,12 +17,10 @@ serves a `virtio-mmio` block device, synthesizes its own ACPI (RSDP/XSDT/FADT/MA
 and an Intel MP table for the non-ACPI BSD kernels, and presents a fixed **Skylake-Client-v4** CPU
 model.
 
-**Multi-vCPU (SMP):** 1 vCPU boots fully to `login:`. 2 vCPUs also boot to `login:` (verified against
-the published `microvm-bzImage` + Debian rootfs): the AP forwards its device IO to the BSP, which owns
-the real devices — Cloud Hypervisor's shared-bus property, done by forwarding. The 2-vCPU path is not
-yet deterministic: a timing-sensitive race in very early SMP bring-up (`io scheduler ... registered`,
-≈0.14 s) makes it stall in roughly 1 in 4 runs at `RUST_LOG=warn` (rarely at `info`). See
-`docs/architecture.md` § "最新进展".
+**Multi-vCPU (SMP):** 1 vCPU boots fully to `login:`. 2 vCPUs now also boot to `login:` reliably
+(virtio completions are delivered via KVM irqfd on GSI<24, the Firecracker/CH model, plus a tiny 2 ms
+BSP heartbeat so a HLT-ed vCPU re-checks due events). Measured 2-vCPU 20/20 and 1-vCPU 3/3 against the
+published `microvm-bzImage` + Debian rootfs. See `docs/architecture.md` § "SMP 已稳定".
 
 ## Machine configuration
 

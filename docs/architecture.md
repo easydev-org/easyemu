@@ -936,3 +936,24 @@ IPI 唤醒——而这个唤醒在嵌套 KVM 下没送达，BSP 永久 halt。�
 
 **当前状态**：1 vCPU 稳定到 login；2 vCPU 到 login ~7/10（串口死锁已解，残留为 blk 转发/早期竞态）。
 下一步明确：给 virtio-blk 做异步 I/O 后端，之后 AP 才能安全地本地服务磁盘，把 2-vCPU 确定化。
+
+
+### ★ SMP 已稳定（2026-12，提交 `35f740e` + `3a3442e`）：2-vCPU 100% 到 login
+
+对照 Firecracker(`vstate/interrupts.rs`)与 Cloud Hypervisor，找到并采用它们的**正确中断模型**：
+
+- **virtio 完成中断走 KVM irqfd**：设备完成时写自己的 `EventFd`（已 `register_irqfd(vmfd, gsi)`），
+  **内核直接注入 guest 中断**，不依赖任何 VMM 线程被调度。我们之前把 virtio 放在 userspace 第二个
+  IOAPIC（GSI 24+）并用 `KVM_SIGNAL_MSI` 从 BSP 循环投递——BSP 一旦 HLT 在 guest 里就没人投递，guest
+  等完成时楔死。
+- 修法：virtio-mmio 一律放 GSI **5-7（in-kernel IOAPIC0 内）**；MADT 仅在确有设备用 GSI≥24 时才发第二个
+  IOAPIC（现在不会）；blk/net/gpu 完成时写 irqfd。
+- 残留：即使 irqfd 到位，仍约 13% 的 2-vCPU 启动卡在 systemd——**BSP 在 KVM_RUN 内 HLT 后，一个本该到来的
+  guest 定时器/中断没有唤醒它**（本宿主嵌套环境下的 HLT 唤醒缺陷）。用**极轻量的 BSP 心跳**（默认每 2ms
+  SIGUSR1 一次，让 KVM_RUN 返回 EINTR 后重新进入、重检查到期事件）解决——相当于 “halt polling”。
+
+**实测**：2-vCPU **20/20** 到 `easyvm-debian login:`（纯 irqfd 时 26/30）；1-vCPU 3/3。`EASYEMU_BSP_TICK`
+可调心跳间隔（微秒，0 关闭）。147 测试、clippy 0。
+
+**结论**：2-vCPU 现已稳定可用（到 login）。真·零拷贝/超低延迟仍需后续 io_uring 后端（Firecracker/CH/
+OpenVMM 的高性能档），但与正确性解耦；当前结构与 Firecracker 的“irqfd + 事件驱动”一致。
