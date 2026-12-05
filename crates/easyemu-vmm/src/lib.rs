@@ -873,6 +873,27 @@ impl MicroVm {
                 info = format!("{:#x}", multiboot::MB_INFO_ADDR), mods = initrd_loc.is_some(), "loaded Multiboot kernel");
             (KernelFormat::Multiboot, None, Some(entry))
         } else if is_elf {
+            // Detect ELFCLASS32 up front: linux-loader's Elf::load requires ELF64 and rejects ELF32
+            // (`InvalidProgramHeaderSize`), but qemu boots a 32-bit PVH kernel (e.g. a `gcc -m32`
+            // unikernel with a Xen PHYS32_ENTRY note). Handle ELF32 ourselves via multiboot::load_pvh32.
+            let elf32 = {
+                use std::io::{Read, Seek, SeekFrom};
+                let _ = image.seek(SeekFrom::Start(0));
+                let mut h = [0u8; 6];
+                let r = image.read_exact(&mut h).is_ok();
+                let _ = image.seek(SeekFrom::Start(0));
+                r && h[4] == 1
+            };
+            let entry = if elf32 {
+                use std::io::{Read, Seek, SeekFrom};
+                let _ = image.seek(SeekFrom::Start(0));
+                let mut all = Vec::new();
+                let _ = image.read_to_end(&mut all);
+                let e = multiboot::load_pvh32(&mem, &all)
+                    .map_err(|e| VmmError::Load(format!("PVH32 load: {e}")))?;
+                tracing::info!(pvh_entry = format!("{:#x}", e), "loaded ELF32/PVH kernel");
+                e
+            } else {
             // PVH/ELF: the loader copies each PT_LOAD segment to its p_paddr and reports the PVH
             // 32-bit entry point parsed from the ELF note.
             let loaded = linux_loader::loader::Elf::load(&*mem, None, &mut image, None)
@@ -918,6 +939,8 @@ impl MicroVm {
                     tracing::info!("zeroed ELF .bss tails");
                 }
             }
+            entry // value of the 64-bit (else) branch
+            }; // end elf32/elf64 split; `entry` is now the PVH entry either way
             (KernelFormat::Pvh, None, Some(entry))
         } else {
             // bzImage (MZ). Load per the Linux boot protocol at 1 MiB.

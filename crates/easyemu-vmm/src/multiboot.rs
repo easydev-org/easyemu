@@ -177,8 +177,66 @@ pub fn load(
     Ok(entry)
 }
 
+/// Load a 32-bit (ELFCLASS32) **PVH** kernel: copy its PT_LOAD segments to p_paddr and return the
+/// 32-bit PVH entry. The entry comes from the Xen PVH note `XEN_ELFNOTE_PHYS32_ENTRY` (type 18) in a
+/// PT_NOTE segment; if absent we fall back to e_entry. qemu's `pvh_main.c` does exactly this. This is
+/// the ELFCLASS32 path issue #8 needs — linux-loader's Elf::load requires ELF64, so we parse ELF32
+/// ourselves (reusing `load_elf32`'s segment copy + a PT_NOTE scan).
+pub fn load_pvh32(mem: &GuestMemoryMmap, image: &[u8]) -> Result<u64, MultibootError> {
+    if image.len() < 64 || &image[0..4] != b"\x7fELF" || image[4] != 1 || image[5] != 1 {
+        return Err(MultibootError::BadElf("load_pvh32: not a little-endian ELF32".into()));
+    }
+    let rd32 = |o: usize| -> u32 { u32::from_le_bytes([image[o], image[o+1], image[o+2], image[o+3]]) };
+    let rd16 = |o: usize| -> u16 { u16::from_le_bytes([image[o], image[o+1]]) };
+    let e_entry = rd32(0x18) as u64;
+    let phoff = rd32(0x1c) as usize;
+    let phentsize = rd16(0x2a) as usize;
+    let phnum = rd16(0x2c) as usize;
+    if phentsize < 32 { return Err(MultibootError::BadElf("program header too small".into())); }
+    let mut pvh_entry: Option<u64> = None;
+    for i in 0..phnum {
+        let base = phoff + i * phentsize;
+        if base + 32 > image.len() { break; }
+        let p_type = rd32(base);
+        let p_offset = rd32(base + 4) as usize;
+        let p_vaddr = rd32(base + 8) as u64;
+        let p_paddr = rd32(base + 0x0c) as u64;
+        let p_filesz = rd32(base + 0x10) as usize;
+        let p_memsz = rd32(base + 0x14) as usize;
+        let p_align = rd32(base + 0x1c) as u64;
+        if p_type == 1 {
+            // PT_LOAD
+            copy_segment(mem, image, p_offset, p_paddr, p_filesz, p_memsz)?;
+        } else if p_type == 4 {
+            // PT_NOTE: walk the note records for XEN_ELFNOTE_PHYS32_ENTRY (name "Xen", type 18).
+            let end = (p_offset + p_filesz).min(image.len());
+            let mut off = p_offset;
+            while off + 12 <= end {
+                let namesz = rd32(off) as usize;
+                let descsz = rd32(off + 4) as usize;
+                let ntype = rd32(off + 8);
+                let name_start = off + 12;
+                let desc_start = (name_start + namesz + 3) & !3usize;
+                let next = (desc_start + descsz + 3) & !3usize;
+                if name_start + namesz <= end && ntype == 18 && descsz >= 4 {
+                    let v = rd32(desc_start) as u64;
+                    // PHYS32_ENTRY may be relative to the load base; qemu treats it as an absolute
+                    // physical address when a PT_LOAD with p_paddr==0 exists, else adds p_vaddr base.
+                    // For our unikernels p_paddr == p_vaddr (identity), so use it directly if it does
+                    // not already fall inside a loaded segment.
+                    let candidate = if v < p_vaddr && p_vaddr != 0 { p_vaddr.wrapping_sub(p_vaddr) + v } else { v };
+                    let _ = p_align;
+                    pvh_entry = Some(candidate);
+                }
+                if next <= off { break; }
+                off = next;
+            }
+        }
+    }
+    Ok(pvh_entry.unwrap_or(e_entry))
+}
+
 fn load_elf32(mem: &GuestMemoryMmap, image: &[u8]) -> Result<u64, MultibootError> {
-    // Elf32_Ehdr: e_entry @0x18, e_phoff @0x1C, e_phentsize @0x2A, e_phnum @0x2C.
     let rd32 = |o: usize| -> u32 { u32::from_le_bytes([image[o], image[o+1], image[o+2], image[o+3]]) };
     let rd16 = |o: usize| -> u16 { u16::from_le_bytes([image[o], image[o+1]]) };
     let entry = rd32(0x18) as u64;
@@ -336,6 +394,60 @@ mod tests {
         assert_eq!(f & MB_FLAG_MEMORY, MB_FLAG_MEMORY);
         assert_eq!(f & MB_FLAG_MMAP, MB_FLAG_MMAP);
         assert_eq!(f & MB_FLAG_CMDLINE, MB_FLAG_CMDLINE);
+    }
+
+    #[test]
+    fn pvh32_reads_phys32_entry_note() {
+        // ELF32 with one PT_LOAD (at 1 MiB) and one PT_NOTE carrying Xen PHYS32_ENTRY (type 18).
+        let payload_paddr: u32 = 0x10_0000;
+        let entry_val: u32 = 0x10_0123;
+        let ehdr = 52usize; let phdr = 32usize; let nph = 2usize;
+        let phoff = ehdr;
+        let payload_off = ehdr + phdr * nph;
+        let payload = [0x90u8; 8];
+        let note_off = payload_off + payload.len();
+        // note: namesz=4 "Xen\0", descsz=4, type=18, then desc u32
+        let mut note = Vec::new();
+        note.extend_from_slice(&4u32.to_le_bytes()); // namesz
+        note.extend_from_slice(&4u32.to_le_bytes()); // descsz
+        note.extend_from_slice(&18u32.to_le_bytes()); // type = PHYS32_ENTRY
+        note.extend_from_slice(b"Xen\0");
+        note.extend_from_slice(&entry_val.to_le_bytes());
+        let mut img = vec![0u8; note_off + note.len()];
+        img[0..4].copy_from_slice(b"\x7fELF"); img[4] = 1; img[5] = 1;
+        img[0x18..0x1c].copy_from_slice(&0u32.to_le_bytes()); // e_entry (wrong on purpose)
+        img[0x1c..0x20].copy_from_slice(&(phoff as u32).to_le_bytes());
+        img[0x2a..0x2c].copy_from_slice(&(phdr as u16).to_le_bytes());
+        img[0x2c..0x2e].copy_from_slice(&(nph as u16).to_le_bytes());
+        // ph0: PT_LOAD
+        let p0 = phoff;
+        img[p0..p0+4].copy_from_slice(&1u32.to_le_bytes());
+        img[p0+4..p0+8].copy_from_slice(&(payload_off as u32).to_le_bytes());
+        img[p0+0x0c..p0+0x10].copy_from_slice(&payload_paddr.to_le_bytes());
+        img[p0+0x10..p0+0x14].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        img[p0+0x14..p0+0x18].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+        img[payload_off..payload_off+payload.len()].copy_from_slice(&payload);
+        // ph1: PT_NOTE
+        let p1 = phoff + phdr;
+        img[p1..p1+4].copy_from_slice(&4u32.to_le_bytes());
+        img[p1+4..p1+8].copy_from_slice(&(note_off as u32).to_le_bytes());
+        img[p1+0x10..p1+0x14].copy_from_slice(&(note.len() as u32).to_le_bytes());
+        img[note_off..note_off+note.len()].copy_from_slice(&note);
+
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x20_0000)]).unwrap();
+        let entry = load_pvh32(&mem, &img).unwrap();
+        assert_eq!(entry, entry_val as u64, "PHYS32_ENTRY from the note");
+        let mut got = [0u8; 8];
+        mem.read_slice(&mut got, GuestAddress(payload_paddr as u64)).unwrap();
+        assert_eq!(got, [0x90u8; 8], "PT_LOAD copied");
+    }
+
+    #[test]
+    fn pvh32_rejects_elf64() {
+        let mut img = vec![0u8; 64];
+        img[0..4].copy_from_slice(b"\x7fELF"); img[4] = 2; img[5] = 1;
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        assert!(load_pvh32(&mem, &img).is_err());
     }
 
     #[test]
