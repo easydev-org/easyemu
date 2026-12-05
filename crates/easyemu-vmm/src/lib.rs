@@ -614,10 +614,10 @@ if true {
             e.gsi = gsi;
             e.type_ = kvm_bindings::KVM_IRQ_ROUTING_MSI;
             e.flags = 0;
-            // Fixed delivery, physical destination LAPIC 0 (BSP), vector 0 (the userspace IOAPIC sets the
-            // real vector via the MSI data it signals; the route just names the GSI->LAPIC mapping).
+            // qemu sets the reserved split MSI routes with address_lo=0/data=0 (a pure reservation;
+            // the real address/vector is supplied per-call to KVM_SIGNAL_MSI). Match it.
             e.u.msi = kvm_bindings::kvm_irq_routing_msi {
-                address_lo: 0xFEE0_0000,
+                address_lo: 0,
                 address_hi: 0,
                 data: 0,
                 ..Default::default()
@@ -2591,10 +2591,12 @@ impl MicroVm {
                     for (i, b) in v.to_le_bytes().iter().enumerate() { l.regs[o+i] = *b as i8; }
                 };
                 // APIC_LVT0=0x350 (delivery mode bits 8-10: 0b111=ExtINT), APIC_LVT1=0x360 (NMI=0b100).
-                let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
-                let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
-                set(&mut lapic, 0x350, l0);
-                set(&mut lapic, 0x360, l1);
+                if std::env::var("EASYEMU_NO_LVT_FORCE").is_err() {
+                    let l0 = get(&lapic, 0x350) & !0x700 | (0x7 << 8);
+                    let l1 = get(&lapic, 0x360) & !0x700 | (0x4 << 8);
+                    set(&mut lapic, 0x350, l0);
+                    set(&mut lapic, 0x360, l1);
+                }
                 let _ = vcpu.set_lapic(&lapic);
             }
             // split-irqchip + qemu parity: qemu issues KVM_SET_VAPIC_ADDR on each vCPU (strace #38),
