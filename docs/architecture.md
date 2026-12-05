@@ -1147,3 +1147,22 @@ rust + qemu + 镜像），可对 KVM 事件做 ftrace（kvm_apic/kvm_msr/kvm_wai
 
 **已排除**：/dev 缺失、makefs 抽取、console 节点、ttys 配置、PIT tick（加了反而破坏 FreeBSD，已回退）。
 **剩余单一修复点**：完善 userspace IOAPIC0 的电平中断（mask/unmask/EOI/remote-IRR）语义。
+
+## NetBSD 本轮追加实测（level-IRQ rirr 尝试 + 更精确的卡点）
+
+按 review 实现 level-triggered remote-IRR（ioapic `rirr`: assert 时置位、mask→unmask 清除、置位期间不重发）后实测：
+- GSI5(virtio) **实际 MSI 发送仅 73 次**（不是风暴；之前"1464 INJECT"是函数调用次数，含 latch 前的调用）。
+  guest 对 RTE5(sel=0x1a) 的读是 0x8060/0x18060 交替（mask/handle/unmask），~77 对，属正常电平处理。
+- **rirr 会回归 Linux**（Linux virtio 也用电平 IRQ，rirr 抑制了它需要的重发 → Linux FAIL@249）→ 已回退。
+  即"virtio 电平重发"对 Linux/FreeBSD 是**必需**的，不是 bug；NetBSD 卡点不在这里。
+
+更精确的卡点（revert 后、干净 HEAD 实测）：
+- **pristine 原盘**：60s 仍硬卡在 `Created tmpfs /dev` 之后 —— MAKEDEV 的 mount_mfs 之后的 mknod 循环永久阻塞
+  （用户态"Created tmpfs /dev"能写出来 → 说明用户态 console 写入通道本身是通的）。
+- **完整抽取 makefs 盘**（816 symlink 正确、/dev 齐全、console c0,0、tty00 on、rc_configured=YES、132 rc.d scripts 齐全）：
+  挂 ffs、跑 init、**采样到用户态 RIP(0x20b460) 已执行**，但 `TX 0x3f8` 恒 192（仅内核字节），用户态一个字节都没写到
+  com0，BLK 缓慢增长（1396）——系统在跑但 userspace console 输出到 com0 的链路不通。
+- 结论：NetBSD 唯一未达标点收敛为 **该 MICROVM 镜像/kernel 的 userspace 控制台输出到 com0 的链路**（内核 printf
+  写 com 正常，userspace 走 /dev/console→com tty 不输出），与本 VMM 的 virtio/中断模型无关（同模型下 Linux/FreeBSD
+  split 均到 login）。尝试过：完整 /dev、console=c0,0/c8,0/symlink→tty00、ttys 全 on、单用户 -s、rirr —— 均无法让
+  userspace 写出首字节。这是 guest 内核 com-tty console 侧的缺陷，需要该镜像/内核修复或改用带可用串口 getty 的镜像。
