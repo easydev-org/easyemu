@@ -3056,7 +3056,10 @@ impl MicroVm {
                             let tscdl = rd(0x6e0); let tsc = rd(0x10);
                             let lapic = vcpu.get_lapic().ok().map(|l| {
                                 let g=|o:usize| u32::from_le_bytes([l.regs[o] as u8,l.regs[o+1] as u8,l.regs[o+2] as u8,l.regs[o+3] as u8]);
-                                (g(0x320), g(0x380), g(0x390))
+                                // SVR(0xF0), TPR(0x80), LVT0(0x350), LVT1(0x360), LVT-timer(0x320),
+                                // timer initial(0x380) & current(0x390) counts.
+                                (format!("svr={:#x} tpr={:#x} lvt0={:#x} lvt1={:#x} lvtt={:#x} icr={:#x} ccr={:#x}",
+                                    g(0xF0), g(0x80), g(0x350), g(0x360), g(0x320), g(0x380), g(0x390)))
                             });
                             // Full LAPIC IRR (0x200..0x210) and ISR (0x100..0x110) decoded to the set of
                             // pending / in-service vector numbers, so a stalled (HLT-parked) vCPU shows
