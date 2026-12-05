@@ -166,6 +166,10 @@ static LAST_EXIT_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 /// not hammer KVM_RUN during the BSP's guest setup, which was one source of an early-boot race.
 static BSP_ENTERED_GUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Result of servicing one vCPU exit.
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum ExitAction { Continue, Stop }
+
 fn now_millis() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
 }
@@ -1817,6 +1821,533 @@ impl MicroVm {
         false
     }
 
+    /// Service one vCPU exit against the devices. Called with `&mut self` (the shared machine) from
+    /// the vCPU thread that took the exit — the Firecracker/Cloud Hypervisor model: every vCPU thread
+    /// services its OWN MMIO/PIO exits against the same devices, no forwarding to another thread.
+    fn handle_exit(&mut self, ex: VcpuExit) -> ExitAction {
+        match ex {
+        VcpuExit::IoOut(_a, _d) if tracing::enabled!(tracing::Level::DEBUG) => {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
+            }
+        }
+        VcpuExit::IoOut(addr, data) => {
+            // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
+            if addr == 0x402 {
+                if let Some(arc) = self.serial.as_ref() {
+                    if let Ok(mut f) = arc.lock() {
+                        let _ = f.write_all(data);
+                        let _ = f.flush();
+                    }
+                }
+                return ExitAction::Continue;
+            }
+            if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
+                tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
+            }
+            // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
+            if acpi_pm::AcpiPm::owns(addr) {
+                if data.len() >= 2 && (addr == 0x600 || addr == 0x602 || addr == 0x604) {
+                    // 16-bit write at the register base.
+                    let v = u16::from_le_bytes([data[0], data[1]]);
+                    match addr {
+                        0x600 => { self.acpi_pm.write(0x600, v as u8); self.acpi_pm.write(0x601, (v >> 8) as u8); }
+                        0x602 => { self.acpi_pm.write(0x602, v as u8); self.acpi_pm.write(0x603, (v >> 8) as u8); }
+                        0x604 => self.acpi_pm.write_cnt(v),
+                        _ => {}
+                    }
+                } else {
+                    for (i, &b) in data.iter().enumerate() { self.acpi_pm.write(addr + i as u16, b); }
+                }
+                if self.acpi_pm.power_off {
+                    tracing::info!("guest requested ACPI S5 poweroff");
+                    return ExitAction::Stop;
+                }
+                return ExitAction::Continue;
+            }
+            // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
+            if addr == 0xB2 {
+                if let Some(&b) = data.first() { self.acpi_pm.smi_command(b); }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(val = ?data, "SMI_CMD 0xB2");
+                }
+                return ExitAction::Continue;
+            }
+            // = Port 0x92 (A20 / fast reset): accept silently ======================
+            if addr == 0x92 { return ExitAction::Continue; }
+            // = ISA DMA controller (8237) ==========================================
+            if dma::Dma8237::owns(addr) {
+                for &b in data { self.dma.write(addr, b); }
+                return ExitAction::Continue;
+            }
+            // = CMOS/RTC index (0x70) / data (0x71) =================================
+            if addr == 0x70 { if let Some(&b) = data.first() { self.cmos.write_index(b); } return ExitAction::Continue; }
+            if addr == 0x71 { if let Some(&b) = data.first() { self.cmos.write_data(b); } return ExitAction::Continue; }
+            // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
+            // little-endian (LSB first). Parse LE, not BE. ==========================
+            if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
+                let mut v = 0u16;
+                for (i, &b) in data.iter().take(2).enumerate() { v |= (b as u16) << (8 * i); }
+                self.fw_cfg.as_mut().unwrap().write_selector(v);
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
+                }
+                return ExitAction::Continue;
+            }
+            // = fw_cfg DMA address register (0x514..0x51b) =========================
+            // Firmware writes the HIGH dword to 0x514, then the LOW dword to 0x518, which
+            // triggers the transfer. Support the split (two 4-byte) and single 8-byte forms.
+            if self.fw_cfg.is_some()
+                && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+            {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "fw_cfg DMA WR");
+                }
+                if data.len() >= 8 && addr == fw_cfg::DMA_PORT {
+                    let mut v = 0u64;
+                    for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
+                    let fa = self.fw_cfg.as_mut().unwrap();
+                    fa.write_dma(v);
+                    fa.dma_transfer(&self.memory);
+                } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
+                    let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)"); }
+                    self.fw_cfg.as_mut().unwrap().set_dma_high(v);
+                } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
+                    let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)"); }
+                    let fa = self.fw_cfg.as_mut().unwrap();
+                    fa.set_dma_low(v);
+                    fa.dma_transfer(&self.memory);
+                }
+                return ExitAction::Continue;
+            }
+            // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
+            if let Some(br) = self.pci.as_mut() {
+                if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
+                    br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
+                    }
+                    return ExitAction::Continue;
+                }
+                if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
+                    let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                    if en {
+                        // Fold the byte lane (0xCFC..0xCFF) into the config offset and shift
+                        // the written value into place, so `outw 0xCFE` targets DeviceID etc.
+                        let lane = (addr - pci::CONFIG_DATA) as u8;
+                        let coff = reg.wrapping_add(lane);
+                        let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                        let val = raw << (8 * lane.min(3) as u32);
+                        br.write_config(bus, dev, func, coff, data.len(), val);
+                    }
+                    return ExitAction::Continue;
+                }
+            }
+            // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
+            // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
+            // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
+            // sees a consistent chip.
+            if let Some(off) = uart8250::port_offset(addr) {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
+                    // driver that would use IRQs onto pure polling (IER always reads 0).
+                    if off == 0 {
+                        if let Some(arc) = self.serial.as_ref() {
+                            if let Ok(mut f) = arc.lock() { use std::io::Write; let _ = f.write_all(&data); let _ = f.flush(); }
+                        }
+                    }
+                } else {
+                    for &b in data {
+                        self.uart.lock().unwrap_or_else(|e| e.into_inner()).write(off, b);
+                    }
+                }
+            } else {
+                // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
+                // legacy ones); we only warn, throttled, so a silent model gap is visible.
+                warn_unmodeled_io("out", addr);
+            }
+        }
+        VcpuExit::IoIn(addr, data) if tracing::enabled!(tracing::Level::DEBUG) => {
+            static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
+                tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
+            }
+            let v = match addr {
+                0x3f8 => self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or(0),
+                0x3fd => { let dr = if self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {0u8} else {1}; 0x60|dr },
+                0x3f8..=0x3ff => 0x60,
+                _ => 0xff,
+            };
+            for b in data.iter_mut() { *b = v; }
+        }
+        VcpuExit::IoIn(addr, data) => {
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n % 400000 == 0 {
+                    tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
+                }
+            }
+            // = ACPI PM block (0x600-0x60f) debug =================================
+            if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
+                tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
+            }
+            // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
+            if acpi_pm::AcpiPm::owns(addr) {
+                // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
+                let overflow = {
+                    use std::sync::OnceLock;
+                    static START: OnceLock<std::time::Instant> = OnceLock::new();
+                    let t0 = START.get_or_init(std::time::Instant::now);
+                    let ns = t0.elapsed().as_nanos() as u64;
+                    let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
+                    ticks & (1 << 23) != 0
+                };
+                for (i, b) in data.iter_mut().enumerate() {
+                    *b = self.acpi_pm.read(addr + i as u16, overflow);
+                }
+                return ExitAction::Continue;
+            }
+            // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
+            if addr == 0x608 {
+                use std::sync::OnceLock;
+                static START: OnceLock<std::time::Instant> = OnceLock::new();
+                let t0 = START.get_or_init(std::time::Instant::now);
+                let ns = t0.elapsed().as_nanos() as u64;
+                // PM timer counts at 3.579545 MHz = 3579545 ticks/s. It is a 24-bit
+                // register (qemu acpi_pm_tmr_get(): `return d & 0xffffff`); returning the
+                // full 32-bit counter makes OVMF's MicroSecondDelay arithmetic see a wrapped
+                // value above bit 23 and never terminate its delay loop (measured).
+                let ticks = ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF;
+        
+                let bytes = ticks.to_le_bytes();
+                for (i, b) in data.iter_mut().enumerate() { *b = bytes.get(i).copied().unwrap_or(0); }
+                return ExitAction::Continue;
+            }
+            // = ISA DMA controller (8237) read =====================================
+            if dma::Dma8237::owns(addr) {
+                // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
+                // port twice and needs the two reads to differ. Return a free-running counter
+                // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
+                if addr == 0x0 && tracing::enabled!(tracing::Level::DEBUG) {
+                    static CTR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+                    let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    for b in data.iter_mut() { *b = v; }
+                    return ExitAction::Continue;
+                }
+                let v = self.dma.read(addr);
+                for b in data.iter_mut() { *b = v; }
+                return ExitAction::Continue;
+            }
+            // = CMOS/RTC data read (0x71) ==========================================
+            if addr == 0x71 {
+                let v = self.cmos.read_data();
+                for b in data.iter_mut() { *b = v; }
+                return ExitAction::Continue;
+            }
+            // = fw_cfg data port (0x511): next byte of the selected item ============
+            if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
+                for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let (k, off) = { let f = self.fw_cfg.as_ref().unwrap(); (f.cur_key(), f.cur_offset()) };
+                    tracing::info!(key = format!("{:#x}", k), off, len = data.len(), "fw_cfg data RD");
+                }
+                return ExitAction::Continue;
+            }
+            // = fw_cfg DMA signature read (0x514..0x51b): "QEMU CFG" ================
+            if self.fw_cfg.is_some()
+                && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
+            {
+                let rel = (addr - fw_cfg::DMA_PORT) as usize;
+                let sig = fw_cfg::DMA_SIGNATURE.to_be_bytes(); // bytes as laid out in memory
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = sig.get(rel + k).copied().unwrap_or(0);
+                }
+                return ExitAction::Continue;
+            }
+            // = PCI legacy config data read (0xCFC..0xCFF) ==========================
+            if let Some(br) = self.pci.as_mut() {
+                if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
+                    let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
+                    // The port address within 0xCFC..0xCFF selects the byte lane inside the
+                    // 32-bit config DWORD. OVMF reads the DeviceID with `inw 0xCFE` (lane 2);
+                    // ignoring the lane returned the VendorID instead (measured: it looped
+                    // reading 0x8086 as the device id). Fold the lane into the config offset.
+                    let lane = (addr - pci::CONFIG_DATA) as u8;
+                    let coff = reg.wrapping_add(lane);
+                    let v = if en { br.read_config(bus, dev, func, coff, data.len()) } else { 0xFFFF_FFFF };
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", coff),
+                            val = format!("{:#x}", v), "CFC RD");
+                    }
+                    for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
+                    return ExitAction::Continue;
+                }
+            }
+            // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
+            // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
+            // returns 0xFF ("nothing there") - the honest value of an absent device - and we
+            // warn (throttled) so a model gap is observable instead of a silent stall.
+            if let Some(off) = uart8250::port_offset(addr) {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
+                    // IIR(2)=no-int; else 0.
+                    let rxbyte = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+                    let v = match off {
+                        0 => rxbyte.unwrap_or(0),
+                        1 => 0,
+                        2 => 0x01,
+                        5 => if rxbyte.is_some() { 0x61 } else { 0x60 },
+                        _ => 0,
+                    };
+                    for b in data.iter_mut() { *b = v; }
+                    return ExitAction::Continue;
+                }
+                // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
+                // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
+                let incoming: Vec<u8> = {
+                    let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
+                    if q.is_empty() { Vec::new() } else { q.drain(..).collect() }
+                };
+                let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+                if !incoming.is_empty() {
+                    u.enqueue_input(&incoming);
+                }
+                let v = u.read(off);
+                // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
+                // so the level-triggered GSI4 can be re-raised on the next event.
+                if off == 2 {
+                    u.irq.store(false, std::sync::atomic::Ordering::SeqCst);
+                }
+                for b in data.iter_mut() {
+                    *b = v;
+                }
+            } else {
+                warn_unmodeled_io("in", addr);
+                for b in data.iter_mut() {
+                    *b = 0xff;
+                }
+            }
+        }
+        VcpuExit::MmioRead(addr, data) => {
+            // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
+            if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
+                if let Some(br) = self.pci.as_mut() {
+                    let o = addr - self.ecam_base;
+                    let bus = ((o >> 20) & 0xff) as u8;
+                    let dev = ((o >> 15) & 0x1f) as u8;
+                    let func = ((o >> 12) & 0x7) as u8;
+                    // The config-space byte offset is the low 12 bits. Do NOT mask to 0xFC:
+                    // firmware reads the 3-byte ClassCode at offset 0x09 (NvmExpressDxe's
+                    // Supported()), and a 3-byte read at 0x09 must return pi/sub/cls. Masking
+                    // to 0xFC turned 0x09 into 0x08 and returned rev/pi/sub, making the NVMe
+                    // class code wrong -> the driver returned UNSUPPORTED and never bound.
+                    let reg = (o & 0xfff) as u8;
+                    let v = br.read_config(bus, dev, func, reg, data.len());
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(b = bus, d = dev, f = func,
+                            off = format!("{:#x}", reg), val = format!("{:#x}", v), "ECAM RD");
+                    }
+                    for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
+                } else { for b in data.iter_mut() { *b = 0xff; } }
+                return ExitAction::Continue;
+            }
+            if tracing::enabled!(tracing::Level::DEBUG) {
+                tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
+            }
+            // = PCI MMIO BAR read =================================================
+            let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
+            if let Some((si, bar, off)) = mmio_hit {
+                if let Some(pb) = self.pci.as_mut() {
+                    pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
+                }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(bar, off = format!("{:#x}", off), len = data.len(), "BAR RD");
+                }
+                return ExitAction::Continue;
+            }
+            // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
+            if ged::Ged::owns(addr) {
+                self.ged.read(addr, &mut data[..]);
+                return ExitAction::Continue;
+            }
+            // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
+            if ioapic::IoApic2::owns(addr) {
+                self.ioapic2.read(addr, &mut data[..]);
+                return ExitAction::Continue;
+            }
+            // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
+            // KVM's split irqchip has no in-kernel IOAPIC0, so the guest's IOAPIC0 MMIO would
+            // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
+            // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
+            if self.split_irqchip && self.ioapic0.owns_addr(addr) {
+                self.ioapic0.read(addr, &mut data[..]);
+                return ExitAction::Continue;
+            }
+            // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
+            let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+            if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
+                if let Some(t) = self.tpm.as_mut() { t.read(tpm_off, data); }
+                return ExitAction::Continue;
+            }
+            let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
+            let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+            let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+            let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+            let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+            let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+            let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
+            if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+                if let Some(g) = self.gpu.as_ref() { g.read(gpu_off, data); }
+            } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+                if let Some(k) = self.input_kbd.as_ref() { k.read(kbd_off, data); }
+            } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+                if let Some(t) = self.input_tab.as_ref() { t.read(tab_off, data); }
+            } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+                if let Some(b) = self.balloon.as_ref() { b.read(balloon_off, data); }
+            } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+                if let Some(b) = self.hot_blk.as_ref() { b.read(hot_off, data); }
+            } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                if let Some(n) = self.net.as_ref() { n.read(net_off, data); }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(off = format!("{:#x}", net_off),
+                        val = format!("{:#x}", data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32)), "NET RD");
+                }
+            } else if blk_off < VIRTIO_MMIO_LEN {
+                if let Some(blk) = self.blk.as_ref() {
+                    blk.read(blk_off, data);
+                } else {
+                    for b in data.iter_mut() { *b = 0; }
+                }
+            } else {
+                for b in data.iter_mut() { *b = 0xff; }
+            }
+        }
+        VcpuExit::MmioWrite(addr, data) => {
+            // = PCI ECAM window write =============================================
+            if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
+                if let Some(br) = self.pci.as_mut() {
+                    let o = addr - self.ecam_base;
+                    let bus = ((o >> 20) & 0xff) as u8;
+                    let dev = ((o >> 15) & 0x1f) as u8;
+                    let func = ((o >> 12) & 0x7) as u8;
+                    // Keep the exact byte offset (see the read path); masking to 0xFC broke
+                    // 3-byte ClassCode accesses (NvmExpressDxe Supported()).
+                    let reg = (o & 0xfff) as u8;
+                    let mut v = [0u8; 4];
+                    for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
+                    if tracing::enabled!(tracing::Level::DEBUG) {
+                        tracing::info!(d = dev, off = format!("{:#x}", reg),
+                            val = format!("{:#x}", u32::from_le_bytes(v)), "ECAM WR");
+                    }
+                    br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
+                }
+                return ExitAction::Continue;
+            }
+            // = PCI MMIO BAR access (device registers) =============================
+            let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
+            if let Some((si, bar, off)) = mmio_hit {
+                if let Some(pb) = self.pci.as_mut() {
+                    pb.slots[si].dev_obj.mmio_write(bar, off, data, &self.memory);
+                }
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
+                }
+                // A BAR write can complete a device command and raise an MSI (e.g. NVMe
+                // doorbell -> command done). Inject it now.
+                self.drain_pci_msi();
+                return ExitAction::Continue;
+            }
+            // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
+            if ged::Ged::owns(addr) {
+                self.ged.write(addr, data);
+                if self.ged.power_off {
+                    tracing::info!("guest requested poweroff via ACPI GED");
+                    return ExitAction::Stop;
+                }
+                if self.ged.reset {
+                    tracing::info!("guest requested reset via ACPI GED (unsupported)");
+                    self.ged.reset = false;
+                }
+                return ExitAction::Continue;
+            }
+            // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
+            if ioapic::IoApic2::owns(addr) {
+                self.ioapic2.write(addr, data);
+                return ExitAction::Continue;
+            }
+            // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
+            if self.split_irqchip && self.ioapic0.owns_addr(addr) {
+                self.ioapic0.write(addr, data);
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let v = data.iter().take(4).enumerate().fold(0u32, |a,(i,b)| a|((*b as u32)<<(8*i)));
+                    tracing::info!(addr=format!("{:#x}",addr), val=format!("{:#x}",v), sel=self.ioapic0.sel(), "IOAPIC0 WR");
+                }
+                return ExitAction::Continue;
+            }
+            // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
+            let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
+            if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
+                if let Some(t) = self.tpm.as_mut() { t.write(tpm_off, data); }
+                return ExitAction::Continue;
+            }
+            let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
+            let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
+            let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
+            let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
+            let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
+            let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
+            let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
+            if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
+                if tracing::enabled!(tracing::Level::DEBUG) {
+                    let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
+                    tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
+                }
+                if let Some(g) = self.gpu.as_mut() { g.write(gpu_off, data, &self.memory); }
+            } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
+                if let Some(k) = self.input_kbd.as_mut() { k.write(kbd_off, data, &self.memory); }
+            } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
+                if let Some(t) = self.input_tab.as_mut() { t.write(tab_off, data, &self.memory); }
+            } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
+                if let Some(b) = self.balloon.as_mut() { b.write(balloon_off, data, &self.memory); }
+            } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
+                if let Some(b) = self.hot_blk.as_mut() { b.write(hot_off, data, &self.memory); }
+            } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
+                if let Some(n) = self.net.as_mut() { n.write(net_off, data, &self.memory); }
+            } else if blk_off < VIRTIO_MMIO_LEN {
+                self.blk.as_mut().map(|b| b.write(blk_off, data, &self.memory));
+            }
+        }
+        VcpuExit::Shutdown => {
+            tracing::warn!("guest shutdown (triple fault)");
+            return ExitAction::Stop;
+        }
+        VcpuExit::Hlt => {
+            // with an in-kernel irqchip KVM should block inside KVM_RUN on HLT, not return;
+            // if it returns here, the guest HLT'd and needs a wakeup interrupt.
+            tracing::info!("guest HLT (waiting for an interrupt)");
+            return ExitAction::Stop;
+        }
+        VcpuExit::Debug(_) => {
+            // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
+            // this exit should not occur; if it does, just continue.
+        }
+        VcpuExit::IrqWindowOpen => {
+            tracing::debug!("irq window open");
+        }
+        VcpuExit::Intr => {
+            tracing::debug!("guest interrupt window");
+        }
+        other => {
+            let _ = &other;
+        }
+        }
+        ExitAction::Continue
+    }
+
     pub fn run(&mut self) -> Result<(), VmmError> {
         SHUTDOWN.store(false, std::sync::atomic::Ordering::SeqCst);
         VM_STOP.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2516,536 +3047,8 @@ impl MicroVm {
                     VcpuExit::Intr => 6, _ => 7,
                 })
             } else { None };
-            match ex {
-                VcpuExit::IoOut(_a, _d) if tracing::enabled!(tracing::Level::DEBUG) => {
-                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                        tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
-                    }
-                }
-                VcpuExit::IoOut(addr, data) => {
-                    // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
-                    if addr == 0x402 {
-                        if let Some(arc) = self.serial.as_ref() {
-                            if let Ok(mut f) = arc.lock() {
-                                let _ = f.write_all(data);
-                                let _ = f.flush();
-                            }
-                        }
-                        continue;
-                    }
-                    if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
-                        tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
-                    }
-                    // = ACPI fixed-hardware PM block (PM1a_EVT 0x600, PM1a_CNT 0x604) =======
-                    if acpi_pm::AcpiPm::owns(addr) {
-                        if data.len() >= 2 && (addr == 0x600 || addr == 0x602 || addr == 0x604) {
-                            // 16-bit write at the register base.
-                            let v = u16::from_le_bytes([data[0], data[1]]);
-                            match addr {
-                                0x600 => { self.acpi_pm.write(0x600, v as u8); self.acpi_pm.write(0x601, (v >> 8) as u8); }
-                                0x602 => { self.acpi_pm.write(0x602, v as u8); self.acpi_pm.write(0x603, (v >> 8) as u8); }
-                                0x604 => self.acpi_pm.write_cnt(v),
-                                _ => {}
-                            }
-                        } else {
-                            for (i, &b) in data.iter().enumerate() { self.acpi_pm.write(addr + i as u16, b); }
-                        }
-                        if self.acpi_pm.power_off {
-                            tracing::info!("guest requested ACPI S5 poweroff");
-                            return Ok(());
-                        }
-                        continue;
-                    }
-                    // = ACPI SMI command port (0xB2): ACPI_ENABLE/ACPI_DISABLE =================
-                    if addr == 0xB2 {
-                        if let Some(&b) = data.first() { self.acpi_pm.smi_command(b); }
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(val = ?data, "SMI_CMD 0xB2");
-                        }
-                        continue;
-                    }
-                    // = Port 0x92 (A20 / fast reset): accept silently ======================
-                    if addr == 0x92 { continue; }
-                    // = ISA DMA controller (8237) ==========================================
-                    if dma::Dma8237::owns(addr) {
-                        for &b in data { self.dma.write(addr, b); }
-                        continue;
-                    }
-                    // = CMOS/RTC index (0x70) / data (0x71) =================================
-                    if addr == 0x70 { if let Some(&b) = data.first() { self.cmos.write_index(b); } continue; }
-                    if addr == 0x71 { if let Some(&b) = data.first() { self.cmos.write_data(b); } continue; }
-                    // = fw_cfg selector port (0x510): the guest `outw`s the key, so the bytes arrive
-                    // little-endian (LSB first). Parse LE, not BE. ==========================
-                    if addr == fw_cfg::SELECTOR_PORT && self.fw_cfg.is_some() {
-                        let mut v = 0u16;
-                        for (i, &b) in data.iter().take(2).enumerate() { v |= (b as u16) << (8 * i); }
-                        self.fw_cfg.as_mut().unwrap().write_selector(v);
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(key = format!("{:#x}", v), "fw_cfg SELECT");
-                        }
-                        continue;
-                    }
-                    // = fw_cfg DMA address register (0x514..0x51b) =========================
-                    // Firmware writes the HIGH dword to 0x514, then the LOW dword to 0x518, which
-                    // triggers the transfer. Support the split (two 4-byte) and single 8-byte forms.
-                    if self.fw_cfg.is_some()
-                        && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
-                    {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "fw_cfg DMA WR");
-                        }
-                        if data.len() >= 8 && addr == fw_cfg::DMA_PORT {
-                            let mut v = 0u64;
-                            for (i, &b) in data.iter().take(8).enumerate() { v |= (b as u64) << (8 * i); }
-                            let fa = self.fw_cfg.as_mut().unwrap();
-                            fa.write_dma(v);
-                            fa.dma_transfer(&self.memory);
-                        } else if data.len() == 4 && addr == fw_cfg::DMA_PORT {
-                            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA HIGH(0x514)"); }
-                            self.fw_cfg.as_mut().unwrap().set_dma_high(v);
-                        } else if data.len() == 4 && addr == fw_cfg::DMA_PORT + 4 {
-                            let v = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if tracing::enabled!(tracing::Level::DEBUG) { tracing::info!(val = format!("{:#x}", v), "DMA LOW(0x518)"); }
-                            let fa = self.fw_cfg.as_mut().unwrap();
-                            fa.set_dma_low(v);
-                            fa.dma_transfer(&self.memory);
-                        }
-                        continue;
-                    }
-                    // = PCI legacy config mechanism (0xCF8 address latch, 0xCFC data) ==========
-                    if let Some(br) = self.pci.as_mut() {
-                        if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
-                            br.addr_latch = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                tracing::info!(addr = format!("{:#x}", br.addr_latch), "CF8 WR");
-                            }
-                            continue;
-                        }
-                        if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
-                            let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
-                            if en {
-                                // Fold the byte lane (0xCFC..0xCFF) into the config offset and shift
-                                // the written value into place, so `outw 0xCFE` targets DeviceID etc.
-                                let lane = (addr - pci::CONFIG_DATA) as u8;
-                                let coff = reg.wrapping_add(lane);
-                                let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
-                                let val = raw << (8 * lane.min(3) as u32);
-                                br.write_config(bus, dev, func, coff, data.len(), val);
-                            }
-                            continue;
-                        }
-                    }
-                    // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
-                    // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
-                    // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
-                    // sees a consistent chip.
-                    if let Some(off) = uart8250::port_offset(addr) {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
-                            // driver that would use IRQs onto pure polling (IER always reads 0).
-                            if off == 0 {
-                                if let Some(arc) = self.serial.as_ref() {
-                                    if let Ok(mut f) = arc.lock() { use std::io::Write; let _ = f.write_all(&data); let _ = f.flush(); }
-                                }
-                            }
-                        } else {
-                            for &b in data {
-                                self.uart.lock().unwrap_or_else(|e| e.into_inner()).write(off, b);
-                            }
-                        }
-                    } else {
-                        // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
-                        // legacy ones); we only warn, throttled, so a silent model gap is visible.
-                        warn_unmodeled_io("out", addr);
-                    }
-                }
-                VcpuExit::IoIn(addr, data) if tracing::enabled!(tracing::Level::DEBUG) => {
-                    static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                        tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
-                    }
-                    let v = match addr {
-                        0x3f8 => self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front().unwrap_or(0),
-                        0x3fd => { let dr = if self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {0u8} else {1}; 0x60|dr },
-                        0x3f8..=0x3ff => 0x60,
-                        _ => 0xff,
-                    };
-                    for b in data.iter_mut() { *b = v; }
-                }
-                VcpuExit::IoIn(addr, data) => {
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                        let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if n % 400000 == 0 {
-                            tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
-                        }
-                    }
-                    // = ACPI PM block (0x600-0x60f) debug =================================
-                    if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
-                        tracing::info!(port = format!("{:#x}", addr), len = data.len(), "PM IN");
-                    }
-                    // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
-                    if acpi_pm::AcpiPm::owns(addr) {
-                        // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
-                        let overflow = {
-                            use std::sync::OnceLock;
-                            static START: OnceLock<std::time::Instant> = OnceLock::new();
-                            let t0 = START.get_or_init(std::time::Instant::now);
-                            let ns = t0.elapsed().as_nanos() as u64;
-                            let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
-                            ticks & (1 << 23) != 0
-                        };
-                        for (i, b) in data.iter_mut().enumerate() {
-                            *b = self.acpi_pm.read(addr + i as u16, overflow);
-                        }
-                        continue;
-                    }
-                    // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
-                    if addr == 0x608 {
-                        use std::sync::OnceLock;
-                        static START: OnceLock<std::time::Instant> = OnceLock::new();
-                        let t0 = START.get_or_init(std::time::Instant::now);
-                        let ns = t0.elapsed().as_nanos() as u64;
-                        // PM timer counts at 3.579545 MHz = 3579545 ticks/s. It is a 24-bit
-                        // register (qemu acpi_pm_tmr_get(): `return d & 0xffffff`); returning the
-                        // full 32-bit counter makes OVMF's MicroSecondDelay arithmetic see a wrapped
-                        // value above bit 23 and never terminate its delay loop (measured).
-                        let ticks = ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF;
-
-                        let bytes = ticks.to_le_bytes();
-                        for (i, b) in data.iter_mut().enumerate() { *b = bytes.get(i).copied().unwrap_or(0); }
-                        continue;
-                    }
-                    // = ISA DMA controller (8237) read =====================================
-                    if dma::Dma8237::owns(addr) {
-                        // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
-                        // port twice and needs the two reads to differ. Return a free-running counter
-                        // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
-                        if addr == 0x0 && tracing::enabled!(tracing::Level::DEBUG) {
-                            static CTR: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-                            let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            for b in data.iter_mut() { *b = v; }
-                            continue;
-                        }
-                        let v = self.dma.read(addr);
-                        for b in data.iter_mut() { *b = v; }
-                        continue;
-                    }
-                    // = CMOS/RTC data read (0x71) ==========================================
-                    if addr == 0x71 {
-                        let v = self.cmos.read_data();
-                        for b in data.iter_mut() { *b = v; }
-                        continue;
-                    }
-                    // = fw_cfg data port (0x511): next byte of the selected item ============
-                    if addr == fw_cfg::DATA_PORT && self.fw_cfg.is_some() {
-                        for b in data.iter_mut() { *b = self.fw_cfg.as_mut().unwrap().read_data_keyed(); }
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            let (k, off) = { let f = self.fw_cfg.as_ref().unwrap(); (f.cur_key(), f.cur_offset()) };
-                            tracing::info!(key = format!("{:#x}", k), off, len = data.len(), "fw_cfg data RD");
-                        }
-                        continue;
-                    }
-                    // = fw_cfg DMA signature read (0x514..0x51b): "QEMU CFG" ================
-                    if self.fw_cfg.is_some()
-                        && (fw_cfg::DMA_PORT..fw_cfg::DMA_PORT + 8).contains(&addr)
-                    {
-                        let rel = (addr - fw_cfg::DMA_PORT) as usize;
-                        let sig = fw_cfg::DMA_SIGNATURE.to_be_bytes(); // bytes as laid out in memory
-                        for (k, b) in data.iter_mut().enumerate() {
-                            *b = sig.get(rel + k).copied().unwrap_or(0);
-                        }
-                        continue;
-                    }
-                    // = PCI legacy config data read (0xCFC..0xCFF) ==========================
-                    if let Some(br) = self.pci.as_mut() {
-                        if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
-                            let (en, bus, dev, func, reg) = pci::PciBridge::decode_addr(br.addr_latch);
-                            // The port address within 0xCFC..0xCFF selects the byte lane inside the
-                            // 32-bit config DWORD. OVMF reads the DeviceID with `inw 0xCFE` (lane 2);
-                            // ignoring the lane returned the VendorID instead (measured: it looped
-                            // reading 0x8086 as the device id). Fold the lane into the config offset.
-                            let lane = (addr - pci::CONFIG_DATA) as u8;
-                            let coff = reg.wrapping_add(lane);
-                            let v = if en { br.read_config(bus, dev, func, coff, data.len()) } else { 0xFFFF_FFFF };
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                tracing::info!(b = bus, d = dev, f = func, off = format!("{:#x}", coff),
-                                    val = format!("{:#x}", v), "CFC RD");
-                            }
-                            for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
-                            continue;
-                        }
-                    }
-                    // A GUEST THAT READS AN UNMAPPED PORT LOOPS FOREVER (the decompressor once polled
-                    // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
-                    // returns 0xFF ("nothing there") - the honest value of an absent device - and we
-                    // warn (throttled) so a model gap is observable instead of a silent stall.
-                    if let Some(off) = uart8250::port_offset(addr) {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
-                            // IIR(2)=no-int; else 0.
-                            let rxbyte = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
-                            let v = match off {
-                                0 => rxbyte.unwrap_or(0),
-                                1 => 0,
-                                2 => 0x01,
-                                5 => if rxbyte.is_some() { 0x61 } else { 0x60 },
-                                _ => 0,
-                            };
-                            for b in data.iter_mut() { *b = v; }
-                            continue;
-                        }
-                        // Move any pending typed input from the serial_rx queue into the UART's RX FIFO
-                        // (the crate owns the FIFO, LSR.DR and RBR pop semantics), then read the bank.
-                        let incoming: Vec<u8> = {
-                            let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
-                            if q.is_empty() { Vec::new() } else { q.drain(..).collect() }
-                        };
-                        let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
-                        if !incoming.is_empty() {
-                            u.enqueue_input(&incoming);
-                        }
-                        let v = u.read(off);
-                        // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
-                        // so the level-triggered GSI4 can be re-raised on the next event.
-                        if off == 2 {
-                            u.irq.store(false, std::sync::atomic::Ordering::SeqCst);
-                        }
-                        for b in data.iter_mut() {
-                            *b = v;
-                        }
-                    } else {
-                        warn_unmodeled_io("in", addr);
-                        for b in data.iter_mut() {
-                            *b = 0xff;
-                        }
-                    }
-                }
-                VcpuExit::MmioRead(addr, data) => {
-                    // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
-                    if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
-                        if let Some(br) = self.pci.as_mut() {
-                            let o = addr - self.ecam_base;
-                            let bus = ((o >> 20) & 0xff) as u8;
-                            let dev = ((o >> 15) & 0x1f) as u8;
-                            let func = ((o >> 12) & 0x7) as u8;
-                            // The config-space byte offset is the low 12 bits. Do NOT mask to 0xFC:
-                            // firmware reads the 3-byte ClassCode at offset 0x09 (NvmExpressDxe's
-                            // Supported()), and a 3-byte read at 0x09 must return pi/sub/cls. Masking
-                            // to 0xFC turned 0x09 into 0x08 and returned rev/pi/sub, making the NVMe
-                            // class code wrong -> the driver returned UNSUPPORTED and never bound.
-                            let reg = (o & 0xfff) as u8;
-                            let v = br.read_config(bus, dev, func, reg, data.len());
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                tracing::info!(b = bus, d = dev, f = func,
-                                    off = format!("{:#x}", reg), val = format!("{:#x}", v), "ECAM RD");
-                            }
-                            for (i, b) in data.iter_mut().enumerate() { *b = (v >> (8 * i)) as u8; }
-                        } else { for b in data.iter_mut() { *b = 0xff; } }
-                        continue;
-                    }
-                    if tracing::enabled!(tracing::Level::DEBUG) {
-                        tracing::info!(addr = format!("{:#x}", addr), len = data.len(), "MMIO READ (all)");
-                    }
-                    // = PCI MMIO BAR read =================================================
-                    let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
-                    if let Some((si, bar, off)) = mmio_hit {
-                        if let Some(pb) = self.pci.as_mut() {
-                            pb.slots[si].dev_obj.mmio_read(bar, off, &mut data[..]);
-                        }
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(bar, off = format!("{:#x}", off), len = data.len(), "BAR RD");
-                        }
-                        continue;
-                    }
-                    // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
-                    if ged::Ged::owns(addr) {
-                        self.ged.read(addr, &mut data[..]);
-                        continue;
-                    }
-                    // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
-                    if ioapic::IoApic2::owns(addr) {
-                        self.ioapic2.read(addr, &mut data[..]);
-                        continue;
-                    }
-                    // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-                    // KVM's split irqchip has no in-kernel IOAPIC0, so the guest's IOAPIC0 MMIO would
-                    // otherwise read all-ones and be skipped (no route for GSI 0-23, incl. the PIT
-                    // timer on GSI2). Service the RTE/IOREGSEL window here like qemu does.
-                    if self.split_irqchip && self.ioapic0.owns_addr(addr) {
-                        self.ioapic0.read(addr, &mut data[..]);
-                        continue;
-                    }
-                    // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
-                    let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
-                    if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
-                        if let Some(t) = self.tpm.as_mut() { t.read(tpm_off, data); }
-                        continue;
-                    }
-                    let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-                    let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-                    let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                    let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-                    let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-                    let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-                    let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-                    if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                        if let Some(g) = self.gpu.as_ref() { g.read(gpu_off, data); }
-                    } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                        if let Some(k) = self.input_kbd.as_ref() { k.read(kbd_off, data); }
-                    } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                        if let Some(t) = self.input_tab.as_ref() { t.read(tab_off, data); }
-                    } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-                        if let Some(b) = self.balloon.as_ref() { b.read(balloon_off, data); }
-                    } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-                        if let Some(b) = self.hot_blk.as_ref() { b.read(hot_off, data); }
-                    } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                        if let Some(n) = self.net.as_ref() { n.read(net_off, data); }
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(off = format!("{:#x}", net_off),
-                                val = format!("{:#x}", data.iter().rev().fold(0u32,|a,&b|(a<<8)|b as u32)), "NET RD");
-                        }
-                    } else if blk_off < VIRTIO_MMIO_LEN {
-                        if let Some(blk) = self.blk.as_ref() {
-                            blk.read(blk_off, data);
-                        } else {
-                            for b in data.iter_mut() { *b = 0; }
-                        }
-                    } else {
-                        for b in data.iter_mut() { *b = 0xff; }
-                    }
-                }
-                VcpuExit::MmioWrite(addr, data) => {
-                    // = PCI ECAM window write =============================================
-                    if addr >= self.ecam_base && addr < self.ecam_base + PCI_ECAM_SIZE {
-                        if let Some(br) = self.pci.as_mut() {
-                            let o = addr - self.ecam_base;
-                            let bus = ((o >> 20) & 0xff) as u8;
-                            let dev = ((o >> 15) & 0x1f) as u8;
-                            let func = ((o >> 12) & 0x7) as u8;
-                            // Keep the exact byte offset (see the read path); masking to 0xFC broke
-                            // 3-byte ClassCode accesses (NvmExpressDxe Supported()).
-                            let reg = (o & 0xfff) as u8;
-                            let mut v = [0u8; 4];
-                            for (i, b) in data.iter().take(4).enumerate() { v[i] = *b; }
-                            if tracing::enabled!(tracing::Level::DEBUG) {
-                                tracing::info!(d = dev, off = format!("{:#x}", reg),
-                                    val = format!("{:#x}", u32::from_le_bytes(v)), "ECAM WR");
-                            }
-                            br.write_config(bus, dev, func, reg, data.len(), u32::from_le_bytes(v));
-                        }
-                        continue;
-                    }
-                    // = PCI MMIO BAR access (device registers) =============================
-                    let mmio_hit = self.pci.as_ref().and_then(|br| br.find_mmio(addr));
-                    if let Some((si, bar, off)) = mmio_hit {
-                        if let Some(pb) = self.pci.as_mut() {
-                            pb.slots[si].dev_obj.mmio_write(bar, off, data, &self.memory);
-                        }
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            tracing::info!(bar, off = format!("{:#x}", off), "BAR WR");
-                        }
-                        // A BAR write can complete a device command and raise an MSI (e.g. NVMe
-                        // doorbell -> command done). Inject it now.
-                        self.drain_pci_msi();
-                        continue;
-                    }
-                    // = ACPI GED (microvm) MMIO: EVT selector + sleep/reset regs ==========
-                    if ged::Ged::owns(addr) {
-                        self.ged.write(addr, data);
-                        if self.ged.power_off {
-                            tracing::info!("guest requested poweroff via ACPI GED");
-                            return Ok(());
-                        }
-                        if self.ged.reset {
-                            tracing::info!("guest requested reset via ACPI GED (unsupported)");
-                            self.ged.reset = false;
-                        }
-                        continue;
-                    }
-                    // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
-                    if ioapic::IoApic2::owns(addr) {
-                        self.ioapic2.write(addr, data);
-                        continue;
-                    }
-                    // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-                    if self.split_irqchip && self.ioapic0.owns_addr(addr) {
-                        self.ioapic0.write(addr, data);
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            let v = data.iter().take(4).enumerate().fold(0u32, |a,(i,b)| a|((*b as u32)<<(8*i)));
-                            tracing::info!(addr=format!("{:#x}",addr), val=format!("{:#x}",v), sel=self.ioapic0.sel(), "IOAPIC0 WR");
-                        }
-                        continue;
-                    }
-                    // = TPM 2.0 TIS MMIO (0xFED40000) ==================================
-                    let tpm_off = addr.wrapping_sub(TPM_TIS_ADDR);
-                    if tpm_off < TPM_TIS_LEN && self.tpm.is_some() {
-                        if let Some(t) = self.tpm.as_mut() { t.write(tpm_off, data); }
-                        continue;
-                    }
-                    let gpu_off = addr.wrapping_sub(VIRTIO_GPU_ADDR);
-                    let net_off = addr.wrapping_sub(VIRTIO_NET_ADDR);
-                    let blk_off = addr.wrapping_sub(VIRTIO_MMIO_ADDR);
-                    let kbd_off = addr.wrapping_sub(VIRTIO_INPUT_KBD_ADDR);
-                    let tab_off = addr.wrapping_sub(VIRTIO_INPUT_TAB_ADDR);
-                    let balloon_off = addr.wrapping_sub(VIRTIO_BALLOON_ADDR);
-                    let hot_off = addr.wrapping_sub(VIRTIO_HOTPLUG_ADDR);
-                    if gpu_off < VIRTIO_MMIO_LEN && self.gpu.is_some() {
-                        if tracing::enabled!(tracing::Level::DEBUG) {
-                            let v = if data.len()>=4 { u32::from_le_bytes([data[0],data[1],data[2],data[3]]) } else { data[0] as u32 };
-                            tracing::info!(off = format!("{:#x}", gpu_off), val = format!("{:#x}", v), "GPU WR");
-                        }
-                        if let Some(g) = self.gpu.as_mut() { g.write(gpu_off, data, &self.memory); }
-                    } else if kbd_off < VIRTIO_MMIO_LEN && self.input_kbd.is_some() {
-                        if let Some(k) = self.input_kbd.as_mut() { k.write(kbd_off, data, &self.memory); }
-                    } else if tab_off < VIRTIO_MMIO_LEN && self.input_tab.is_some() {
-                        if let Some(t) = self.input_tab.as_mut() { t.write(tab_off, data, &self.memory); }
-                    } else if balloon_off < VIRTIO_MMIO_LEN && self.balloon.is_some() {
-                        if let Some(b) = self.balloon.as_mut() { b.write(balloon_off, data, &self.memory); }
-                    } else if hot_off < VIRTIO_MMIO_LEN && self.hot_blk.is_some() {
-                        if let Some(b) = self.hot_blk.as_mut() { b.write(hot_off, data, &self.memory); }
-                    } else if net_off < VIRTIO_MMIO_LEN && self.net.is_some() {
-                        if let Some(n) = self.net.as_mut() { n.write(net_off, data, &self.memory); }
-                    } else if blk_off < VIRTIO_MMIO_LEN {
-                        self.blk.as_mut().map(|b| b.write(blk_off, data, &self.memory));
-                    }
-                }
-                VcpuExit::Shutdown => {
-                    if let Ok(r) = vcpu.get_regs() {
-                        let sr = vcpu.get_sregs().ok();
-                        tracing::warn!(rip = format!("{:#x}", r.rip), rsp = format!("{:#x}", r.rsp),
-                            rax = format!("{:#x}", r.rax), rbx = format!("{:#x}", r.rbx),
-                            rcx = format!("{:#x}", r.rcx),
-                            cr0 = sr.as_ref().map(|s| format!("{:#x}", s.cr0)).unwrap_or_default(),
-                            cr3 = sr.as_ref().map(|s| format!("{:#x}", s.cr3)).unwrap_or_default(),
-                            cr4 = sr.as_ref().map(|s| format!("{:#x}", s.cr4)).unwrap_or_default(),
-                            efer = sr.as_ref().map(|s| format!("{:#x}", s.efer)).unwrap_or_default(),
-                            "guest shutdown (triple fault) at RIP");
-                    } else { tracing::info!("guest shutdown"); }
-                    return Ok(());
-                }
-                VcpuExit::Hlt => {
-                    // with an in-kernel irqchip KVM should block inside KVM_RUN on HLT, not return;
-                    // if it returns here, the guest HLT'd and needs a wakeup interrupt.
-                    tracing::info!("guest HLT (waiting for an interrupt)");
-                    return Ok(());
-                }
-                VcpuExit::Debug(_) => {
-                    // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
-                    // this exit should not occur; if it does, just continue.
-                }
-                VcpuExit::IrqWindowOpen => {
-                    tracing::debug!("irq window open");
-                }
-                VcpuExit::Intr => {
-                    tracing::debug!("guest interrupt window");
-                }
-                other => {
-                    let _ = &other;
-                }
-            }
+            let action = self.handle_exit(ex);
+            if action == ExitAction::Stop { return Ok(()); }
             if is_internal_err {
                 static IE_LOGGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = IE_LOGGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
