@@ -2385,10 +2385,12 @@ impl MicroVm {
             return ExitAction::Stop;
         }
         VcpuExit::Hlt => {
-            // with an in-kernel irqchip KVM should block inside KVM_RUN on HLT, not return;
-            // if it returns here, the guest HLT'd and needs a wakeup interrupt.
-            tracing::info!("guest HLT (waiting for an interrupt)");
-            return ExitAction::Stop;
+            // KVM normally blocks a HLT-ed vCPU in-kernel (kvm_vcpu_block) and wakes it on the next
+            // interrupt; a userspace HLT exit is the rare case where it returned instead. Cloud
+            // Hypervisor treats this as "KVM should handle it" and does NOT stop the guest. We must
+            // NOT stop either: re-enter KVM_RUN so the interrupt (timer/IPI) that is due can be
+            // delivered and the guest resumes. Stopping here froze any guest that HLT-ed at "clk:".
+            tracing::debug!("guest HLT exit; re-entering KVM_RUN");
         }
         VcpuExit::Debug(_) => {
             // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
