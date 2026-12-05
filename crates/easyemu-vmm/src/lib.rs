@@ -2403,10 +2403,7 @@ impl MicroVm {
         // TSC-rate derivation, used when there is no in-kernel PIT to calibrate against — i.e. in
         // split-irqchip) reports the SAME frequency; a mismatch makes every TSC-deadline arm late and
         // the idle vCPU never wakes.
-        let tsc_khz = vcpu.get_tsc_khz().ok().filter(|k| *k > 0).map(|khz| {
-            let _ = vcpu.set_tsc_khz(khz);
-            khz
-        });
+        let tsc_khz = vcpu.get_tsc_khz().ok().filter(|k| *k > 0);
         // = KVM_SET_CPUID2 IS MANDATORY, AND ITS ABSENCE IS WHY THE KERNEL HALTED ==============
         // MEASURED: without it the decompressor ran fine but the booted kernel executed `hlt` at
         // its very first instructions - Linux probes CPUID immediately on entry and a vCPU with no
@@ -2451,6 +2448,10 @@ impl MicroVm {
         }
         vcpu.set_cpuid2(&cpuid)
             .map_err(|e| VmmError::Kvm(format!("set_cpuid2: {e}")))?;
+        // qemu sets KVM_SET_TSC_KHZ AFTER KVM_SET_CPUID2 (strace order). We used to do it before
+        // SET_CPUID2 in setup_irqchip-adjacent code; KVM reads the TSC rate when priming the
+        // TSC-deadline, so match qemu's ordering: pin the vCPU TSC rate right after CPUID.
+        if let Some(khz) = tsc_khz { let _ = vcpu.set_tsc_khz(khz); }
         // = INITIALIZE FPU / XSAVE / XCRS LIKE FIRECRACKER + QEMU ==========================
         // Firecracker setup_fpu() sets a specific control word + MXCSR (fcw=0x37f, mxcsr=0x1f80);
         // without it the guest can start with a KVM-default FPU state that userspace doing FP
