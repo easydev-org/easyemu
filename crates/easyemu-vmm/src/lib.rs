@@ -3082,7 +3082,7 @@ impl MicroVm {
             // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
             let dup_fd = unsafe { libc::dup(vm_fd) };
             if dup_fd >= 0 {
-                let us: u64 = std::env::var("EASYEMU_TIMER_TICK").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+                let us: u64 = std::env::var("EASYEMU_TIMER_TICK").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
                 if us > 0 {
                     std::thread::spawn(move || {
                         const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5; // _IOW(0xAE, 0xa5, struct kvm_msi[32])
