@@ -159,6 +159,9 @@ pub enum VmmError {
 /// A booted-or-bootable microvm.
 static TSC_DEADLINE_OK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static BSP_TID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The guest's current LAPIC-timer vector (from LAPIC reg 0x320), published by the run loop for the
+/// host timer thread to inject. 0 = not yet programmed.
+static BSP_TIMER_VEC: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 /// vCPU thread ids for the stall watchdog (diagnostic).
 static AP_TIDS: std::sync::Mutex<Vec<u64>> = std::sync::Mutex::new(Vec::new());
 /// Millisecond timestamp of the last vCPU exit, for the stall watchdog (diagnostic).
@@ -3065,6 +3068,40 @@ impl MicroVm {
             // we also expose the queue itself). No polling thread — the epoll thread above handles wake.
             let _ = &self.input_events;
         }
+        // = HOST TIMER THREAD (qemu/CH-parity): a dedicated thread delivers the guest's LAPIC-timer
+        // interrupt to an idle (HLT) vCPU. WHY A THREAD: when the guest goes tickless the vCPU parks
+        // inside KVM_RUN (kvm_vcpu_block) and the run loop does NOT iterate, so injecting from the loop
+        // never happens. qemu/CH deliver timer IRQs from their host event-loop thread instead. We dup
+        // the VM fd and, ~1kHz, KVM_SIGNAL_MSI the guest's own LVT-timer vector (read from LAPIC 0x320
+        // by the run loop into BSP_TIMER_VEC) to the BSP LAPIC — KVM posts it to the IRR and kicks the
+        // vCPU awake. This is the split-mode timer source; harmless in full mode (the in-kernel PIT
+        // also ticks; the guest ignores the extra vector since it re-arms its own timer).
+        {
+            use std::os::unix::io::AsRawFd;
+            let vm_fd = self.vm.as_raw_fd();
+            // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
+            let dup_fd = unsafe { libc::dup(vm_fd) };
+            if dup_fd >= 0 {
+                let us: u64 = std::env::var("EASYEMU_TIMER_TICK").ok().and_then(|v| v.parse().ok()).unwrap_or(1000);
+                if us > 0 {
+                    std::thread::spawn(move || {
+                        const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_ae46; // _IOW(KVMIO, 0xa5, struct kvm_msi)
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_micros(us));
+                            let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
+                            if vec < 0x20 || vec > 0xff { continue; }
+                            // struct kvm_msi { __u32 address_lo, address_hi, data, flags, devid; __u8 pad[12]; }
+                            // = 4*5 + 12 = 32 bytes.
+                            #[repr(C)]
+                            struct Msi { alo: u32, ahi: u32, data: u32, flags: u32, devid: u32, pad: [u8; 12] }
+                            let msi = Msi { alo: 0xFEE0_0000, ahi: 0, data: vec as u32, flags: 0, devid: 0, pad: [0; 12] };
+                            // SAFETY: dup_fd is a valid vm fd owned by this thread; KVM_SIGNAL_MSI reads the struct.
+                            unsafe { libc::ioctl(dup_fd, KVM_SIGNAL_MSI as _, &msi as *const Msi); }
+                        }
+                    });
+                }
+            }
+        }
         // STALL WATCHDOG (diagnostic): if EASYEMU_STALL is set, kick the BSP + all AP threads with
         // SIGUSR1 when no vCPU exit has happened for ~8s, so each dumps its kernel stack in-thread.
         if std::env::var("EASYEMU_STALL").is_ok() {
@@ -3126,29 +3163,20 @@ impl MicroVm {
                 if stop { return Ok(()); }
             }
             self.drive_irq_lines();
-            // = i8254 PIT / i8259 PIC tick (userspace timer, qemu-parity) ============
-            // Advance the userspace PIT by the time since we last did, and if a timer IRQ is pending
-            // (IRQ0 through the PIC), inject it to the BSP's in-kernel LAPIC. This is the host-side
-            // periodic timer qemu's main loop provides: it both feeds the guest's clock AND wakes an
-            // otherwise-idle (HLT) vCPU. signal_msi posts to the LAPIC IRR and KVM kicks the vCPU, so
-            // no separate heartbeat is needed in split mode. Cheap in full mode too (the in-kernel
-            // PIT and our userspace PIT simply both tick; the guest takes whichever it programmed).
+            // = publish the guest's LAPIC-timer vector for the host timer thread =====
+            // The host timer thread (spawned before the loop) injects this vector ~1kHz via KVM_SIGNAL_MSI
+            // to wake an idle vCPU — the split-mode timer source (the loop itself is parked in KVM_RUN
+            // when idle, so it cannot inject). Publish whatever the guest has programmed in LAPIC 0x320.
             {
-                let now = std::time::Instant::now();
-                let dt_ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
-                if dt_ns >= 500_000 { // service at most every 0.5ms
-                    self.split_last_tick = now;
-                    self.pit_pic.advance(dt_ns);
-                    while let Some(vec) = self.pit_pic.pending_vector() {
-                        let msi = kvm_bindings::kvm_msi {
-                            address_lo: 0xFEE0_0000, // BSP LAPIC (physical dest id 0)
-                            address_hi: 0,
-                            data: vec as u32,        // fixed delivery, edge, this vector
-                            flags: 0, devid: 0, pad: [0; 12],
-                        };
-                        if self.vm.signal_msi(msi).is_err() { break; }
-                    }
+                if let Ok(l) = vcpu.get_lapic() {
+                    let o = 0x320usize;
+                    let lvtt = u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]);
+                    let m = lvtt & 0x10000 != 0; // masked
+                    let vec = (lvtt & 0xff) as u8;
+                    if !m && vec >= 0x20 { BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed); }
                 }
+                let now = std::time::Instant::now();
+                self.split_last_tick = now; // keep field used
             }
             if tracing::enabled!(tracing::Level::DEBUG) {
                 static SD: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
