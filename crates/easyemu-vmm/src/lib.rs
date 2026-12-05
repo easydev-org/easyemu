@@ -26,6 +26,7 @@ pub mod firmware;
 pub mod fw_cfg;
 pub mod ged;
 pub mod ioapic;
+pub mod pit_pic;
 pub mod pci;
 pub mod smbios;
 pub mod virtio_pci_blk;
@@ -396,6 +397,9 @@ pub struct MicroVm {
     split_irqchip: bool,
     /// Last time we injected a split-mode GSI2 (8254) tick via IOAPIC0's RTE.
     split_last_tick: std::time::Instant,
+    /// Userspace i8254 PIT + i8259 PIC for split-irqchip mode (KVM's are not in the kernel under
+    /// split). The run loop advances it and injects its IRQ0 to the in-kernel LAPIC.
+    pit_pic: pit_pic::PitPic,
     /// Per-virtio-device MSI edge latches (blk, net, gpu): a level assert injects one MSI; cleared when
     /// the guest acks (device deasserts).
     virtio_msi_latch: [bool; 7],
@@ -1202,7 +1206,7 @@ impl MicroVm {
         }
         let gpu_fb = gpu_dev.as_ref().map(|g| g.core.shared_fb());
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
-        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, tpm, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
+        Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, fw_cfg: None, cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), pit_pic: pit_pic::PitPic::new(), virtio_msi_latch: [false; 7], virtio_irq_base, serial, blk, net, gpu: gpu_dev, input_kbd, input_tab, balloon, tpm, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: gpu_fb, pci: pci_bridge, ecam_base: PCI_ECAM_ADDR, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None, gpu_irqfd: None, pci_irqfd: None,
             kernel_format, entry_rip, uart: std::sync::Arc::new(std::sync::Mutex::new(uart8250::Uart8250::new(uart_sink))), vcpus: config.vcpus.max(1), smp: config.smp })
     }
@@ -1355,7 +1359,7 @@ impl MicroVm {
             ecam = PC_ECAM_ADDR, "pc (UEFI) machine created; entering at reset vector");
         let uart_sink = serial.clone().unwrap_or_else(uart8250::null_sink);
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: Some(fw_mem), serial, blk: None, net: None, gpu: None, input_kbd: None, input_tab: None, balloon: None, tpm: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())), display_fb: pc_display_fb,
-            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: Some(fwc), cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), pit_pic: pit_pic::PitPic::new(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::Uefi, entry_rip: firmware::RESET_VECTOR,
@@ -1468,7 +1472,7 @@ impl MicroVm {
         Ok(MicroVm { _kvm: kvm, vm, memory: mem, _fw_memory: None, serial, blk: None, net: None, gpu: None,
             input_kbd: None, input_tab: None, balloon: None, tpm: None, hot_blk: None, input_events: std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::new())),
             display_fb: pc_display_fb, pci: pci_bridge, ecam_base: PC_ECAM_ADDR, fw_cfg: None,
-            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
+            cmos: cmos::Cmos::new(mem_size), dma: dma::Dma8237::new(), acpi_pm: acpi_pm::AcpiPm::new(), ged: ged::Ged::new(), ioapic2: ioapic::IoApic2::new(), ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0), split_irqchip: config.irqchip == easyemu_config::Irqchip::Split, split_last_tick: std::time::Instant::now(), pit_pic: pit_pic::PitPic::new(), virtio_msi_latch: [false; 7], virtio_irq_base: VIRTIO_IRQ_BASE, serial_rx,
             serial_path_for_tick: config.serial_log.clone(), blk_irqfd: None, net_irqfd: None,
             gpu_irqfd: None, pci_irqfd: None,
             kernel_format: KernelFormat::BzImage, entry_rip: KERNEL_LOAD_ADDR + 0x200,
@@ -1970,6 +1974,11 @@ impl MicroVm {
                     return ExitAction::Continue;
                 }
             }
+            // = i8254 PIT + i8259 PIC (userspace, split-irqchip) ====================
+            if pit_pic::PitPic::owns(addr) {
+                self.pit_pic.write(addr, data.first().copied().unwrap_or(0));
+                return ExitAction::Continue;
+            }
             // Route COM1 (0x3F8..0x3FF) through the vm-superio 16550A model. A THR write (offset
             // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
             // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
@@ -2115,6 +2124,12 @@ impl MicroVm {
             // 0x1021 two million times). COM1 is answered by the 16550A model; every other port
             // returns 0xFF ("nothing there") - the honest value of an absent device - and we
             // warn (throttled) so a model gap is observable instead of a silent stall.
+            // i8254 PIT + i8259 PIC reads (userspace, split-irqchip): service via the model.
+            if pit_pic::PitPic::owns(addr) {
+                let v = self.pit_pic.read(addr);
+                for b in data.iter_mut() { *b = v; }
+                return ExitAction::Continue;
+            }
             if let Some(off) = uart8250::port_offset(addr) {
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
@@ -3110,41 +3125,27 @@ impl MicroVm {
                 if stop { return Ok(()); }
             }
             self.drive_irq_lines();
-            // split-irqchip timer (qemu-parity): with no in-kernel PIT/IOAPIC, the guest's LAPIC
-            // timer interrupt is not delivered on this host, so the idle vCPU never makes progress
-            // (kernel_init waits forever at "clk:"). qemu's host event loop provides this by polling
-            // and firing its userspace timer; do the same: read the guest's chosen LVT-timer vector
-            // from the LAPIC (0x320) and, ~1kHz, post it to the IRR with KVM_INTERRUPT. This is a REAL
-            // timer interrupt (edge into IRR), not merely a wake, so the guest services its clock.
-            if self.split_irqchip {
-                use std::os::unix::io::AsRawFd;
-                const KVM_INTERRUPT: libc::c_ulong = 0xae86;
-                static TICKCOUNT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let tc = TICKCOUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if tc < 3 { tracing::warn!(tc, elapsed_us=self.split_last_tick.elapsed().as_micros(), "split loop iter"); }
-                if self.split_last_tick.elapsed().as_micros() >= 1000 {
-                    self.split_last_tick = std::time::Instant::now();
-                    let vec = vcpu.get_lapic().ok().map(|l| {
-                        let o = 0x320usize;
-                        u32::from_le_bytes([l.regs[o] as u8, l.regs[o+1] as u8, l.regs[o+2] as u8, l.regs[o+3] as u8]) & 0xff
-                    }).unwrap_or(0);
-                    if vec >= 0x20 {
-                        // With split-irqchip the LAPIC is in-kernel, so KVM_INTERRUPT is invalid
-                        // (EINVAL). Deliver the timer interrupt the way MSI device IRQs are delivered:
-                        // KVM_SIGNAL_MSI to the BSP LAPIC with the guest's own timer vector (edge).
+            // = i8254 PIT / i8259 PIC tick (userspace timer, qemu-parity) ============
+            // Advance the userspace PIT by the time since we last did, and if a timer IRQ is pending
+            // (IRQ0 through the PIC), inject it to the BSP's in-kernel LAPIC. This is the host-side
+            // periodic timer qemu's main loop provides: it both feeds the guest's clock AND wakes an
+            // otherwise-idle (HLT) vCPU. signal_msi posts to the LAPIC IRR and KVM kicks the vCPU, so
+            // no separate heartbeat is needed in split mode. Cheap in full mode too (the in-kernel
+            // PIT and our userspace PIT simply both tick; the guest takes whichever it programmed).
+            {
+                let now = std::time::Instant::now();
+                let dt_ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
+                if dt_ns >= 500_000 { // service at most every 0.5ms
+                    self.split_last_tick = now;
+                    self.pit_pic.advance(dt_ns);
+                    while let Some(vec) = self.pit_pic.pending_vector() {
                         let msi = kvm_bindings::kvm_msi {
-                            address_lo: 0xFEE0_0000, // BSP LAPIC, physical dest id 0
+                            address_lo: 0xFEE0_0000, // BSP LAPIC (physical dest id 0)
                             address_hi: 0,
-                            data: vec,               // vector, fixed delivery, edge
-                            flags: 0,
-                            devid: 0,
-                            pad: [0; 12],
+                            data: vec as u32,        // fixed delivery, edge, this vector
+                            flags: 0, devid: 0, pad: [0; 12],
                         };
-                        let rc = self.vm.signal_msi(msi).is_ok();
-                        static LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-                        if !LOGGED.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                            tracing::warn!(vec=format!("{:#x}",vec), ok=rc, "split timer MSI inject");
-                        }
+                        if self.vm.signal_msi(msi).is_err() { break; }
                     }
                 }
             }
@@ -3382,32 +3383,9 @@ impl MicroVm {
             }
         }
 
-        // split-irqchip: KVM has no in-kernel PIT/IOAPIC0, so the guest's 8254 timer (GSI2, per the
-        // IRQ0->GSI2 MADT override) never fires and the boot clockevent dies ("clk: Disabling unused
-        // clocks" then idle forever). Drive a periodic tick through the guest-programmed IOAPIC0 RTE
-        // for GSI2: read its vector/dest and inject via KVM_SIGNAL_MSI ~1kHz, matching the in-kernel
-        // PIT's rate. This is our userspace stand-in for qemu's userspace i8254 in split mode.
-        if self.split_irqchip {
-            if tracing::enabled!(tracing::Level::DEBUG) {
-                static LAST: std::sync::Mutex<Vec<u32>> = std::sync::Mutex::new(Vec::new());
-                let g = self.ioapic0.programmed_gsis();
-                if let Ok(mut l) = LAST.lock() {
-                    if *l != g { tracing::info!(programmed = ?g, "IOAPIC0 RTEs"); *l = g; }
-                }
-            }
-            if self.split_last_tick.elapsed().as_micros() >= 1000 {
-                self.split_last_tick = std::time::Instant::now();
-                // IRQ0 is routed to GSI 2 in our MADT (ISO override).
-                if let Some((addr, data)) = self.ioapic0.msi_for_gsi(2, false) {
-                    let msi = kvm_bindings::kvm_msi {
-                        address_lo: (addr & 0xffff_ffff) as u32,
-                        address_hi: (addr >> 32) as u32,
-                        data, flags: 0, devid: 0, pad: [0; 12],
-                    };
-                    let _ = self.vm.signal_msi(msi);
-                }
-            }
-        }
+        // (The userspace i8254 PIT / i8259 PIC tick is serviced in the run loop, not here, so it can
+        // inject a real IRQ0 via signal_msi and wake an idle vCPU — see the PIT block before vcpu.run().)
+
         // microvm + ioapic2 (ACPI-on): virtio-mmio devices are on GSIs 24+ (IOAPIC2). KVM's in-kernel
         // irqchip can't route those, so translate the device's level assert into an MSI via the
         // guest-programmed IOAPIC2 RTE and inject with KVM_SIGNAL_MSI.
