@@ -1470,3 +1470,20 @@ virtio-blk 用 **MSI-X**：每队列一个 MSI-X 向量，完成时一次性注�
 MSI-X 向量）。这是追平 CH 单 vCPU ~19 GiB/s 的关键，而非继续在 mmio/worker 上打转。
 
 当前 HEAD（85148bf）保留可靠 O_DIRECT 版（~5.5–6 GiB/s）。以上为后续独立任务。
+
+### 14. 结论收敛：virtio-mmio 的 ACK 往返是结构性上限；CH 靠 virtio-PCI + MSI-X
+
+把第 13 节再收严：microvm 默认用 **virtio-mmio**，其完成中断是**共享线**，guest 每次完成要读
+`INTERRUPT_STATUS`(0x60) 并在需要时写 `INTERRUPT_ACK`(0x64) —— 这让每个 I/O 有固定的 MMIO 往返。
+virtio-mmio **没有 MSI-X**，所以这条往返在 mmio 上无法消除。cloud-hypervisor 用 **virtio-PCI + MSI-X**
+（每队列独立向量，完成一次性 `KVM_SIGNAL_MSI`，无 ISR/ACK 往返），因此单 vCPU 能到 ~19 GiB/s。
+
+**已交付（默认关闭、零风险）**：可选异步 io_uring worker（`EASYEMU_BLK_WORKER=1`）把 I/O 移出 vCPU 线程，
+实测把单 vCPU seqread qd32 从 ~4.9 提到 ~5.8–6.2 GiB/s（+25%）；Linux/FreeBSD 均正常 boot；147 测试通过。
+
+**要真正追平 CH 的路径（架构级，未做）**：让 microvm 的磁盘走 **virtio-PCI + 实现 MSI-X**（现有
+`virtio_pci_blk` 尚无 MSI-X，`msix_config=0`，走 INTx）。需要：PCI MSI-X capability(0x11) + BAR 内的
+MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向量 `KVM_SIGNAL_MSI` + `take_pending_msi`
+接现有 `drain_pci_msi`。这是明确但工程量较大的一步，且需要重新验证 guest 枚举/boot。
+
+综合：virtio-blk 的性能优化已到「mmio 结构性上限 + worker 增 25%」的阶段性结论；再往上必须换 PCI+MSI-X。
