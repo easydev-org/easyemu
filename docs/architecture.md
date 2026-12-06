@@ -1332,3 +1332,25 @@ EE 用 split-irqchip；CH v55 默认。取两轮。
 
 **仍待解决**：4k 随机 qd≥32 仍 ~145 vs CH ~870。要让小随机也异步，需要「批量等待 / SQPOLL」设计
 （每完成一次就唤醒的代价对 4k 太高）。大块顺序 I/O 已大幅接近 CH。
+
+### 7. virtio-blk 深挖：瓶颈定位到「请求间空档」而非磁盘或队深
+
+用 fio 在 guest 内打印 `IO depths`（而非只看带宽）后，事实被彻底厘清：
+- **guest 确实并发**：`IO depths: 32=100%` —— guest 块层同时有 32 个请求在飞，不是串行。
+- **但我们的设备每次 QUEUE_NOTIFY 只收到 1 个链**（直方图 `{1: 197955, ..., 32: 7}`）。
+- **磁盘已是最优**：host 直测 io_uring **O_DIRECT qd32 = 14.9 GiB/s**（buffered 只有 5.65），已接入
+  零拷贝 O_DIRECT（100% 的 1M 请求 4K 对齐）。
+- **端到端只有 ~5.5 GiB/s / avg 38µs**：5500 req/s × 38µs = 0.2，说明**每个请求之间有 ~140µs 空档**。
+
+结论：差距不在磁盘（O_DIRECT 已最优）、不在队深（guest 有 32）、不在单请求延迟（38µs 很好），
+而在**请求与请求之间的空档**——一个 I/O 完成后，guest 要等：vCPU 退出 KVM_RUN → epoll 线程被
+completion eventfd 唤醒 → SIGUSR1 → vCPU 重新进入 → poll 回填 used → signal_msi 注入 → guest
+才发下一个。CH 把这步压到 ~65µs（15 GiB/s）。
+
+**已尝试但无效**：专用 io_uring worker 线程（提交即返回、worker 批量 submit_and_wait、完成回填
+used）。它把 avg 降到 38µs，但端到端带宽不变（~5 GiB/s）——因为 guest 每 notify 只给 1 个，worker
+同样一次等 1 个，跨线程还多一跳。已回退，保留更简单的 O_DIRECT 版。
+
+**下一步方向**（未做，需更大改动）：让完成注入不经 vCPU 退出——worker 回填 used ring 后，用
+**KVM_IRQFD**（而非 signal_msi + 唤醒链）直接触发 guest 中断；或让 vCPU 在 `drive_irq_lines` 里
+**主动轮询 avail ring 并提交**（即使 guest 没 notify），把请求间空档压掉。
