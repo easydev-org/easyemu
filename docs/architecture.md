@@ -1401,3 +1401,13 @@ notify 只发 1 个、瓶颈是请求间 vCPU 往返」的完整定位（第 7 �
 **若要继续追平 CH**，可行方向变为：在非 split（in-kernel IOAPIC0）下启用 ioeventfd+irqfd worker
 （届时 ioeventfd 才会投递），或改用 virtio **vhost-kernel**（`/dev/vhost-vsock` 式的内核态后端，根本
 不走用户态 kick）——后者是 CH/FC 高性能的另一条真实路径，但对本项目是更大改动。
+
+### 10. 更正第 9 节 —— ioeventfd 在 split 下**可用**（关键是用 datamatch 让 len==4）
+
+第 9 节结论错误，真正原因是两个叠加的坑：
+
+1. **`register_ioevent` 的 `len` 由 datamatch 的类型决定**。用 `NoDatamatch`（size 0）→ `len=0`，KVM 对 MMIO 只匹配 4 或 8 字节写，**len=0 永不命中**（这是最初"EAGAIN、不投递"的真因）。改用 `datamatch = 0u32` → `len=4`，正好匹配 guest 写 QUEUE_NOTIFY 的 4 字节值 0（队列 0）。实测：`PROBE ... DELIVERED kicks=1000`，split 下 ioeventfd **正常投递**。**CH 默认 split 能用，我们当然也能**。
+
+2. **我的性能测试配置本身错了**：`acpi=off` 时这台 Linux bzImage **根本没有 virtio-blk 设备**（0 次 blk MMIO 寄存器写 → VFS "unable to mount root"），所以 worker 当然不工作。**Linux 一直该用 acpi=true（virtio 在 GSI 24+，经 ioapic2 MSI）**。
+
+**结论**：ioeventfd 投递机制在 split 下成立，可用。真正的 worker 端到端实现要针对 **acpi=true / GSI≥24** 布局：完成注入走 `inject_irq`（ioapic2 MSI，需 VmFd+RTE）而非 irqfd。这是一条可行但需要把 GSI≥24 的 MSI 路由交给 worker 的较大改动。当前 HEAD 仍是可靠的 O_DIRECT 版（~6 GiB/s），worker 大改未合并。
