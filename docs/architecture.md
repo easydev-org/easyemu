@@ -1236,3 +1236,27 @@ run loop 里被调用 —— 于是计数器永不变化，NetBSD `delay()` 永�
 4 freebsd:        PASS-LOGIN
 5 netbsd:         PASS-LOGIN
 ```
+
+### 4.5 daemon `launch` 的 qemu argv 翻译（`translate_launch`）
+
+easyvm 的 walkthrough 把机器参数放在 `-machine microvm,accel=kvm,acpi=off,...`，并把 `-smp 2` 作为
+SMP 请求。早期 daemon 只解析 `-kernel/-initrd/-append/-m/-smp/-drive`，导致 3 个与 qemu 不一致的默认：
+
+1. **`acpi=off` 被忽略** → 实际以 `acpi=true` 运行。FreeBSD 在 ACPI 模式下 virtio-blk 根盘只在 ACPI
+   (LNRO0005) 下枚举、ACPI 模式 SMP bring-up 也不同；NetBSD 则拿到错误的 IRQ 拓扑。CI 上表现为
+   FreeBSD `mountroot>` / `AP #1 (PHY# 1) failed!`、NetBSD 起不来。
+2. **`irqchip` 缺省为 `kernel`** → qemu 的 `microvm` 机器默认是 split-irqchip
+   (`default_kernel_irqchip_split=true`)，也是这里唯一能让 FreeBSD `-smp 2` 走到 login 的模式。现在
+   `translate_launch` 显式输出 `irqchip="split"`。
+3. **`-smp 2` 只设了 `vcpus=2` 没设 `smp=true`** → easyemu 的 AP bring-up 由 `smp` 门控（默认 false），
+   于是只跑 BSP 而 MP table 却宣告 2 个 CPU，FreeBSD 直接 `AP #1 failed!`。现在 `vcpus>1` 自动
+   `smp=true`。
+
+**实测（真实 daemon `serve` + POST `launch`，kvmdev 裸金属 Intel KVM）**：
+```
+FreeBSD  -smp 2, -machine acpi=off  -> 3/3 LOGIN
+NetBSD   -smp 2, -machine acpi=off  -> 2/2 LOGIN (无 virtio_mmio hint)
+Linux bzImage (split 默认)          ->   LOGIN
+```
+`translate_launch_honours_machine_acpi_off` 单测锁定以上三点（acpi=false、mptable=true、smp=true、
+irqchip=Split）。

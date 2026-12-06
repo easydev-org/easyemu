@@ -262,6 +262,13 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     let mut disk = s("disk");
     let mut mem = u32v("memory_mib");
     let mut vcpus = u32v("vcpus");
+    // Whether the guest wants the acpi=off layout. easyvm passes the machine flags inside `-machine
+    // microvm,accel=kvm,acpi=off,pic=on,...`; the BSD/microvm walkthroughs use acpi=off (their
+    // kernels' own hints say `hint.acpi.0.disabled="1"`). We MUST honour that here — ignoring it
+    // makes an acpi=off guest run with acpi=true, which for FreeBSD means the virtio-blk root disk is
+    // only discoverable via ACPI/LNRO0005 and ACPI-mode SMP bring-up, and for NetBSD means the wrong
+    // IRQ topology (both observed as boot failures on the CI). Default: acpi on.
+    let mut acpi_off = matches!(req.get("acpi").and_then(|v| v.as_bool()), Some(false));
     // Parse easyvm's qemu argv subset if present.
     if let Some(args) = req.get("args").and_then(|v| v.as_array()) {
         let args: Vec<&str> = args.iter().filter_map(|a| a.as_str()).collect();
@@ -270,6 +277,19 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
             let a = args[i];
             let next = args.get(i + 1).copied();
             match a {
+                "-machine" => {
+                    // microvm,accel=kvm,acpi=off,pic=on,... — pull acpi=off/on out of the option list.
+                    if let Some(m) = next {
+                        for opt in m.split(',') {
+                            if opt == "acpi=off" || opt == "acpi=false" {
+                                acpi_off = true;
+                            } else if opt == "acpi=on" || opt == "acpi=true" {
+                                acpi_off = false;
+                            }
+                        }
+                    }
+                    i += 1;
+                }
                 "-kernel" => {
                     kernel = next.map(|s| s.to_string());
                     i += 1;
@@ -314,6 +334,11 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     let kernel = kernel.ok_or("launch needs a kernel (or a -kernel in args, or a config)")?;
     let mut toml = String::new();
     toml.push_str("machine = \"microvm\"\n");
+    // qemu's `microvm` machine defaults to split-irqchip (default_kernel_irqchip_split=true), and that
+    // is the only irqchip mode that boots a FreeBSD -smp 2 guest here (the in-kernel irqchip path
+    // stalls at smp_init / the AP bring-up). easyemu's config default is `kernel`, so a daemon that
+    // relied on the default ran the wrong irqchip; emit `split` explicitly to match qemu/CH.
+    toml.push_str("irqchip = \"split\"\n");
     toml.push_str(&format!("kernel = {}\n", json_str(&kernel)));
     if let Some(i) = &initrd {
         toml.push_str(&format!("initrd = {}\n", json_str(i)));
@@ -322,13 +347,20 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
         toml.push_str(&format!("cmdline = {}\n", json_str(c)));
     }
     toml.push_str(&format!("memory_mib = {}\n", mem.unwrap_or(1024)));
-    toml.push_str(&format!("vcpus = {}\n", vcpus.unwrap_or(1)));
+    let vcpus = vcpus.unwrap_or(1);
+    toml.push_str(&format!("vcpus = {vcpus}\n"));
+    // vcpus>1 MEANS the guest asked for SMP (e.g. qemu `-smp 2`). easyemu gates AP bring-up behind
+    // `smp`, which defaults to false; leaving it unset here made the daemon run only the BSP while
+    // the MP table advertised 2 CPUs — FreeBSD then panics "AP #1 (PHY# 1) failed!" (the CI failure).
+    if vcpus > 1 {
+        toml.push_str("smp = true\n");
+    }
     let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easyemu-daemon".into());
     toml.push_str(&format!("work_dir = {}\n", json_str(&work_dir)));
     // Expose the serial console at <work_dir>/console.log (like easyvm) unless the caller overrides it.
     let serial = s("serial_log").unwrap_or_else(|| format!("{work_dir}/console.log"));
     toml.push_str(&format!("serial_log = {}\n", json_str(&serial)));
-    if let Some(false) = req.get("acpi").and_then(|v| v.as_bool()) {
+    if acpi_off {
         toml.push_str("acpi = false\nmptable = true\n");
     }
     if let Some(d) = &disk {
@@ -1128,5 +1160,36 @@ mod tests {
         let (p, b, _) = parse_agent_request(&r);
         assert_eq!(p, "/exec");
         assert_eq!(b, "{\"cmd\":\"ls\"}");
+    }
+
+    #[test]
+    fn translate_launch_honours_machine_acpi_off() {
+        // easyvm's BSD walkthrough passes acpi=off inside -machine; translate_launch must honour it,
+        // otherwise the guest runs with acpi=true and boot fails (FreeBSD mountroot / NetBSD IRQ).
+        let req = serde_json::json!({
+            "args": [
+                "-machine", "microvm,accel=kvm,acpi=off,pic=on,rtc=on,pcie=off,graphics=off",
+                "-smp", "2", "-m", "1024",
+                "-kernel", "/k/freebsd-kern.bin",
+                "-drive", "file=/k/freebsd.raw,if=none,format=raw,id=target",
+                "-append", "console=comconsole vfs.root.mountfrom=ufs:/dev/vtbd0"
+            ]
+        });
+        let cfg = translate_launch(&req).unwrap();
+        assert_eq!(cfg.acpi, false, "acpi=off from -machine must disable acpi");
+        assert_eq!(cfg.mptable, true, "acpi=off implies mptable");
+        assert_eq!(cfg.vcpus, 2);
+        assert_eq!(cfg.smp, true, "vcpus>1 must enable SMP AP bring-up");
+        assert!(
+            matches!(cfg.irqchip, easyemu_config::Irqchip::Split),
+            "microvm defaults to split-irqchip (qemu parity); FreeBSD -smp 2 needs it"
+        );
+
+        // acpi=on stays on even if the request has no explicit acpi field.
+        let req2 = serde_json::json!({
+            "args": ["-machine", "microvm,acpi=on", "-kernel", "/k", "-smp", "1"]
+        });
+        let cfg2 = translate_launch(&req2).unwrap();
+        assert_eq!(cfg2.acpi, true);
     }
 }
