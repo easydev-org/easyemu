@@ -1281,3 +1281,28 @@ netbsd   run 47613125802 -> success   agent status=0 'root\nNetBSD 11.1 amd64'
 ```
 FreeBSD/NetBSD 均带真实 TAP（virtio-net on virtio-mmio）且真正起了 2 个 CPU。Linux `-smp 2` split
 本地仍 LOGIN。`vcpus_gt_1_infers_smp` 单测锁定 config 层行为。
+
+### 5. virtio-blk 性能对比（fio，完整 Debian 13 rootfs）
+
+**方法**：同一 Debian 13 镜像（ext4 on virtio-blk），guest 内 `fio --direct=1 --ioengine=libaio`，
+目标为 rootfs 上一个 512 MiB 文件的 256 MiB 区域（绕过页缓存，EE/CH 完全等价）。1 vCPU / 1 GiB。
+EE 用 split-irqchip；CH v55 默认。取两轮。
+
+| 测试 | easyemu | cloud-hypervisor | 差距 |
+|---|---|---|---|
+| seqread 1M qd16 | ~3.5 GiB/s (280 µs) | ~10.9 GiB/s (25 µs) | **3.1×** |
+| seqwrite 1M qd16 | ~1.8 GiB/s (547 µs) | ~3.7 GiB/s (57 µs) | **2.0×** |
+| randread 4k qd32 | ~145 MiB/s | ~870 MiB/s | **6.0×** |
+| randwrite 4k qd32 | ~145 MiB/s | ~837 MiB/s | **5.8×** |
+| seqread 1M qd1 | ~3.1 GiB/s | ~3.9 GiB/s | 1.25× |
+| randread 4k qd1 | ~135 MiB/s | ~147 MiB/s | ~1.1× |
+
+**关键结论（修正了此前"每请求 exit/syscall 是主因"的假设）**：
+- **qd=1 时几乎打平（1.1–1.25×）** → 单请求的 KVM exit + pread 开销**不是**主要瓶颈。
+- 差距只在 **qd≥16** 时出现（3–6×）→ 根因是 **easyemu 串行服务 virtqueue**：`process()` 一次只
+  发一个 pread/pwrite，深度队列完全无并发；CH 用运行时（io_uring）让多请求同时在飞。
+- qd16 的 avg 延迟 280 µs vs 25 µs，正是串行排队的直接后果：第 16 个请求要等前 15 个做完。
+
+**优化方向（P1）**：把 virtio-blk 的 I/O 从 vCPU 线程的同步路径移出，改为「drain 一次拿 N 个链 →
+批量提交（libaio/io_uring）→ 完成回填 used ring + 注入一次 IRQ」。这才是 qd 高时该有的行为，
+也是 CH/FC 命中高带宽的原因。
