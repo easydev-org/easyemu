@@ -1487,3 +1487,18 @@ MSI-X table（guest 编程 addr/data/vector）+ 完成时用 guest 编程的向�
 接现有 `drain_pci_msi`。这是明确但工程量较大的一步，且需要重新验证 guest 枚举/boot。
 
 综合：virtio-blk 的性能优化已到「mmio 结构性上限 + worker 增 25%」的阶段性结论；再往上必须换 PCI+MSI-X。
+
+### 15. MSI-X 尝试结果（未合并）：内核看到 cap 但不启用
+
+给 `virtio_pci_blk` 加了 MSI-X：cap(0x11) 放在配置空间 0x40、BAR0 里放 MSI-X table、common-cfg 的
+`msix_config`/`queue_msix_vector`、完成走 `take_pending_msi`→`KVM_SIGNAL_MSI`。已修好 BAR0 非 2 的幂
+（0x5000→0x8000）导致的 "map virtio out of range" 和读配置时设备 override 被绕过的问题。
+
+**但 guest 内核看到 0x11 cap（读了 0x40/0x41 后继续走链）却不去读 0x42-0x45 的 msg_ctrl/table，即
+直接放弃 MSI-X**，完成仍走 INTx（日志 `PCI INT A: no GSI`，且 INTx 在本桥下也无路由）。说明内核的
+`pci_msi_supported`/MSI 域判定拒绝了我们的 MSI-X——这通常需要**根复合体/ACPI 正确呈现 MSI 支持**
+（MCFG、_PRT、host bridge 的 MSI capability 等），是比"设备加个 cap"深得多的 PCI/ACPI 工程。已回退该
+实验（未合并），避免半成品。
+
+**阶段性最终状态**：worker（+25%，opt-in）已合并；再往上要正经做 PCI MSI 基础设施（或直接换 virtio-mmio
+上不可能、只能靠更大 qd 掩盖开销）。这是一块明确的、量级较大的后续工程。
