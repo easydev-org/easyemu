@@ -1306,3 +1306,29 @@ EE 用 split-irqchip；CH v55 默认。取两轮。
 **优化方向（P1）**：把 virtio-blk 的 I/O 从 vCPU 线程的同步路径移出，改为「drain 一次拿 N 个链 →
 批量提交（libaio/io_uring）→ 完成回填 used ring + 注入一次 IRQ」。这才是 qd 高时该有的行为，
 也是 CH/FC 命中高带宽的原因。
+
+### 6. virtio-blk 异步完成（io_uring）——P1 实测
+
+第 5 节结论：qd1 打平、qd≥16 差 3–6×。chains-per-notify 直方图揭示真正原因：guest 几乎总是
+**每次 QUEUE_NOTIFY 只交 1 个链**——因为 easyemu 在 notify 里**同步**做完 pread，vCPU 线程被
+阻塞，guest 根本攒不出队列深度。所以瓶颈不是「每请求 exit/syscall」，而是**完全没有 I/O 并发**。
+
+修复（`1cec071`）：给 virtio-blk 一个 io_uring，完成 eventfd 注册进 VM 已有的 epoll；**大请求
+（≥16 KiB）异步**：
+- QUEUE_NOTIFY 只提交 SQE 就返回，vCPU 回 guest 继续发下一个请求 → 真正的队列深度；
+- 每轮循环 `blk.poll()` 收割 CQE（按 user_data=head 匹配）、回填 used ring + 注入 IRQ，并顺带提交
+  新到达的链；io_uring 完成会唤醒 epoll 线程 → SIGUSR1 → vCPU 退出 KVM_RUN，HLT 等待 I/O 的 guest
+  在 I/O 完成的瞬间被唤醒（不吃 timer tick 延迟）。
+- 只对大请求走异步：**4 KiB 小请求异步更差**（eventfd+poll 往返压过了它本就很低的延迟，qd1 4k 随
+  机慢约 2×），所以小请求保持内联 pread。
+
+实测（fio，同一 Debian 13 镜像）：
+| 测试 | 之前 | 现在 | CH |
+|---|---|---|---|
+| seqread 1M qd16 | ~3.5 GiB/s (280µs) | **~4.7–6.3 GiB/s (41µs)** | ~10.9 |
+| randread 4k qd32 | 146 MiB/s | 145（维持，无回退） | ~870 |
+| randread 4k qd1 | 136 | 133（维持） | ~147 |
+| 启动 | LOGIN | Linux / FreeBSD -smp2 仍 LOGIN | — |
+
+**仍待解决**：4k 随机 qd≥32 仍 ~145 vs CH ~870。要让小随机也异步，需要「批量等待 / SQPOLL」设计
+（每完成一次就唤醒的代价对 4k 太高）。大块顺序 I/O 已大幅接近 CH。
