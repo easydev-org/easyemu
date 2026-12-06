@@ -1380,3 +1380,24 @@ used）。它把 avg 降到 38µs，但端到端带宽不变（~5 GiB/s）——
 
 注：当前 HEAD 保留已验证可靠的 O_DIRECT 版（~6 GiB/s）；上述 worker 是追平 CH(~15) 的完整方案，
 机制已验证，剩下是队列所有权从 vCPU 线程迁移到 worker 的工程实现。
+
+### 9. 更正：split 下 KVM_IOEVENTFD 实际不投递 kick（第 8 节结论作废）
+
+第 8 节曾据「NoDatamatch 时 guest 停住」判断 ioeventfd 能在 split 下拦截 kick。**这是误判**：那次
+guest 停住是写被吞掉、但 **KVM 并没有把 kick 投递到 eventfd**。进一步实测（worker 完整实现后）：
+```
+blk ioeventfd read failed r=-1 err=Resource temporarily unavailable (EAGAIN)   ← 满屏
+```
+即 eventfd 计数器始终为 0——**split-irqchip 下 KVM_IOEVENTFD 在 MMIO NOTIFY 地址上不 signal 用户态
+eventfd**（很可能因为 split 路由把该 GSI 的投递路径换掉了），guest 停在首个磁盘 I/O。
+
+因此「worker 经 ioeventfd 收 kick、经 irqfd 完成、零 vCPU 退出」这条路**在当前 split 配置下不成立**，
+已回退，未合并。irqfd 注入本身是可用的（第 8 节那条实测 6123 MiB/s 有效），问题只在 ioeventfd 这一
+半。
+
+**仍成立的成果**：O_DIRECT 零拷贝快路径（8769009）、去掉 200 万次空转（defe4be）、以及「guest 每
+notify 只发 1 个、瓶颈是请求间 vCPU 往返」的完整定位（第 7 节）。当前 HEAD 稳定 ~5.5–6 GiB/s。
+
+**若要继续追平 CH**，可行方向变为：在非 split（in-kernel IOAPIC0）下启用 ioeventfd+irqfd worker
+（届时 ioeventfd 才会投递），或改用 virtio **vhost-kernel**（`/dev/vhost-vsock` 式的内核态后端，根本
+不走用户态 kick）——后者是 CH/FC 高性能的另一条真实路径，但对本项目是更大改动。
