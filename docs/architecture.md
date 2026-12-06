@@ -1455,3 +1455,18 @@ worker 版虽把 I/O 移到独立线程（能 boot 到 login），但实测更�
 请求就 `submit_and_wait` 1 个**——串行退化。要兑现 worker 的收益，必须让它**在 submit 前攒一批**（例如收到第
 一个 kick 后再等极短/非阻塞多收几轮 avail，或 io_uring 用 `IORING_SETUP_SQPOLL` + 持续灌），而不是来一个等一个。
 这是明确的下一步，但需要仔细处理攒批时延与 guest 饥饿的平衡。
+
+### 13. 最终根因定位：完成通知的 ACK 往返（我们 INTx/mmio，CH 用 MSI-X）
+
+我们的 virtio-pci-blk **没有实现 MSI-X**（`msix_config = 0`），走 **INTx + ISR/INTERRUPT_ACK**；virtio-mmio 也是
+每次完成让 guest 读 `INTERRUPT_STATUS`、写 `INTERRUPT_ACK`（**两次额外 MMIO exit / 完成**）。cloud-hypervisor 的
+virtio-blk 用 **MSI-X**：每队列一个 MSI-X 向量，完成时一次性注入，guest **无需读 ISR/写 ACK**。
+
+这正好解释 177µs（我们）vs 50µs（CH）每 I/O 的固定差，且解释了为何异步/worker（只改"谁来等 I/O"）收效甚微——
+开销不在等待，而在**每次完成的 ACK 往返**。
+
+**正确下一步（明确的大改动）**：给 virtio-pci-blk 实现 **MSI-X**（PCI MSI-X capability + 每队列 table/PBA +
+`KVM_SIGNAL_MSI` 用 guest 编程的向量），让完成注入零 ACK 往返；这也天然配合 worker（worker 完成即 signal 该
+MSI-X 向量）。这是追平 CH 单 vCPU ~19 GiB/s 的关键，而非继续在 mmio/worker 上打转。
+
+当前 HEAD（85148bf）保留可靠 O_DIRECT 版（~5.5–6 GiB/s）。以上为后续独立任务。
