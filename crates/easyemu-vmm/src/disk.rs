@@ -30,6 +30,18 @@ pub trait Disk: Send {
     fn discard(&mut self, _offset: u64, _len: u64) -> std::io::Result<()> {
         Ok(())
     }
+    /// ZERO-COPY read straight into a guest-memory slice (its host pointer), avoiding the
+    /// bounce-buffer + copy that `read_at` needs. The default copies through a temporary buffer so
+    /// backends that cannot do direct I/O (qcow2: needs cluster map translation) stay correct; a
+    /// raw file overrides this with a single pread into the guest pages (the virtio-blk fast path,
+    /// matching Cloud Hypervisor / Firecracker which read straight into guest memory).
+    fn read_into(&mut self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+        self.read_at(dst, offset)
+    }
+    /// ZERO-COPY write from a guest-memory slice. Default copies via `write_at`.
+    fn write_from(&mut self, src: &[u8], offset: u64) -> std::io::Result<()> {
+        self.write_at(src, offset)
+    }
 }
 
 // ---- raw ---------------------------------------------------------------------------------
@@ -56,6 +68,13 @@ impl Disk for RawDisk {
     }
     fn write_at(&mut self, buf: &[u8], offset: u64) -> std::io::Result<()> {
         self.file.write_all_at(buf, offset)
+    }
+    fn read_into(&mut self, dst: &mut [u8], offset: u64) -> std::io::Result<()> {
+        // Single pread straight into the guest pages (dst is the guest memory host range).
+        self.file.read_exact_at(dst, offset)
+    }
+    fn write_from(&mut self, src: &[u8], offset: u64) -> std::io::Result<()> {
+        self.file.write_all_at(src, offset)
     }
     fn sync(&mut self) -> std::io::Result<()> {
         self.file.sync_data()

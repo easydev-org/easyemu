@@ -31,6 +31,11 @@ pub struct Ring {
     pub desc: u64,
     pub avail: u64,
     pub used: u64,
+    /// Reusable batch for `drain`: the OUTER Vec and each inner `Vec<Desc>` keep their capacity
+    /// across calls (we clear, not drop), so after warm-up the virtio hot path does no per-chain
+    /// heap allocation. This matters for small (e.g. 1 MiB) requests where per-request overhead
+    /// dominated throughput (measured: 1 MiB ~1.3 GB/s vs 4 MiB ~2.7 GB/s before this).
+    batch: Vec<(u16, Vec<Desc>)>,
 }
 
 impl Default for Ring {
@@ -42,6 +47,7 @@ impl Default for Ring {
             desc: 0,
             avail: 0,
             used: 0,
+            batch: Vec::new(),
         }
     }
 }
@@ -58,6 +64,7 @@ impl Clone for Ring {
             desc: self.desc,
             avail: self.avail,
             used: self.used,
+            batch: Vec::new(),
         }
     }
 }
@@ -115,24 +122,33 @@ impl Ring {
         F: FnMut(u16, &[Desc]) -> Option<u32>,
     {
         self.sync();
-        let mut batch: Vec<(u16, Vec<Desc>)> = Vec::new();
+        // Reuse self.batch: clear (keep capacities) then refill. Avoids per-chain Vec allocation.
+        let mut used_slots = 0usize;
         if let Ok(iter) = self.q.iter(mem) {
+            let mut qi = 0usize;
             for chain in iter {
                 let head = chain.head_index();
-                let descs: Vec<Desc> = chain
-                    .map(|d| Desc {
-                        addr: d.addr().0,
-                        len: d.len(),
-                        flags: d.flags(),
-                        next: d.next(),
-                    })
-                    .collect();
-                batch.push((head, descs));
+                if qi < self.batch.len() {
+                    let (h, v) = &mut self.batch[qi];
+                    *h = head;
+                    v.clear();
+                    for d in chain {
+                        v.push(Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() });
+                    }
+                } else {
+                    let descs: Vec<Desc> = chain
+                        .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
+                        .collect();
+                    self.batch.push((head, descs));
+                }
+                qi += 1;
+                used_slots = qi;
             }
         }
+        let batch = &self.batch[..used_slots];
         let mut serviced = 0u32;
         let mut any_used = false;
-        for (head, chain) in &batch {
+        for (head, chain) in batch.iter() {
             match serve(*head, chain) {
                 Some(used_len) => {
                     if self.q.add_used(mem, *head, used_len).is_ok() {

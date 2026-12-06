@@ -26,7 +26,7 @@ use std::fs::File;
 use std::os::unix::fs::FileExt;
 use std::sync::Arc;
 
-use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend, GuestMemoryMmap};
 
 use crate::virtio_ring;
 
@@ -406,24 +406,50 @@ impl VirtioBlkMmio {
         match req_type {
             VIRTIO_BLK_T_IN => {
                 let mut off = sector * SECTOR;
-                for d in data_descs {
-                    let mut buf = vec![0u8; d.len as usize];
-                    if self.disk.read_at(&mut buf, off).is_err() {
-                        status = 1; // IOERR
-                        break;
+                'outer_in: for d in data_descs {
+                    // ZERO-COPY: read straight into the guest memory pages backing this descriptor
+                    // (usually one contiguous slice; fragmented only across region borders). This
+                    // removes the per-request heap `vec![]` and the second copy that dominated the
+                    // virtio-blk hot path (CH/FC read into guest memory directly).
+                    let dlen = d.len as usize;
+                    let mut done = 0usize;
+                    for vs in mem.get_slices(GuestAddress(d.addr), dlen) {
+                        let Ok(vs) = vs else { status = 1; break 'outer_in; };
+                        let guard = vs.ptr_guard_mut();
+                        let glen = guard.len();
+                        // SAFETY: `guard` keeps the guest mapping alive for the duration of this
+                        // block; as_ptr()/glen describe exactly this contiguous guest region.
+                        let host: &mut [u8] = unsafe {
+                            std::slice::from_raw_parts_mut(guard.as_ptr(), glen)
+                        };
+                        if self.disk.read_into(host, off + done as u64).is_err() {
+                            status = 1;
+                            break 'outer_in;
+                        }
+                        done += glen;
                     }
-                    let _ = mem.write_slice(&buf, GuestAddress(d.addr));
                     off += d.len as u64;
                 }
             }
             VIRTIO_BLK_T_OUT => {
                 let mut off = sector * SECTOR;
-                for d in data_descs {
-                    let mut buf = vec![0u8; d.len as usize];
-                    let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
-                    if self.disk.write_at(&buf, off).is_err() {
-                        status = 1;
-                        break;
+                'outer_out: for d in data_descs {
+                    let dlen = d.len as usize;
+                    let mut done = 0usize;
+                    for vs in mem.get_slices(GuestAddress(d.addr), dlen) {
+                        let Ok(vs) = vs else { status = 1; break 'outer_out; };
+                        let guard = vs.ptr_guard();
+                        let glen = guard.len();
+                        // SAFETY: `guard` keeps the guest mapping alive; as_ptr()/glen describe the
+                        // contiguous guest region for this descriptor chunk.
+                        let host: &[u8] = unsafe {
+                            std::slice::from_raw_parts(guard.as_ptr(), glen)
+                        };
+                        if self.disk.write_from(host, off + done as u64).is_err() {
+                            status = 1;
+                            break 'outer_out;
+                        }
+                        done += glen;
                     }
                     off += d.len as u64;
                 }
