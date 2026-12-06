@@ -1837,17 +1837,30 @@ impl MicroVm {
         // `machine.acpi = false` selects the acpi=off layout (MP table + virtio on GSI 5..); ACPI on
         // (default) uses ioapic2/GSI24+.
         let acpi_off = !config.acpi;
-        // Base GSI for the virtio-mmio transports. The default is 5 (in-kernel IOAPIC0, irqfd
-        // delivery). A caller may pin a different base with an explicit `virtio_mmio.device=...:N`
-        // hint in the cmdline (e.g. NetBSD/MICROVM wants GSI >= 24 routed through a second IOAPIC —
-        // its virtio_mmio intr_establish fails for legacy ISA IRQs 5..10 but succeeds for 24+). When
-        // the base is >= 24 we declare a second IOAPIC (qemu microvm layout) so those GSIs route to
-        // IOAPIC2, which our userspace model delivers as MSIs.
+        // Base GSI for the virtio-mmio transports. A caller may pin it with an explicit
+        // `virtio_mmio.device=...:N` hint. Otherwise the default depends on the guest:
+        //   * bzImage (Linux): GSI 5. Under acpi=off with no MADT/MP table parsed, Linux uses
+        //     virtual-wire mode and reads the legacy `virtio_mmio.device=...:5` IRQ; a GSI >= 24 has
+        //     no route there (measured: Linux fails to find vda on :24).
+        //   * ELF/PVH (NetBSD, FreeBSD): GSI 24 (2nd IOAPIC). NetBSD's virtio_mmio intr_establish
+        //     REJECTS legacy ISA IRQs 5..10 (`interrupting on -1`, boot stalls); it accepts GSI >= 24
+        //     routed through a second IOAPIC (which we declare in the MP table when base >= 24).
+        //     FreeBSD boots on either. So ELF/PVH guests default to 24 to satisfy NetBSD without a
+        //     hand-written hint.
+        let is_elf_kernel = {
+            use std::io::Read;
+            let mut m = [0u8; 4];
+            std::fs::File::open(kernel.as_str())
+                .and_then(|mut f| f.read_exact(&mut m))
+                .map(|_| m == [0x7f, b'E', b'L', b'F'])
+                .unwrap_or(false)
+        };
+        let default_virtio_irq_base = if acpi_off && is_elf_kernel { 24 } else { 5 };
         let virtio_irq_base: u32 = config
             .cmdline
             .as_deref()
             .and_then(parse_virtio_mmio_irq)
-            .unwrap_or(5);
+            .unwrap_or(default_virtio_irq_base);
         let blk_gsi = virtio_irq_base;
         let net_gsi = virtio_irq_base + 1;
         let gpu_gsi = virtio_irq_base + 2;
