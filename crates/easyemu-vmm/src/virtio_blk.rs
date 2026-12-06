@@ -160,6 +160,7 @@ pub struct VirtioBlkMmio {
     /// In-flight requests, keyed by descriptor head (matched from the CQE's user_data). io_uring does
     /// not guarantee completion order equals submission order, so we match on the head explicitly.
     inflight: Vec<InflightReq>,
+    pub worker: Option<crate::virtio_blk_worker::BlkWorker>,
 }
 
 /// One outstanding io_uring request awaiting completion, in submission order.
@@ -191,7 +192,30 @@ impl VirtioBlkMmio {
             uring: None,
             inflight: Vec::new(),
             pod: None,
+            worker: None,
         })
+    }
+
+    pub fn worker_fds(&self) -> Option<(std::os::unix::io::RawFd, Option<std::os::unix::io::RawFd>)> {
+        self.disk.raw_fd().map(|fd| (fd, self.disk.raw_fd_direct()))
+    }
+    pub fn install_worker(&mut self, w: crate::virtio_blk_worker::BlkWorker) {
+        self.set_geometry_to(&w);
+        self.worker = Some(w);
+    }
+    pub fn take_worker_irq(&mut self) -> bool {
+        let pending = match self.worker.as_ref() {
+            Some(w) => w.shared.irq_req.swap(false, std::sync::atomic::Ordering::SeqCst),
+            None => false,
+        };
+        if pending { self.interrupt_status |= 1; }
+        pending
+    }
+    fn set_geometry_to(&self, w: &crate::virtio_blk_worker::BlkWorker) {
+        w.set_geometry(self.queue.num as u16, self.queue.desc, self.queue.avail, self.queue.used, self.queue.ready);
+    }
+    fn publish_geom(&self) {
+        if let Some(w) = self.worker.as_ref() { self.set_geometry_to(w); }
     }
 
     /// Read an MMIO register (or device config) at `offset`.
@@ -245,27 +269,28 @@ impl VirtioBlkMmio {
             }
             DRIVER_FEATURES_SEL => self.driver_features_sel = val,
             QUEUE_SEL => self.queue_sel = val,
-            QUEUE_NUM => self.queue.set_num(val),
+            QUEUE_NUM => { self.queue.set_num(val); self.publish_geom(); }
             QUEUE_READY => {
                 // virtio 1.2 4.2.3.4: writing 0 to QueueReady RESETS the queue (addresses and
                 // state), so a driver that re-programs a queue (e.g. on reset/rebind) starts clean.
                 // Ring::set_ready handles both: 1 arms it, 0 resets to a fresh state.
                 self.queue.set_ready(val != 0);
+                self.publish_geom();
             }
-            QUEUE_DESC_LOW => self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64,
+            QUEUE_DESC_LOW => { self.queue.desc = (self.queue.desc & !0xffff_ffff) | val as u64; self.publish_geom(); }
             QUEUE_DESC_HIGH => {
-                self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32)
+                self.queue.desc = (self.queue.desc & 0xffff_ffff) | ((val as u64) << 32); self.publish_geom();
             }
-            QUEUE_DRIVER_LOW => self.queue.avail = (self.queue.avail & !0xffff_ffff) | val as u64,
+            QUEUE_DRIVER_LOW => { self.queue.avail = (self.queue.avail & !0xffff_ffff) | val as u64; self.publish_geom(); }
             QUEUE_DRIVER_HIGH => {
-                self.queue.avail = (self.queue.avail & 0xffff_ffff) | ((val as u64) << 32)
+                self.queue.avail = (self.queue.avail & 0xffff_ffff) | ((val as u64) << 32); self.publish_geom();
             }
-            QUEUE_DEVICE_LOW => self.queue.used = (self.queue.used & !0xffff_ffff) | val as u64,
+            QUEUE_DEVICE_LOW => { self.queue.used = (self.queue.used & !0xffff_ffff) | val as u64; self.publish_geom(); }
             QUEUE_DEVICE_HIGH => {
-                self.queue.used = (self.queue.used & 0xffff_ffff) | ((val as u64) << 32)
+                self.queue.used = (self.queue.used & 0xffff_ffff) | ((val as u64) << 32); self.publish_geom();
             }
             QUEUE_NOTIFY => {
-                self.process(mem);
+                if self.worker.is_some() { self.publish_geom(); } else { self.process(mem); }
                 return true;
             }
             INTERRUPT_ACK => {
@@ -378,6 +403,7 @@ impl VirtioBlkMmio {
         if !self.queue.ready || self.queue.num == 0 {
             return;
         }
+        if self.worker.is_some() { return; }
         // ASYNC: submit whatever the guest made available, WITHOUT blocking for completion. The vCPU
         // thread returns to the guest, which posts the next request; `poll()` reaps completions each run
         // iteration. That is what lets queue depth actually form (serial pread made qd>=16 6x slower
@@ -441,6 +467,7 @@ impl VirtioBlkMmio {
     /// submit any chains the guest posted while we were in KVM_RUN. Called each run-loop iteration.
     /// Returns true if it did any work (useful to skip a pointless KVM_RUN).
     pub fn poll(&mut self, mem: &GuestMemoryMmap) -> bool {
+        if self.worker.is_some() { return false; }
         let Some(ring) = self.uring.as_mut() else {
             return false;
         };

@@ -50,6 +50,7 @@ pub mod tpm_tis;
 pub mod uart8250;
 pub mod virtio_balloon;
 pub mod virtio_blk;
+pub mod virtio_blk_worker;
 pub mod virtio_gpu;
 pub mod virtio_input;
 pub mod virtio_net;
@@ -1480,6 +1481,11 @@ impl Devices {
         let base = ctx.virtio_irq_base;
         {
             // (blk_gsi, net_gsi, gpu_gsi, balloon_gsi, hot_gsi) -> (present, pending, deassert)
+            let blk_worker_irq = self.blk.as_mut().map(|b| b.take_worker_irq()).unwrap_or(false);
+            if blk_worker_irq {
+                let gsi = ctx.virtio_irq_base;
+                self.inject_irq(gsi, true, ctx);
+            }
             let blk = self.blk.as_mut().map(|b| {
                 let p = b.irq_pending;
                 let d = std::mem::take(&mut b.deassert);
@@ -3617,6 +3623,31 @@ impl MicroVm {
                     if let Some(vfd) = mk(PCI_BLK_GSI) {
                         d.pci_irqfd = Some(vfd);
                     }
+                }
+            }
+        }
+        if std::env::var_os("EASYEMU_BLK_WORKER").is_some() {
+            let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+            let fds = d.blk.as_ref().and_then(|b| b.worker_fds());
+            if let Some((fd_buf, fd_dir)) = fds {
+                use std::os::unix::io::AsRawFd;
+                use vmm_sys_util::eventfd::EventFd;
+                let shared = std::sync::Arc::new(crate::virtio_blk_worker::Shared {
+                    geom: std::sync::Mutex::new(Default::default()),
+                    irq_req: std::sync::atomic::AtomicBool::new(false),
+                });
+                if let Ok(notify) = EventFd::new(libc::EFD_NONBLOCK) {
+                    let addr = VIRTIO_MMIO_ADDR + 0x50;
+                    if self.vm.register_ioevent(&notify, &kvm_ioctls::IoEventAddress::Mmio(addr), 0u32).is_ok() {
+                        match crate::virtio_blk_worker::spawn(self.memory.clone(), fd_buf, fd_dir, notify.as_raw_fd(), shared.clone()) {
+                            Ok(w) => {
+                                if let Some(b) = d.blk.as_mut() { b.install_worker(w); }
+                                tracing::info!(addr = format!("{:#x}", addr), gsi = self.virtio_irq_base, "virtio-blk worker active");
+                                std::mem::forget(notify);
+                            }
+                            Err(e) => tracing::warn!(err = %e, "blk worker spawn failed"),
+                        }
+                    } else { tracing::warn!("blk ioeventfd(datamatch=0) register failed"); }
                 }
             }
         }
