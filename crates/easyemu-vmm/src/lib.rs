@@ -1662,9 +1662,10 @@ fn setup_irqchip(
             }
             let mut cap2: kvm_bindings::kvm_enable_cap = Default::default();
             cap2.cap = kvm_bindings::KVM_CAP_MAX_VCPU_ID;
-            // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. MEASURED: capping this at 1 made
-            // create_vcpu(1) fail with EINVAL for the AP thread (SMP). Raise it to the highest vCPU id.
-            cap2.args[0] = max_vcpu_id.max(1);
+            // KVM_CREATE_VCPU(id) requires id <= max_vcpu_id. qemu sets this to apic_id_limit (the
+            // highest APIC id we will use), i.e. vcpus-1. Use the actual max vCPU id (at least 1 so a
+            // single-vCPU guest still has a sane limit; kvm caps it at the host maximum internally).
+            cap2.args[0] = (cfg.vcpus.saturating_sub(1) as u64).max(1);
             match vm.enable_cap(&cap2) {
                 Ok(()) => tracing::info!(max_vcpu_id = cap2.args[0], "KVM_CAP_MAX_VCPU_ID enabled"),
                 Err(e) => {
@@ -3701,6 +3702,21 @@ impl MicroVm {
                 if let Err(e) = ap_vcpu.set_cpuid2(&ap_cpuid) {
                     tracing::warn!(ap, err = %e, "AP set_cpuid2 failed");
                     continue;
+                }
+                // qemu parity (target/i386/kvm/kvm.c): an AP starts in KVM_MP_STATE_UNINITIALIZED and
+                // KVM_RUN blocks (EAGAIN) until the BSP's INIT/SIPI moves it to RUNNABLE at the SIPI
+                // vector. We relied on the post-create default; on some hosts/KVM builds that is not
+                // UNINITIALIZED, so the AP can run before the guest's SIPI and FreeBSD reports
+                // "AP #1 (PHY# 1) failed!". Set it EXPLICITLY (measured on CI ubuntu-24.04 Intel KVM:
+                // without this the AP bring-up fails there while it happened to work on other hosts).
+                {
+                    let uninit = kvm_bindings::kvm_mp_state {
+                        mp_state: kvm_bindings::KVM_MP_STATE_UNINITIALIZED,
+                    };
+                    match ap_vcpu.set_mp_state(uninit) {
+                        Ok(()) => {}
+                        Err(e) => tracing::warn!(ap, err = %e, "AP set_mp_state(UNINIT) failed"),
+                    }
                 }
                 // TSC frequency parity (qemu does KVM_GET_TSC_KHZ then KVM_SET_TSC_KHZ on EVERY vCPU
                 // fd, not just the BSP). Without a matching TSC rate on the AP, its TSC-deadline timer

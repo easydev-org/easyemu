@@ -7,6 +7,34 @@
 
 ---
 
+## 产品定位（最重要的一条，决定一切取舍）
+
+**easyemu 是为「非 headless + 有桌面」设计的 VMM。这是它和 Cloud Hypervisor (CH) / Firecracker (FC) 的根本区别。**
+
+- CH / FC 是**纯 headless 的云端 hypervisor**：CH 全仓 **0 个显示设备**（无 virtio-gpu、无 VGA、无 framebuffer）；FC 同理。它们优化的是"无显卡服务器 VM"。
+- easyemu **把「能显示、能远程看/操作桌面」当一等公民**：`virtio_gpu.rs`（virtio-gpu 2D）+ `vnc.rs`（内置 RFB 3.8 显示服务器 + 键鼠输入转发）。这是 easyvm 的 Arch/i3 等桌面场景实际依赖的，也是 CH/FC 结构性做不到的（不是它们功能缺失，是定位不要）。
+
+### 能力边界（务必如实表述，别夸大成"支持 GPU"）
+- 我们有的是 **virtio-gpu 2D framebuffer + 内置 VNC**：能显示桌面、能 VNC 远程看/操作、OVMF/Linux 能拿到 linear framebuffer、Xorg/Xfce 等用 **guest 内软件渲染（llvmpipe）** 能起图形。
+- **不是 GPU 加速**：`virtio_gpu.rs` 明确 `NOT MODELED: VIRGL/3D, RESOURCE_BLOB, UUID, CONTEXT_INIT`。**无 OpenGL/Vulkan 硬件加速，无 3D 指令**。3D 游戏/CAD/GPU 直通/vGPU 都**没有**，CH 也没有。
+- 所以对外应说"**支持虚拟 2D 显示 + 远程桌面**"，**不要说"支持 GPU"**。真 3D 加速需要接 virglrenderer（独立大工程，qemu 有，我们和 CH 都没有）。
+
+### 各 guest 支持现状（核实过源码/实测）
+| Guest | easyemu | CH | FC | 说明 |
+|---|---|---|---|---|
+| Linux server (headless) | ✅ | ✅ | ✅ | 三者都强 |
+| Linux 桌面 (i3/Xfce, 软件渲染) | ✅ 到登录/桌面 | ❌ 无显示起不来 | ❌ 无显示 | **easyemu 差异化** |
+| FreeBSD / NetBSD | ✅ split 到 login | ✅/部分 | ❌/部分 | easyemu 实测更全 |
+| Unikraft / WAMR (multiboot) | ✅ 执行 wasm | ❌ | ❌ | **easyemu 差异化** |
+| Windows (UEFI) | ⚠️ 理论可 (pc+OVMF)，缺 TPM2/没 CI | ✅ 成熟 (UEFI+TPM2+CI) | ❌ | CH 领先 |
+| macOS | ❌ 缺 AppleSMC/OSK（有 GPU 无 SMC） | ❌ 无 GPU/无 SMC | ❌ | 双方都缺 |
+| illumos | ❌ 缺传统 SATA/VGA 设备层 | ❌ 缺 | ❌ | 双方都缺 |
+
+### 为什么 qemu 能做 macOS/illumos 而 CH 不能（架构层差异）
+qemu 是"全架构、全设备、带 BIOS/SeaBIOS 的通用模拟器"（~12457 文件、hw/ 下 1531 个设备、支持 21 架构、62 个显示设备、68 个 USB 文件）；CH 是"UEFI + virtio-only + PCIe"的极简云端 VM（~609 文件、41 个设备、仅 x86_64/aarch64/riscv64；**无 BIOS 引导**、**无 VGA/USB/音频/SATA**、**无传统设备层**）。macOS/illumos 恰好全落在 CH 的这些设计边界之外。easyemu 定位贴近 CH/FC（极简），但**多做了 2D 显示 + multiboot**，所以在"桌面 + unikernel"上领先、在"Windows UEFI 成熟度"上落后于 CH、在 macOS/illumos 上和 CH 同样不支持。
+
+---
+
 ## 0. 设计原则
 
 1. **复用 rust-vmm，而非重写**：KVM 层、virtio 队列/设备、vm-memory 全部用成熟 crate（Firecracker/Cloud Hypervisor 同源），把自研精力集中在**桌面交互线**（virtio-gpu + 显示/输入）。
