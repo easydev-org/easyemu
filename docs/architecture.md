@@ -1411,3 +1411,24 @@ notify 只发 1 个、瓶颈是请求间 vCPU 往返」的完整定位（第 7 �
 2. **我的性能测试配置本身错了**：`acpi=off` 时这台 Linux bzImage **根本没有 virtio-blk 设备**（0 次 blk MMIO 寄存器写 → VFS "unable to mount root"），所以 worker 当然不工作。**Linux 一直该用 acpi=true（virtio 在 GSI 24+，经 ioapic2 MSI）**。
 
 **结论**：ioeventfd 投递机制在 split 下成立，可用。真正的 worker 端到端实现要针对 **acpi=true / GSI≥24** 布局：完成注入走 `inject_irq`（ioapic2 MSI，需 VmFd+RTE）而非 irqfd。这是一条可行但需要把 GSI≥24 的 MSI 路由交给 worker 的较大改动。当前 HEAD 仍是可靠的 O_DIRECT 版（~6 GiB/s），worker 大改未合并。
+
+### 11. worker 尝试的最终状态（未合并，已回退）
+
+按正确配置（acpi=true、Linux bzImage 用 GSI5 走 split ioapic0）重做了 worker（`virtio_blk_worker.rs`），
+把机制逐层验证到：
+
+- ioeventfd（`datamatch=0u32`, len=4）**确实投递** kick（probe `DELIVERED kicks=1000`）。
+- worker 阻塞收到 kick、`q.iter` 拿到链、io_uring **读成功**（实测 `cqe result=1024 ok=true`，正是 ext4
+  superblock @ sector 2）。
+- worker 正确 `add_used` 回填、`msi_for_gsi` 得到正确路由 `(0xFEE00000, vec=33)`。
+
+**卡住的点**：guest 拿到第一个完成（superblock 读成功）后**不再发第 2 个 I/O**。三条完成注入路径都试过：
+① worker 直接 `KVM_SIGNAL_MSI`；② worker 写 irqfd；③ worker 置 flag 让 vCPU `inject_irq`（已验证的路径）。
+**都只推进到 1 个 I/O**。说明用于「完成通知」的这条 IRQ 没能让 guest 的 virtio-blk 驱动继续取下一个请求
+——很可能是 worker 用它**自己的 `virtio_queue::Queue`** 消费 avail / 回填 used，与 vCPU 侧 `Ring` 的
+used-event-index（`VIRTQ_USED_F_NO_NOTIFY` / event suppression）或 avail 游标存在语义差异，导致 guest 的
+blk-mq 认为队列仍未空出。
+
+**结论**：机制全部可行（split 下 ioeventfd/irqfd/signal_msi 都能用），只差「worker 独占队列」这最后一
+环的队列语义对齐。已回退，未合并；HEAD 仍是可靠 O_DIRECT 版（~6 GiB/s）。下次从「让 worker 复用
+`virtio_ring::Ring` 而非另建 Queue，或严格对齐 used flags/event-idx」入手即可。
