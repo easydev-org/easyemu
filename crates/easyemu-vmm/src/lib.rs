@@ -3233,6 +3233,26 @@ impl MicroVm {
             ._kvm
             .get_supported_cpuid(256usize)
             .map_err(|e| VmmError::Kvm(format!("get_supported_cpuid: {e}")))?;
+        // Detect the HOST cpu vendor from the supported CPUID leaf 0 BEFORE we overwrite it with the
+        // forced Skylake model. Several boot MSRs we mirror from qemu (IA32_ARCH_CAPABILITIES 0x10a,
+        // IA32_BIOS_SIGN_ID 0x8b, PERF_CTL 0x345, MTRRcap 0xFE) are Intel-specific; on an AMD host
+        // KVM_SET_MSRS rejects them, and a batched write aborts at the first failure so later MSRs
+        // (MTRRdefType 0x2ff!) never apply — which makes FreeBSD log "inconsistent MTRRdefType" and
+        // fail SMP AP bring-up ("AP #1 failed!"). We set MSRs individually and gate the Intel-only
+        // ones on vendor so an AMD host gets a consistent MTRRdefType on every CPU.
+        let host_is_intel = {
+            let mut leaf0 = [0u8; 12];
+            for e in cpuid.as_slice() {
+                if e.function == 0 {
+                    leaf0[0..4].copy_from_slice(&e.ebx.to_le_bytes());
+                    leaf0[4..8].copy_from_slice(&e.edx.to_le_bytes());
+                    leaf0[8..12].copy_from_slice(&e.ecx.to_le_bytes());
+                    break;
+                }
+            }
+            &leaf0 == b"GenuineIntel"
+        };
+        tracing::info!(host_is_intel, "host CPU vendor detected");
         // = KVM_CLOCK: THE GUEST'S TIME ONLY ADVANCES IF IT CAN SEE IT ======================
         // MEASURED: without kvm-clock the boot STALLS at 'Coldplug All udev Devices' with kernel time
         // frozen - the guest falls back to `tsc-early`, which cannot be a stable clocksource on this
@@ -3340,45 +3360,31 @@ impl MicroVm {
             }
         }
         // = BOOT MSRs mirroring qemu's direct-boot (acpi=off) MSR set ========================
-        // MEASURED (ioctl dump of qemu with acpi=off, i.e. qemu drives the vCPU directly like us):
-        //   APICBASE=0xfee00900, IA32_BIOS_SIGN_ID(0x8b)=microcode sig, ARCH_CAPABILITIES(0x10a),
-        //   MISC_ENABLE(0x1a0)=fast-string, TSC_DEADLINE(0x6e0)=0 (cleared), PERF 0x345=0x2000,
-        //   and MTRRdefType(0x2ff)=0 (qemu does NOT enable MTRR in this path and still boots).
+        // Set each MSR INDIVIDUALLY (not in one batch): KVM_SET_MSRS stops at the first entry it
+        // rejects, so a batched array with a read-only/Intel-only MSR first (MTRRcap 0xFE,
+        // IA32_BIOS_SIGN_ID) would silently skip MTRRdefType 0x2ff on hosts that reject those — the
+        // exact cause of the FreeBSD "inconsistent MTRRdefType" AP bring-up failure on AMD. Intel-only
+        // MSRs are gated on `host_is_intel`.
         {
-            use kvm_bindings::{kvm_msr_entry, Msrs};
-            let e = |index: u32, data: u64| kvm_msr_entry {
-                index,
-                reserved: 0,
-                data,
+            let set_msr = |vcpu: &kvm_ioctls::VcpuFd, idx: u32, data: u64| {
+                use kvm_bindings::{kvm_msr_entry, Msrs};
+                if let Ok(mut m) = Msrs::new(1) {
+                    m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data };
+                    let _ = vcpu.set_msrs(&m);
+                }
             };
-            let entries = [
-                e(0xFE, 0x508), // MTRRcap: 8 variable ranges, fixed, WC
-                // IA32_TSC = 0. Cloud Hypervisor's boot_msr_entries includes `msr!(MSR_IA32_TSC)`
-                // (a zero-valued entry) — it writes 0 at boot. KVM arms the TSC-deadline timer
-                // relative to the guest TSC; a nonzero base read back and rewritten by a full-MSR
-                // round-trip can leave the idle vCPU's deadline mis-primed. Match CH: start at 0.
-                e(0x10, 0),                 // IA32_TSC = 0 (CH parity)
-                e(0x8b, 0xd00042100000000), // IA32_BIOS_SIGN_ID (microcode signature)
-                e(0x10a, 0xc02a0eb),        // IA32_ARCH_CAPABILITIES
-                e(0x1a0, 1),                // MISC_ENABLE: fast-string
-                e(0x2ff, (1 << 11) | 0x6),  // MTRRdefType: MTRR ENABLE (bit11) + write-back (0x6).
-                // Firecracker sets exactly this (create_boot_msr_entries).
-                // Setting 0 disables MTRR => guest RAM is UNCACHED (UC),
-                // which is pathologically slow / breaks timing. Match the
-                // reference and the AP's value (below) to avoid the
-                // "inconsistent MTRRdefType" SMP path too.
-                e(0x345, 0x2000), // PERF_CTL (qemu sets this)
-                e(0x6e0, 0),      // TSC_DEADLINE cleared (qemu clears it)
-            ];
-            if let Ok(mut msrs) = Msrs::new(entries.len()) {
-                for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(entries.iter()) {
-                    *slot = *ent;
-                }
-                match vcpu.set_msrs(&msrs) {
-                    Ok(n) => tracing::info!(written = n, "boot MSRs (qemu acpi=off parity)"),
-                    Err(er) => tracing::warn!("boot msrs: {er}"),
-                }
+            // MTRRdefType ENABLED + write-back on EVERY host (needed for consistent SMP MTRR).
+            set_msr(&vcpu, 0x2ff, (1 << 11) | 0x6);
+            set_msr(&vcpu, 0x1a0, 1); // MISC_ENABLE fast-string (portable boot hint)
+            set_msr(&vcpu, 0x10, 0);  // IA32_TSC = 0 (CH parity)
+            set_msr(&vcpu, 0x6e0, 0); // TSC_DEADLINE cleared
+            if host_is_intel {
+                set_msr(&vcpu, 0xFE, 0x508);              // MTRRcap (read-only, Intel)
+                set_msr(&vcpu, 0x8b, 0xd00042100000000);  // IA32_BIOS_SIGN_ID (Intel)
+                set_msr(&vcpu, 0x10a, 0xc02a0eb);         // IA32_ARCH_CAPABILITIES (Intel-only)
+                set_msr(&vcpu, 0x345, 0x2000);            // PERF_CTL (Intel)
             }
+            tracing::info!(host_is_intel, "boot MSRs applied (per-entry)");
         }
         // qemu additionally round-trips EVERY supported MSR (GET+SET of all ~135). Cloud Hypervisor
         // does NOT — it sets only boot_msr_entries. The full round-trip reads each MSR then writes it
@@ -3751,48 +3757,24 @@ impl MicroVm {
                     // settings ... corrected configuration" and then STALLED at ~0.2s — the corrected
                     // MTRR reprogram on SMP needs every CPU to agree. Setting the same MTRRdefType (and
                     // related boot MSRs) on the APs removes the inconsistency.
-                    if true {
-                        use kvm_bindings::{kvm_msr_entry, Msrs};
-                        let e = |index: u32, data: u64| kvm_msr_entry {
-                            index,
-                            reserved: 0,
-                            data,
-                        };
-                        let msr_entries = [
-                            e(0xFE, 0x508),            // MTRRcap: 8 variable ranges, fixed, WC
-                            e(0x2ff, (1 << 11) | 0x6), // MTRRdefType: E=1, default write-back
-                            e(0x10a, 0xc02a0eb),       // IA32_ARCH_CAPABILITIES
-                            e(0x1a0, 1),               // MISC_ENABLE: fast-string
-                            e(0x6e0, 0),               // TSC_DEADLINE cleared (matches BSP)
-                        ];
-                        if let Ok(mut msrs) = Msrs::new(msr_entries.len()) {
-                            for (slot, ent) in
-                                msrs.as_mut_slice().iter_mut().zip(msr_entries.iter())
-                            {
-                                *slot = *ent;
+                    {
+                        // Per-entry MSR set (never batched: KVM_SET_MSRS stops at the first rejected
+                        // entry, which would skip MTRRdefType 0x2ff on hosts that reject a read-only
+                        // or Intel-only MSR — the AMD "inconsistent MTRRdefType" AP-bringup failure).
+                        let set_msr = |vcpu: &kvm_ioctls::VcpuFd, idx: u32, data: u64| {
+                            use kvm_bindings::{kvm_msr_entry, Msrs};
+                            if let Ok(mut m) = Msrs::new(1) {
+                                m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data };
+                                let _ = vcpu.set_msrs(&m);
                             }
-                            let _ = ap_vcpu.set_msrs(&msrs);
-                        }
-                    } else {
-                        // AP_NO_MTRR: skip the two MTRR MSRs (harmful on the AP) but DO set MISC_ENABLE
-                        // fast-string to match the BSP; otherwise early_init_intel clears feature 0x70 on the
-                        // AP and it wedges in the serial WARN path.
-                        use kvm_bindings::{kvm_msr_entry, Msrs};
-                        let e = |index: u32, data: u64| kvm_msr_entry {
-                            index,
-                            reserved: 0,
-                            data,
                         };
-                        let ap_fix = [
-                            e(0x10a, 0xc02a0eb), // IA32_ARCH_CAPABILITIES (matches BSP)
-                            e(0x1a0, 1),         // MISC_ENABLE: fast-string ON
-                            e(0x6e0, 0),
-                        ];
-                        if let Ok(mut msrs) = Msrs::new(ap_fix.len()) {
-                            for (slot, ent) in msrs.as_mut_slice().iter_mut().zip(ap_fix.iter()) {
-                                *slot = *ent;
-                            }
-                            let _ = ap_vcpu.set_msrs(&msrs);
+                        // MTRRdefType MUST match the BSP on every CPU (else "inconsistent MTRRdefType").
+                        set_msr(&ap_vcpu, 0x2ff, (1 << 11) | 0x6);
+                        set_msr(&ap_vcpu, 0x1a0, 1); // MISC_ENABLE fast-string
+                        set_msr(&ap_vcpu, 0x6e0, 0); // TSC_DEADLINE cleared
+                        if host_is_intel {
+                            set_msr(&ap_vcpu, 0xFE, 0x508);       // MTRRcap (Intel)
+                            set_msr(&ap_vcpu, 0x10a, 0xc02a0eb);  // IA32_ARCH_CAPABILITIES (Intel-only)
                         }
                     }
                     // Do NOT pre-enable the AP's LAPIC here: a matching qemu/KVM AP starts in
