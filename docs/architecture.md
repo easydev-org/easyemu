@@ -1354,3 +1354,29 @@ used）。它把 avg 降到 38µs，但端到端带宽不变（~5 GiB/s）——
 **下一步方向**（未做，需更大改动）：让完成注入不经 vCPU 退出——worker 回填 used ring 后，用
 **KVM_IRQFD**（而非 signal_msi + 唤醒链）直接触发 guest 中断；或让 vCPU 在 `drive_irq_lines` 里
 **主动轮询 avail ring 并提交**（即使 guest 没 notify），把请求间空档压掉。
+
+### 8. 下一步重构的地基已验证（ioeventfd / irqfd 在 split 下可用）
+
+第 7 节定位到瓶颈是「每个 I/O 之间 vCPU 退出→唤醒→回填→注入」的 ~140µs 空档。要消除它，CH 的做法是
+**guest 的 kick 和 device 的完成都不经过 vCPU 线程**：
+- **KVM_IOEVENTFD**：把 blk 的 QUEUE_NOTIFY MMIO 地址（0xfeb00050）注册成 ioeventfd，guest 的 kick
+  由内核直接投递到 userspace eventfd，**不产生 vCPU MMIO exit**。
+- **KVM_IRQFD**：worker 完成 I/O 后写 irqfd，内核直接把中断送进 LAPIC，guest 被唤醒，**vCPU 不用退出
+  到用户态**。
+
+**已实测验证（本机 split-irqchip）**：
+- `vm.register_ioevent(efd, Mmio(0xfeb00050), NoDatamatch)` 注册成功；用 NoDatamatch 时 guest 的 kick
+  被内核吸收（guest 在首个磁盘 I/O 处停住 → 证明拦截生效；datamatch=0xFFFFFFFF 时不拦截、guest 正常
+  启动 → 证明只对匹配写生效）。
+- `EASYEMU_BLK_IRQFD` 实验：blk 完成用 irqfd 注入（而非 signal_msi），guest 正常跑到 login + fio 完成
+  （6123 MiB/s），证明 **split 模式下 irqfd 能投递**。
+
+**完整 pipeline（下一步，需较大重构且已定位清楚）**：
+1. VM 启动时注册 blk NOTIFY 的 ioeventfd + blk GSI 的 irqfd。
+2. 一个 **blk worker 线程**独占队列（descriptor/avail/used 游标）、disk、io_uring：
+   - 阻塞在 ioeventfd 上；被 kick 唤醒后 `collect_avail` → 批量 `io_uring` 提交 →
+     `submit_and_wait` 批量等 → **自己 `add_used` 回填 + 写 irqfd**。
+3. vCPU 线程只负责 MMIO 配置（QueueNum/Ready/地址）转交给 worker；**完成路径零 vCPU 退出**。
+
+注：当前 HEAD 保留已验证可靠的 O_DIRECT 版（~6 GiB/s）；上述 worker 是追平 CH(~15) 的完整方案，
+机制已验证，剩下是队列所有权从 vCPU 线程迁移到 worker 的工程实现。
