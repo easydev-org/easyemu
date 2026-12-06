@@ -1916,10 +1916,18 @@ impl MicroVm {
                     initrd_loc = Some((addr, size));
                 }
             }
+            // qemu multiboot parity (hw/i386/multiboot.c): the multiboot cmdline is
+            // "<kernel_filename> <kernel_cmdline>" — the kernel path becomes argv[0], and the user
+            // cmdline tokens follow. Unikraft's ukboot/uk_argnparse treats argv[0] as the program
+            // name and passes argv[1..] to the app; without the kernel-name prefix a single-token
+            // cmdline like "/main.wasm" would land in argv[0] and the WAMR iwasm app sees argc==0
+            // (prints usage). Prepending the kernel path restores qemu behavior.
+            let user_cmdline = config.cmdline.as_deref().unwrap_or("");
+            let mb_cmdline = format!("{} {}", kernel, user_cmdline);
             let entry = multiboot::load(
                 &mem,
                 all,
-                config.cmdline.as_deref().unwrap_or(""),
+                &mb_cmdline,
                 mem_size,
                 initrd_loc,
             )
