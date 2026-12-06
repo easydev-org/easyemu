@@ -1329,6 +1329,13 @@ impl Devices {
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
     fn drive_irq_lines(&mut self, ctx: &DevCtx) {
+        // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
+        // used entries, and submit any requests the guest queued while we were in KVM_RUN. This is what
+        // lets queue depth form; doing it before KVM_RUN means a completed read raises its IRQ and
+        // wakes the guest on the very next entry. Cheap and non-blocking when nothing is pending.
+        if let Some(b) = self.blk.as_mut() {
+            b.poll(&ctx.memory);
+        }
         // Advance the userspace i8254 PIT by the wall-clock elapsed since the last call, so its
         // counters actually decrement and IRQ0 fires. NetBSD's `delay()` polls the PIT counter; if
         // the counter never decreases (because we never advanced it), delay() spins forever writing
@@ -4048,22 +4055,47 @@ impl MicroVm {
                     unsafe {
                         libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, efd, &mut ev);
                     }
+                    // Register the virtio-blk io_uring COMPLETION eventfd too: a finished read/write
+                    // wakes this thread so it kicks the vCPU out of KVM_RUN and `poll()` posts the used
+                    // entry + IRQ. Without this an I/O-bound guest parked in HLT would wait for its
+                    // timer tick instead of waking the instant its I/O completed.
+                    let blk_fd = {
+                        let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
+                        d.blk.as_mut().and_then(|b| {
+                            b.init_async();
+                            b.wake_fd()
+                        })
+                    };
+                    if let Some(bfd) = blk_fd {
+                        let mut bev = libc::epoll_event {
+                            events: libc::EPOLLIN as u32,
+                            u64: bfd as u64,
+                        };
+                        // SAFETY: registering the blk completion eventfd on the same epoll fd.
+                        unsafe {
+                            libc::epoll_ctl(ep, libc::EPOLL_CTL_ADD, bfd, &mut bev);
+                        }
+                    }
                     std::thread::spawn(move || {
-                        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 4];
+                        let mut events = [libc::epoll_event { events: 0, u64: 0 }; 8];
                         loop {
                             // Block indefinitely until a producer notifies; no CPU while idle.
-                            // SAFETY: `events` is a 4-element array on the stack; epoll_wait writes at
+                            // SAFETY: `events` is an 8-element array on the stack; epoll_wait writes at
                             // most that many events and blocks for -1 ms (forever).
-                            let n = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), 4, -1) };
+                            let n = unsafe { libc::epoll_wait(ep, events.as_mut_ptr(), 8, -1) };
                             if n <= 0 {
                                 continue;
                             }
-                            // Drain the eventfd counter.
-                            let mut buf = [0u8; 8];
-                            // SAFETY: `buf` is 8 bytes and `efd` is a valid eventfd; reading the counter
-                            // is the eventfd protocol. The result is intentionally ignored (we only wake).
-                            unsafe {
-                                libc::read(efd, buf.as_mut_ptr() as *mut _, 8);
+                            // Drain EVERY fd that fired (wake eventfd and/or blk completion eventfd).
+                            // Eventfds are level-triggered on epoll, so a retained counter keeps firing:
+                            // read each one back to zero.
+                            for evf in events.iter().take(n as usize) {
+                                let fd = evf.u64 as libc::c_int;
+                                let mut buf = [0u8; 8];
+                                // SAFETY: `buf` is 8 bytes and `fd` is a registered eventfd.
+                                unsafe {
+                                    libc::read(fd, buf.as_mut_ptr() as *mut _, 8);
+                                }
                             }
                             let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
                             if t != 0 {

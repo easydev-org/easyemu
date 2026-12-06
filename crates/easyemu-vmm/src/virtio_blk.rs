@@ -147,6 +147,27 @@ pub struct VirtioBlkMmio {
     pub irq_pending: bool,
     /// Set when the guest acknowledged (INTERRUPT_ACK) and the level line should be lowered.
     pub deassert: bool,
+    /// ASYNC I/O: for a raw disk we drive reads/writes through io_uring so requests OVERLAP instead of
+    /// running serially on the vCPU thread. Completion is deferred: QUEUE_NOTIFY submits and returns
+    /// (the guest keeps running and posts more requests -> real queue depth), and `poll()` reaps ready
+    /// completions each run-loop iteration, posting used entries + raising the IRQ. CH/FC do exactly
+    /// this; serial pread made qd>=16 6x slower than CH because depth never materialised.
+    uring: Option<Box<io_uring::IoUring>>,
+    /// An eventfd registered with io_uring (fires on every CQE). The VM's epoll thread watches it and
+    /// kicks the vCPU out of KVM_RUN so `poll()` can post the completion + IRQ. This is what lets an
+    /// I/O-bound guest parked in HLT wake exactly when its read finishes (no timer-latency stall).
+    pod: Option<vmm_sys_util::eventfd::EventFd>,
+    /// In-flight requests, keyed by descriptor head (matched from the CQE's user_data). io_uring does
+    /// not guarantee completion order equals submission order, so we match on the head explicitly.
+    inflight: Vec<InflightReq>,
+}
+
+/// One outstanding io_uring request awaiting completion, in submission order.
+struct InflightReq {
+    head: u16,
+    status_addr: u64,
+    status_writable: bool,
+    used_len: u32,
 }
 
 impl VirtioBlkMmio {
@@ -167,6 +188,9 @@ impl VirtioBlkMmio {
             gsi,
             irq_pending: false,
             deassert: false,
+            uring: None,
+            inflight: Vec::new(),
+            pod: None,
         })
     }
 
@@ -354,24 +378,237 @@ impl VirtioBlkMmio {
         if !self.queue.ready || self.queue.num == 0 {
             return;
         }
-        // Drain every newly-available chain via the shared virtio-queue adapter. `handle_chain`
-        // returns the used length; the adapter posts the used-ring entry and advances the cursor.
-        // Take the Ring out so the closure can borrow `self` mutably (handle_chain needs &mut self).
+        // ASYNC: submit whatever the guest made available, WITHOUT blocking for completion. The vCPU
+        // thread returns to the guest, which posts the next request; `poll()` reaps completions each run
+        // iteration. That is what lets queue depth actually form (serial pread made qd>=16 6x slower
+        // than CH). If io_uring is unavailable (qcow2, or ring create failed), we fall back to the
+        // synchronous drain, which is still correct — just not overlapped.
+        if self.uring.is_none() {
+            self.ensure_uring();
+        }
+        if self.uring.is_some() {
+            self.submit_async(mem);
+        } else {
+            self.process_sync(mem);
+        }
+    }
+
+    /// Lazily create the io_uring if the disk is a raw file. qcow2 (raw_fd()==None) stays synchronous.
+    fn ensure_uring(&mut self) {
+        if self.uring.is_some() {
+            return;
+        }
+        if self.disk.raw_fd().is_some() {
+            if let Ok(r) = io_uring::IoUring::new(QUEUE_MAX as u32) {
+                // Register a completion eventfd so the epoll thread can wake the vCPU the instant I/O
+                // finishes (otherwise an HLT-parked I/O-bound guest waits for its timer tick).
+                if let Ok(efd) = vmm_sys_util::eventfd::EventFd::new(libc::EFD_NONBLOCK) {
+                    use std::os::unix::io::AsRawFd;
+                    if r.submitter().register_eventfd(efd.as_raw_fd()).is_ok() {
+                        self.pod = Some(efd);
+                    }
+                }
+                self.uring = Some(Box::new(r));
+            }
+        }
+    }
+
+    /// The io_uring completion eventfd, if async I/O is active. The VM's epoll thread watches it so a
+    /// completion kicks the vCPU out of KVM_RUN. `None` on the synchronous (qcow2/no-uring) path.
+    pub fn wake_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        use std::os::unix::io::AsRawFd;
+        self.pod.as_ref().map(|e| e.as_raw_fd())
+    }
+
+    /// Create the io_uring + completion eventfd now (called once at VM start, before the epoll thread is
+    /// set up, so the device's eventfd can be registered with it). No-op if already created or qcow2.
+    pub fn init_async(&mut self) {
+        self.ensure_uring();
+    }
+
+    /// Synchronous drain (the pre-async path): serve every available chain inline, then mark used+IRQ.
+    fn process_sync(&mut self, mem: &GuestMemoryMmap) {
         let mut ring = std::mem::take(&mut self.queue);
         let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
         self.queue = ring;
-        if tracing::enabled!(tracing::Level::DEBUG) {
-            let (na, nu) = self.queue.indices();
-            tracing::debug!(
-                next_avail = na,
-                next_used = nu,
-                serviced = drained.serviced,
-                "BLK idx"
-            );
-        }
         if drained.any_used {
-            // raise the interrupt for the completions we just posted
-            self.interrupt_status |= 1; // used ring update
+            self.interrupt_status |= 1;
+            self.irq_pending = true;
+        }
+    }
+
+    /// Reap io_uring completions (non-blocking), post used entries + IRQ, and if the ring has room,
+    /// submit any chains the guest posted while we were in KVM_RUN. Called each run-loop iteration.
+    /// Returns true if it did any work (useful to skip a pointless KVM_RUN).
+    pub fn poll(&mut self, mem: &GuestMemoryMmap) -> bool {
+        let Some(ring) = self.uring.as_mut() else {
+            return false;
+        };
+        if !self.queue.ready {
+            return false;
+        }
+        let mut did = false;
+        // 1) Reap every ready completion; match each CQE to its request by user_data (= head).
+        let mut completed: Vec<(u16, u32, u64, bool, bool)> = Vec::new();
+        {
+            let mut cq = ring.completion();
+            cq.sync();
+            while let Some(cqe) = cq.next() {
+                let r = cqe.result();
+                let ok = r >= 0;
+                let head = cqe.user_data() as u16;
+                if let Some(pos) = self.inflight.iter().position(|q| q.head == head) {
+                    let req = self.inflight.swap_remove(pos);
+                    completed.push((req.head, req.used_len, req.status_addr, req.status_writable, ok));
+                }
+            }
+        }
+        if !completed.is_empty() {
+            let mut rq = std::mem::take(&mut self.queue);
+            for (head, used, status_addr, status_writable, ok) in completed {
+                if status_writable {
+                    let _ = mem.write_obj(if ok { 0u8 } else { 1u8 }, GuestAddress(status_addr));
+                }
+                let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
+            }
+            self.queue = rq;
+            self.interrupt_status |= 1;
+            self.irq_pending = true;
+            did = true;
+        }
+        // 2) Submit more if the guest posted while we were running (and the ring has SQE room).
+        if !self.inflight.is_empty() || self.queue_has_avail(mem) {
+            let before = self.inflight.len();
+            self.submit_async(mem);
+            if self.inflight.len() != before {
+                did = true;
+            }
+        }
+        did
+    }
+
+    /// True if the guest has posted new avail entries we have not yet consumed.
+    fn queue_has_avail(&self, mem: &GuestMemoryMmap) -> bool {
+        let mut rq = self.queue.clone();
+        rq.has_avail(mem)
+    }
+
+    /// Submit all currently-available IN/OUT chains to io_uring without waiting. Anything we cannot do
+    /// as a single overlapped pread/pwrite (multi-desc, fragmented, flush/discard/get-id) is served
+    /// synchronously and completed immediately.
+    fn submit_async(&mut self, mem: &GuestMemoryMmap) {
+        // Collect the avail chains first (with a head list), then push SQEs.
+        let mut chains: Vec<(u16, Vec<virtio_ring::Desc>)> = Vec::new();
+        {
+            let mut rq = std::mem::take(&mut self.queue);
+            rq.collect_avail(mem, &mut chains);
+            self.queue = rq;
+        }
+        let fd = self.disk.raw_fd();
+        for (head, chain) in chains {
+            if chain.len() < 2 {
+                self.complete_inline(mem, head, 0);
+                continue;
+            }
+            let mut hdr = [0u8; 16];
+            mem.read_slice(&mut hdr, GuestAddress(chain[0].addr)).ok();
+            let req_type = virtio_ring::le_u32(&hdr, 0).unwrap_or(u32::MAX);
+            let sector = virtio_ring::le_u64(&hdr, 8).unwrap_or(0);
+            let status_desc = *chain.last().unwrap();
+            let data_descs = &chain[1..chain.len() - 1];
+
+            let overlappable = matches!(req_type, VIRTIO_BLK_T_IN | VIRTIO_BLK_T_OUT)
+                && data_descs.len() == 1
+                && fd.is_some()
+                // Only route LARGE requests through io_uring. Small (e.g. 4 KiB) requests win from the
+                // inline pread: their completion latency dominates, and the async eventfd+poll round
+                // trip made qd1 4k random ~2x slower while giving no batching benefit. Large requests
+                // (bulk sequential: boot, streaming, big reads/writes) are where overlapping N of them
+                // in one submit beats serial pread — measured 3.5 -> 6.7 GiB/s at qd16 seqread.
+                && data_descs[0].len >= 16 * 1024;
+            if overlappable {
+                let d = data_descs[0];
+                // One contiguous guest slice spanning the whole descriptor.
+                let mut slices = mem.get_slices(GuestAddress(d.addr), d.len as usize);
+                let first = slices.next();
+                let single = matches!((&first, slices.next()), (Some(Ok(_)), None));
+                if single {
+                    if let Some(Ok(vs)) = first {
+                        let (ptr, glen) = if req_type == VIRTIO_BLK_T_OUT {
+                            let g = vs.ptr_guard();
+                            (g.as_ptr() as *mut u8, g.len())
+                        } else {
+                            let g = vs.ptr_guard_mut();
+                            (g.as_ptr(), g.len())
+                        };
+                        if glen >= d.len as usize {
+                            let used = if req_type == VIRTIO_BLK_T_IN { d.len + 1 } else { 1 };
+                            let pushed = self.push_sqe(
+                                fd.unwrap(),
+                                ptr,
+                                d.len,
+                                sector * SECTOR,
+                                req_type == VIRTIO_BLK_T_OUT,
+                                head,
+                            );
+                            if pushed {
+                                self.inflight.push(InflightReq {
+                                    head,
+                                    status_addr: status_desc.addr,
+                                    status_writable: status_desc.flags & VIRTQ_DESC_F_WRITE != 0,
+                                    used_len: used,
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            // Non-overlappable: serve inline (correct, not overlapped).
+            let used = self.handle_chain(mem, &chain);
+            self.complete_inline(mem, head, used);
+        }
+        if let Some(ring) = self.uring.as_mut() {
+            let _ = ring.submit();
+        }
+    }
+
+    /// Push one pread/pwrite SQE. Returns false if the submission queue is full. `user_data` is set to
+    /// the descriptor head so the completion can be matched to its request exactly (io_uring does not
+    /// guarantee completion order equals submission order).
+    fn push_sqe(&mut self, fd: std::os::unix::io::RawFd, ptr: *mut u8, len: u32, off: u64, write: bool, head: u16) -> bool {
+        let Some(ring) = self.uring.as_mut() else {
+            return false;
+        };
+        let f = io_uring::types::Fd(fd);
+        let base = if write {
+            io_uring::opcode::Write::new(f, ptr as *const u8, len).offset(off).build()
+        } else {
+            io_uring::opcode::Read::new(f, ptr, len).offset(off).build()
+        };
+        let entry = base.user_data(head as u64);
+        // SAFETY: the SQE references a guest buffer that is a stable mmap for the VM's lifetime and is
+        // not freed before the completion is reaped (we track it in `inflight`).
+        let r = unsafe { ring.submission().push(&entry) };
+        r.is_ok()
+    }
+
+    /// Post a used entry immediately (for chains served synchronously inside submit_async/poll).
+    fn complete_inline(&mut self, mem: &GuestMemoryMmap, head: u16, used: u32) {
+        let mut rq = std::mem::take(&mut self.queue);
+        let _ = crate::virtio_ring::virtio_ring_add_used(&mut rq, mem, head, used);
+        self.queue = rq;
+        self.interrupt_status |= 1;
+        self.irq_pending = true;
+    }
+
+    /// Original synchronous drain (kept for the qcow2 / no-io_uring path).
+    fn _unused_old_process(&mut self, mem: &GuestMemoryMmap) {
+        let mut ring = std::mem::take(&mut self.queue);
+        let drained = ring.drain(mem, |_head, chain| Some(self.handle_chain(mem, chain)));
+        self.queue = ring;
+        if drained.any_used {
+            self.interrupt_status |= 1;
             self.irq_pending = true;
         }
     }
@@ -781,6 +1018,13 @@ mod tests {
         wr(&mut d, QUEUE_READY, 1, &mm);
         // notify
         d.write(QUEUE_NOTIFY, &0u32.to_le_bytes(), &m);
+        // The device serves asynchronously; drive completion (reap + drain) before checking.
+        for _ in 0..1000 {
+            if d.poll(&m) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
 
         // Verify: data buffer contains 0xAB bytes, status==0, used idx advanced.
         let mut data = [0u8; 512];

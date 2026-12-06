@@ -22,6 +22,7 @@ vmm-sys-util = { workspace = true }
 vm-superio = { workspace = true }
 zerocopy = { workspace = true }
 prost = { workspace = true }
+io-uring = { version = "0.7.17", default-features = false }
 
 [build-dependencies]
 prost-build = { workspace = true }

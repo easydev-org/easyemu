@@ -215,6 +215,37 @@ impl Ring {
         Drained { serviced, any_used }
     }
 
+    /// True if the guest has posted avail entries not yet consumed by the device.
+    pub fn has_avail(&mut self, mem: &GuestMemoryMmap) -> bool {
+        self.sync();
+        if let Ok(mut it) = self.q.iter(mem) {
+            it.next().is_some()
+        } else {
+            false
+        }
+    }
+
+    /// Collect every currently-available chain into `out` (head + descriptors), advancing the queue's
+    /// avail cursor — but WITHOUT posting used entries. Used for asynchronous I/O: the device takes the
+    /// batch, submits it, and posts used entries later as completions arrive.
+    pub fn collect_avail(&mut self, mem: &GuestMemoryMmap, out: &mut Vec<(u16, Vec<Desc>)>) {
+        self.sync();
+        if let Ok(iter) = self.q.iter(mem) {
+            for chain in iter {
+                let head = chain.head_index();
+                let descs: Vec<Desc> = chain
+                    .map(|d| Desc { addr: d.addr().0, len: d.len(), flags: d.flags(), next: d.next() })
+                    .collect();
+                out.push((head, descs));
+            }
+        }
+    }
+
+    /// Post one used-ring entry (for an asynchronously completed request) and advance the used cursor.
+    pub fn post_used(&mut self, mem: &GuestMemoryMmap, head: u16, len: u32) -> bool {
+        self.q.add_used(mem, head, len).is_ok()
+    }
+
     /// Collect a single chain starting at `head` (expanding indirect tables), or empty.
     pub fn collect_chain(&mut self, mem: &GuestMemoryMmap, head: u16) -> Vec<Desc> {
         self.sync();
@@ -258,6 +289,12 @@ impl Desc {
 pub struct Drained {
     pub serviced: u32,
     pub any_used: bool,
+}
+
+/// Post a used-ring entry on a `Ring` (thin wrapper so `virtio_blk` can complete async I/O without
+/// reaching into the ring's inner queue). Returns whether the entry was recorded.
+pub fn virtio_ring_add_used(ring: &mut Ring, mem: &GuestMemoryMmap, head: u16, len: u32) -> bool {
+    ring.post_used(mem, head, len)
 }
 
 /// Read up to `d.len` bytes from a device-readable buffer `d` into a fresh `Vec`.

@@ -30,6 +30,13 @@ pub trait Disk: Send {
     fn discard(&mut self, _offset: u64, _len: u64) -> std::io::Result<()> {
         Ok(())
     }
+    /// The backing file descriptor for a raw image, so the device can drive it with io_uring for
+    /// asynchronous (overlapped) I/O. `None` for formats that translate offsets (qcow2) — those keep
+    /// the synchronous path. This is the hook that lets a raw disk reach Cloud-Hypervisor-class
+    /// throughput at queue depth > 1 by overlapping reads instead of serialising them.
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
     /// ZERO-COPY read straight into a guest-memory slice (its host pointer), avoiding the
     /// bounce-buffer + copy that `read_at` needs. The default copies through a temporary buffer so
     /// backends that cannot do direct I/O (qcow2: needs cluster map translation) stay correct; a
@@ -78,6 +85,9 @@ impl Disk for RawDisk {
     }
     fn sync(&mut self) -> std::io::Result<()> {
         self.file.sync_data()
+    }
+    fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
+        Some(self.file.as_raw_fd())
     }
     fn discard(&mut self, offset: u64, len: u64) -> std::io::Result<()> {
         // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE; failure is ignored by the caller (advisory).
