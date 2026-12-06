@@ -1260,3 +1260,24 @@ Linux bzImage (split 默认)          ->   LOGIN
 ```
 `translate_launch_honours_machine_acpi_off` 单测锁定以上三点（acpi=false、mptable=true、smp=true、
 irqchip=Split）。
+
+### 4.6 最终修复（#7/#10）：`smp` 在 config 层按 `vcpus>1` 推断
+
+CI 的真正入口是 `easyvm-microvm/.github/easyemu_launch.py`：它**自己渲染 TOML** 再
+`easyemu serve --config`，根本不走 `translate_launch`。它对 `-smp 2` 只写 `vcpus = 2`，既不写
+`smp` 也不写 `irqchip`（`irqchip` 默认已是 `Split`，没问题；`smp` 默认 false 才是真凶）。
+
+所以在 **config 层**（`easyemu-config` 的 `MachineConfig::from_toml`）修：`vcpus > 1` 时自动
+`smp = true`。这样**所有**入口（daemon `launch`、`serve --config`、直接 `run`）都正确，不依赖调用方
+是否走 `translate_launch`。`smp` 标志最初只是 pre-split-irqchip 时代 AP 卡死时的逃生阀；在默认
+split-irqchip 下 AP 可以正常起来，无需再手动关。
+
+**最终 CI 实测（真实 ubuntu-24.04 runner，dispatch `guest-easyemu.yml`）**：
+```
+freebsd  run 47613122886 -> success   agent status=0 'root\nFreeBSD 15.1-RELEASE amd64'
+                                      serial: cpu0 <legacy CPU>, cpu1 <legacy CPU>, login:
+netbsd   run 47613125802 -> success   agent status=0 'root\nNetBSD 11.1 amd64'
+                                      serial: cpu1 at mainbus0 apid 1, login:
+```
+FreeBSD/NetBSD 均带真实 TAP（virtio-net on virtio-mmio）且真正起了 2 个 CPU。Linux `-smp 2` split
+本地仍 LOGIN。`vcpus_gt_1_infers_smp` 单测锁定 config 层行为。
