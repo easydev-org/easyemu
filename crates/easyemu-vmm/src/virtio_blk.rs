@@ -476,13 +476,11 @@ impl VirtioBlkMmio {
             self.irq_pending = true;
             did = true;
         }
-        // 2) Submit more if the guest posted while we were running (and the ring has SQE room).
-        if !self.inflight.is_empty() || self.queue_has_avail(mem) {
-            let before = self.inflight.len();
+        // 2) Submit newly-available chains ONLY (do NOT resubmit merely because requests are still in
+        // flight — that looped 2M times with an empty SQ and achieved nothing while burning the vCPU).
+        if self.queue_has_avail(mem) {
             self.submit_async(mem);
-            if self.inflight.len() != before {
-                did = true;
-            }
+            did = true;
         }
         did
     }
@@ -568,9 +566,7 @@ impl VirtioBlkMmio {
             let used = self.handle_chain(mem, &chain);
             self.complete_inline(mem, head, used);
         }
-        if let Some(ring) = self.uring.as_mut() {
-            let _ = ring.submit();
-        }
+        self.flush();
     }
 
     /// Push one pread/pwrite SQE. Returns false if the submission queue is full. `user_data` is set to
@@ -591,6 +587,13 @@ impl VirtioBlkMmio {
         // not freed before the completion is reaped (we track it in `inflight`).
         let r = unsafe { ring.submission().push(&entry) };
         r.is_ok()
+    }
+
+    /// Submit all queued SQEs to the kernel.
+    fn flush(&mut self) {
+        if let Some(ring) = self.uring.as_mut() {
+            let _ = ring.submit();
+        }
     }
 
     /// Post a used entry immediately (for chains served synchronously inside submit_async/poll).
