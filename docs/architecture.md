@@ -1188,3 +1188,23 @@ run loop 里被调用 —— 于是计数器永不变化，NetBSD `delay()` 永�
 5 netbsd:   PASS-LOGIN   (NetBSD/amd64 (easyvm-netbsd) (tty00) → login:)
 ```
 147 单元测试通过、clippy 干净。
+
+## WAMR 更正：真正执行 wasm（`WAMR-COMPLEX-OK 127`），非仅打印 usage
+
+之前 `PASS-iwasm` 判据过宽（只匹配到 iwasm 的 usage banner，实际并未执行 wasm）。实测发现：
+- initrd `./main.wasm` 是合法 299B wasm 模块（magic `00 61 73 6d`）。
+- `cmdline="/main.wasm"` 或 `"main.wasm"` → iwasm 把参数当选项，只打印 `Usage:`。
+- **`cmdline="-- /main.wasm"`** → iwasm 正确加载并执行 → 串口输出 **`WAMR-COMPLEX-OK 127`**（2/2 可复现）。
+  即 Unikraft/iwasm 需要 `--` 分隔符把 wasm 文件与选项分开。
+
+结论：WAMR（Unikraft + iwasm）在 split 模式下**真正执行了 wasm 程序**并输出 `WAMR-COMPLEX-OK 127`。
+（`[libukpm] PM driver failed -5 -> busy loop` 为 Unikraft 无害回退，不影响执行。）
+
+**最终 5 guest split 实测判据**：
+```
+1 linux:          PASS-LOGIN
+2 wasm3:          PASS-WASM3-OK
+3 unikraft/wamr:  PASS-WAMR-COMPLEX-OK   (真正执行 wasm)
+4 freebsd:        PASS-LOGIN
+5 netbsd:         PASS-LOGIN
+```
