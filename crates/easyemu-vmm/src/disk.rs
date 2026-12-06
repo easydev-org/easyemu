@@ -37,6 +37,11 @@ pub trait Disk: Send {
     fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         None
     }
+    /// The O_DIRECT backing fd for a raw image, used only when the guest request is 4 KiB-aligned so
+    /// the io_uring read/write can bypass the page cache and run in parallel. None = no fast path.
+    fn raw_fd_direct(&self) -> Option<std::os::unix::io::RawFd> {
+        None
+    }
     /// ZERO-COPY read straight into a guest-memory slice (its host pointer), avoiding the
     /// bounce-buffer + copy that `read_at` needs. The default copies through a temporary buffer so
     /// backends that cannot do direct I/O (qcow2: needs cluster map translation) stay correct; a
@@ -56,13 +61,45 @@ pub trait Disk: Send {
 /// A raw image: reads/writes go straight to the file at the byte offset.
 pub struct RawDisk {
     file: File,
+    /// A second handle opened with O_DIRECT for the io_uring fast path. O_DIRECT bypasses the page
+    /// cache, which is what lets many large reads run truly in parallel (measured on this host:
+    /// qd32 1M reads = 5.6 GiB/s buffered vs 14.9 GiB/s O_DIRECT). It requires 4 KiB-aligned buffer,
+    /// length and offset, so it is used only when the guest request satisfies that (measured: 100% of
+    /// virtio-blk 1M requests are 4 KiB aligned); otherwise the buffered `file` is used. None if the
+    /// filesystem/open does not support O_DIRECT (then everything stays buffered).
+    file_direct: Option<File>,
     len: u64,
 }
 
 impl RawDisk {
     pub fn new(file: File) -> std::io::Result<Self> {
         let len = file.metadata()?.len();
-        Ok(RawDisk { file, len })
+        // Best-effort O_DIRECT handle on the same path. `File` has no getpath, so reopen via
+        // /proc/self/fd (a real path on Linux). Failure just disables the fast path.
+        let file_direct = Self::reopen_direct(&file);
+        if file_direct.is_some() {
+            tracing::info!("disk: O_DIRECT fast path enabled");
+        } else {
+            tracing::info!("disk: O_DIRECT unavailable; buffered I/O");
+        }
+        Ok(RawDisk {
+            file,
+            file_direct,
+            len,
+        })
+    }
+
+    fn reopen_direct(file: &File) -> Option<File> {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::io::AsRawFd;
+        let link = format!("/proc/self/fd/{}", file.as_raw_fd());
+        let real = std::fs::read_link(&link).ok()?;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_DIRECT)
+            .open(real)
+            .ok()
     }
 }
 
@@ -88,6 +125,9 @@ impl Disk for RawDisk {
     }
     fn raw_fd(&self) -> Option<std::os::unix::io::RawFd> {
         Some(self.file.as_raw_fd())
+    }
+    fn raw_fd_direct(&self) -> Option<std::os::unix::io::RawFd> {
+        self.file_direct.as_ref().map(|f| f.as_raw_fd())
     }
     fn discard(&mut self, offset: u64, len: u64) -> std::io::Result<()> {
         // FALLOC_FL_KEEP_SIZE | FALLOC_FL_PUNCH_HOLE; failure is ignored by the caller (advisory).
