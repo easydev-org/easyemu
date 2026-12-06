@@ -349,12 +349,7 @@ fn translate_launch(req: &serde_json::Value) -> Result<MachineConfig, String> {
     toml.push_str(&format!("memory_mib = {}\n", mem.unwrap_or(1024)));
     let vcpus = vcpus.unwrap_or(1);
     toml.push_str(&format!("vcpus = {vcpus}\n"));
-    // vcpus>1 MEANS the guest asked for SMP (e.g. qemu `-smp 2`). easyemu gates AP bring-up behind
-    // `smp`, which defaults to false; leaving it unset here made the daemon run only the BSP while
-    // the MP table advertised 2 CPUs — FreeBSD then panics "AP #1 (PHY# 1) failed!" (the CI failure).
-    if vcpus > 1 {
-        toml.push_str("smp = true\n");
-    }
+    // `smp` is inferred from vcpus>1 in MachineConfig::from_toml, so it need not be emitted here.
     let work_dir = s("work_dir").unwrap_or_else(|| "/tmp/easyemu-daemon".into());
     toml.push_str(&format!("work_dir = {}\n", json_str(&work_dir)));
     // Expose the serial console at <work_dir>/console.log (like easyvm) unless the caller overrides it.

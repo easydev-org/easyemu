@@ -129,7 +129,8 @@ pub struct MachineConfig {
     /// Interrupt-controller model. `kernel` (default) or `split`.
     #[serde(default)]
     pub irqchip: Irqchip,
-    /// Bring up secondary vCPUs (APIC INIT/SIPI). Default false = 1 active CPU even if vcpus>1.
+    /// Bring up secondary vCPUs (APIC INIT/SIPI). Effective default is true when `vcpus > 1`
+    /// (inferred in `from_toml`), matching qemu's `-smp N`.
     #[serde(default)]
     pub smp: bool,
     /// Expose a PCIe host bridge (ECAM/MCFG) — needed by the q35/UEFI devices and virtio-pci.
@@ -262,7 +263,15 @@ impl MachineConfig {
     }
 
     pub fn from_toml(text: &str) -> anyhow::Result<Self> {
-        let cfg: MachineConfig = toml::from_str(text)?;
+        let mut cfg: MachineConfig = toml::from_str(text)?;
+        // vcpus>1 MEANS the caller wants SMP (qemu `-smp N`). The `smp` gate exists only as an escape
+        // hatch for the pre-split-irqchip AP stall; with the default split-irqchip it is safe (and
+        // required) to actually bring the APs up — otherwise the MP table/MADT advertise N CPUs while
+        // only the BSP runs, and FreeBSD panics "AP #1 (PHY# 1) failed!". Infer it unless the TOML set
+        // it explicitly (toml deserialize gives false==absent, so only auto-enable; never auto-disable).
+        if cfg.vcpus > 1 {
+            cfg.smp = true;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -271,6 +280,27 @@ impl MachineConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vcpus_gt_1_infers_smp() {
+        // qemu `-smp 2` -> a TOML with vcpus=2 and no smp field must bring up the APs, otherwise the
+        // MP table advertises 2 CPUs while only the BSP runs (FreeBSD "AP #1 failed!").
+        let toml = r#"
+machine = "microvm"
+memory_mib = 1024
+vcpus = 2
+kernel = "/k"
+work_dir = "/tmp"
+serial_log = "/tmp/c.log"
+"#;
+        let cfg = MachineConfig::from_toml(toml).unwrap();
+        assert!(cfg.smp, "vcpus>1 must infer smp");
+        assert_eq!(cfg.irqchip, Irqchip::Split, "microvm default irqchip is split");
+
+        let toml1 = toml.replace("vcpus = 2", "vcpus = 1");
+        let cfg1 = MachineConfig::from_toml(&toml1).unwrap();
+        assert!(!cfg1.smp, "single vCPU must not force smp");
+    }
 
     #[test]
     fn microvm_needs_kernel_and_rejects_firmware() {
