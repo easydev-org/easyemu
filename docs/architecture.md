@@ -1432,3 +1432,26 @@ blk-mq 认为队列仍未空出。
 **结论**：机制全部可行（split 下 ioeventfd/irqfd/signal_msi 都能用），只差「worker 独占队列」这最后一
 环的队列语义对齐。已回退，未合并；HEAD 仍是可靠 O_DIRECT 版（~6 GiB/s）。下次从「让 worker 复用
 `virtio_ring::Ring` 而非另建 Queue，或严格对齐 used flags/event-idx」入手即可。
+
+### 12. 决定性对比：guest 侧并发相同（qd32），差距全在 VMM 每 I/O 处理速度
+
+用**完全相同**的 Debian 镜像 + fio 脚本（`--direct=1 --ioengine=libaio --rw=read --bs=1M --iodepth=32`，单 vCPU），
+分别跑 cloud-hypervisor 和 easyemu，读 guest 内 fio 打印的 `IO depths`：
+
+| | easyemu (mmio) | easyemu (pci) | cloud-hypervisor |
+|---|---|---|---|
+| READ bw | ~4.9–5.7 GiB/s | 5.66 GiB/s | **19.3 GiB/s** |
+| IOPS | ~4900–5659 | 5659 | **19800** |
+| **IO depths** | **32=100%** | **32=100%** | **32=100%** |
+
+**关键结论**：guest 的块层并发**我们和 CH 都是 qd32=100%**（不是"guest 只发 1 个"）。所以之前"guest depth-1"的
+判断对**块层**是错的——guest 确实有 32 个 in-flight。差距是**每个 I/O 的 VMM 处理速度**：我们 5659 IOPS
+= 177µs/请求，CH 19800 = 50µs/请求。host 直测 O_DIRECT qd32 = 14.9 GiB/s(14900 IOPS, 67µs)。
+
+所以：**传输层（mmio vs pci）几乎无差别（5.0 vs 5.7）**；差距是 VMM 每请求 ~110µs 的固定开销
+（vCPU exit + 队列处理 + 完成注入），CH 只有 ~50µs（ioeventfd 收 kick、完成直接注入，vCPU 不 per-I/O 退出）。
+
+worker 版虽把 I/O 移到独立线程（能 boot 到 login），但实测更慢（3.9 vs 4.9），因为它**每条 kick 只拿到 1 个
+请求就 `submit_and_wait` 1 个**——串行退化。要兑现 worker 的收益，必须让它**在 submit 前攒一批**（例如收到第
+一个 kick 后再等极短/非阻塞多收几轮 avail，或 io_uring 用 `IORING_SETUP_SQPOLL` + 持续灌），而不是来一个等一个。
+这是明确的下一步，但需要仔细处理攒批时延与 guest 饥饿的平衡。
