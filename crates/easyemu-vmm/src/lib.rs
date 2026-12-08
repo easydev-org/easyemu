@@ -4277,6 +4277,9 @@ impl MicroVm {
                                     libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1);
                                 }
                             }
+                            if std::env::var_os("EASYEMU_TICK_KICKONLY").is_some() {
+                                continue; // only wake the vCPU; do not inject a synthetic timer MSI
+                            }
                             let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
                             if vec < 0x20 {
                                 continue;
