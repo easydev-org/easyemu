@@ -1159,8 +1159,7 @@ impl Devices {
                     return ExitAction::Continue;
                 }
                 // = IOAPIC0 (split-irqchip) userspace model at 0xfec00000 ================
-                if ctx.split_irqchip && self.ioapic0.owns_addr(addr) {
-                    self.ioapic0.write(addr, data);
+                if ctx.split_irqchip && self.ioapic0.owns_addr(addr) {                    self.ioapic0.write(addr, data);
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         let v = data
                             .iter()
@@ -1328,20 +1327,23 @@ impl Devices {
         let now = std::time::Instant::now();
         let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
         self.split_last_tick = now;
-        if ns == 0 || !self.pit_pic.advance(ns) {
+        if ns == 0 {
             return;
         }
-        if ctx.split_irqchip {
-            // Split mode: deliver a PIC-routed IRQ0 (FreeBSD programs the 8259) as an MSI to the BSP
-            // LAPIC (address 0xFEE00000, data = vector). This is the only consumer of pending_vector().
-            if let Some(vec) = self.pit_pic.pending_vector() {
-                let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+        let ticks = self.pit_pic.advance(ns);
+        for _ in 0..ticks {
+            if ctx.split_irqchip {
+                // Split mode: deliver a PIC-routed IRQ0 as an MSI to the BSP LAPIC. This is the only
+                // consumer of pending_vector().
+                if let Some(vec) = self.pit_pic.pending_vector() {
+                    let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+                }
             }
-        }
-        // Also offer it on the IOAPIC0 RTE2 route for guests that route the timer there.
-        if self.ioapic0.msi_for_gsi(2, true).is_some() {
-            self.inject_irq(2, true, ctx);
-            self.inject_irq(2, false, ctx);
+            // Also offer it on the IOAPIC0 RTE2 route for guests that route the timer there.
+            if self.ioapic0.msi_for_gsi(2, true).is_some() {
+                self.inject_irq(2, true, ctx);
+                self.inject_irq(2, false, ctx);
+            }
         }
     }
 

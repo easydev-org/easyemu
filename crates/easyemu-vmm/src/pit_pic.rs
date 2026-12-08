@@ -147,7 +147,7 @@ impl PitPic {
 
     /// Advance by `ns` nanoseconds. Returns true if IRQ0 (the timer line) is asserted this step so the
     /// run loop can inject it. We model only channel 0's OUT; channels 1/2 are stored but unused.
-    pub fn advance(&mut self, ns: u64) -> bool {
+    pub fn advance(&mut self, ns: u64) -> u32 {
         // Convert elapsed ns to PIT input cycles, carrying the sub-cycle remainder so a series of
         // tiny deltas (a busy-poll DELAY loop) still advances the counter instead of truncating to 0.
         let total_ns = self.rem_ns + ns;
@@ -156,57 +156,50 @@ impl PitPic {
         let used_ns = cycles.saturating_mul(1_000_000_000) / PIT_HZ;
         self.acc += cycles;
         self.rem_ns = total_ns - used_ns;
-        let mut irq0 = false;
+        // Fire IRQ0 once per elapsed period on channel 0 (rate/square). A large `ns` (e.g. the run
+        // loop did not iterate for hundreds of ms while the guest ran) must produce MANY ticks, not
+        // one -- otherwise the guest's i8254-based clock falls behind wall time (lost ticks -> glacial,
+        // timing-dependent boot). We fire at most a sane cap per call to avoid a storm.
+        let mut irq0: u32 = 0;
         for ch in 0..3 {
             let c = &mut self.chan[ch];
-            let period = if c.reload == 0 {
-                65536
-            } else {
-                c.reload as u64
-            };
+            let period = if c.reload == 0 { 65536u64 } else { c.reload as u64 };
             if (c.mode == PitMode::Rate || c.mode == PitMode::Square) && c.count == 0 {
                 c.count = period;
             }
-            if c.count != 0 {
-                let step = self.acc.min(c.count);
-                c.count -= step;
-                if c.count == 0 {
-                    match c.mode {
-                        PitMode::Rate => {
-                            c.count = period;
-                            if ch == 0 {
-                                irq0 = true;
-                            }
-                        }
-                        PitMode::Square => {
-                            c.count = period;
-                            if ch == 0 {
-                                irq0 = true;
-                            }
-                        }
-                        PitMode::OneShot => {
-                            if ch == 0 && !c.fired {
-                                c.fired = true;
-                                irq0 = true;
-                            }
-                        }
-                        PitMode::Count => {
-                            if ch == 0 && !c.fired {
-                                c.fired = true;
-                                irq0 = true;
-                            }
+            if c.count == 0 {
+                continue;
+            }
+            let mut remaining = self.acc;
+            if remaining >= c.count {
+                let rem = remaining - c.count;
+                match c.mode {
+                    PitMode::Rate | PitMode::Square => {
+                        let n = 1 + rem / period;
+                        remaining = rem % period;
+                        c.count = period - remaining;
+                        if ch == 0 {
+                            irq0 = n.min(64) as u32;
                         }
                     }
+                    PitMode::OneShot | PitMode::Count => {
+                        if ch == 0 && !c.fired {
+                            c.fired = true;
+                            irq0 = 1;
+                        }
+                        c.count = 0;
+                        remaining = 0;
+                    }
                 }
+            } else {
+                c.count -= remaining;
+                remaining = 0;
             }
+            let _ = remaining;
         }
-        // Consume the accumulated cycles actually used. If channels differ we approximate by resetting
-        // the accumulator each step (advance is called at ~1ms granularity, well below any divisor).
         self.acc = 0;
-        if irq0 {
+        if irq0 > 0 {
             self.ch0_out = true;
-            // Fan out IRQ0 to the PIC (and, in a fuller model, the IOAPIC pin 2). The run loop reads
-            // pending_vector() to inject it.
             self.set_line(0, true);
         }
         irq0
