@@ -2678,6 +2678,38 @@ impl MicroVm {
         let serial_rx = Arc::new(std::sync::Mutex::new(
             std::collections::VecDeque::<u8>::new(),
         ));
+        // COM1 RX for the pc/UEFI machine: tail serial_in (a fifo/socket path) into the RX queue the
+        // COM1 IoIn handler drains, so a person or test can type into the UEFI Shell / guest console.
+        if let Some(path) = config.serial_in.as_ref() {
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .open(path)
+            {
+                let q = serial_rx.clone();
+                std::thread::spawn(move || {
+                    use std::io::Read;
+                    let mut buf = [0u8; 256];
+                    loop {
+                        match f.read(&mut buf) {
+                            Ok(0) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                            Ok(n) => {
+                                let mut g = q.lock().unwrap_or_else(|e| e.into_inner());
+                                for &b in &buf[..n] {
+                                    g.push_back(b);
+                                }
+                                drop(g);
+                                notify_wake();
+                            }
+                            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+                        }
+                    }
+                });
+            } else if let Some(p) = config.serial_in.as_ref() {
+                tracing::warn!("could not open serial_in {p}");
+            }
+        }
 
         tracing::info!(
             mem_mib = config.memory_mib,
