@@ -2634,12 +2634,15 @@ impl MicroVm {
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
-        br.add(
-            0,
-            5,
-            0,
-            Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
-        );
+        // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
+        if std::env::var_os("EASYEMU_NO_NIC").is_none() {
+            br.add(
+                0,
+                5,
+                0,
+                Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
+            );
+        }
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
             let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
@@ -2893,12 +2896,15 @@ impl MicroVm {
         }
         // virtio-net NIC @dev5, matching the qemu q35 reference so the guest has a link and
         // systemd-networkd-wait-online does not block forever on a NIC-less machine.
-        br.add(
-            0,
-            5,
-            0,
-            Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
-        );
+        // EASYEMU_NO_NIC disables it (diagnostic: is the FreeBSD init-handoff stall the NIC?).
+        if std::env::var_os("EASYEMU_NO_NIC").is_none() {
+            br.add(
+                0,
+                5,
+                0,
+                Box::new(virtio_pci_net::VirtioPciNet::new(PCI_NET_GSI)),
+            );
+        }
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
             let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)

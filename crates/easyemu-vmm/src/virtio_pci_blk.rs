@@ -33,6 +33,7 @@ const VIRTIO_BLK_T_IN: u32 = 0;
 const VIRTIO_BLK_T_OUT: u32 = 1;
 const VIRTIO_BLK_T_FLUSH: u32 = 4;
 const VIRTIO_BLK_T_DISCARD: u32 = 11;
+const VIRTIO_BLK_T_GET_ID: u32 = 8;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -899,6 +900,18 @@ impl VirtioPciBlk {
                             )
                         };
                     }
+                }
+            }
+            VIRTIO_BLK_T_GET_ID => {
+                // Return a 20-byte device serial (virtio-blk spec: max 20 bytes, no NUL required).
+                // FreeBSD's vtblk calls this during attach; returning UNSUPP makes it log
+                // "error getting device identifier" and (in some paths) retry. Give it a stable id.
+                if let Some(d) = data_descs.first() {
+                    let id = b"easyemu-vblk0";
+                    let mut buf = vec![0u8; d.len as usize];
+                    let n = id.len().min(buf.len());
+                    buf[..n].copy_from_slice(&id[..n]);
+                    let _ = mem.write_slice(&buf, GuestAddress(d.addr));
                 }
             }
             _ => status = 2,

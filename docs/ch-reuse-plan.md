@@ -392,3 +392,20 @@ easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同�
 - 已排除：磁盘（pristine 盘同样停）、SMP（1 vCPU 同样停）、PIT/PIC（guest 掩 PIC 用 LAPIC）、看门狗唤醒（已有）。
 - **待验证**：guest 是否卡在 `init` 打开 `/dev/console` 或某个 early-rc 设备探测；COM1 的 IRQ4 在 split 下若走
   PIC（而非 IOAPIC0 RTE4）则 `inject_irq(4)` 返回 None、串口 TX 中断不投递——下一步给 GSI4 也加 PIC 路径并实测。
+
+**阶段 3 深挖（init 交接停顿的精确取证）**：
+- 实现 `VIRTIO_BLK_T_GET_ID`(type 8)：此前返回 UNSUPP，FreeBSD 记录 `error getting device identifier: 45`
+  （非致命，但补齐）。现已返回 "easyemu-vblk0"。
+- **关键对比（同一块“全新 convert”盘）**：
+  - qemu 打印 `Starting file system checks: /dev/vtbd0p2: FILE SYSTEM CLEAN; SKIPPING CHECKS` → 直接 login。
+  - easyemu **根本不打印** `Starting file system checks`，卡在 `Dual Console`/`lo0 up` 之后；同时
+    guest **持续大量写盘**（frozen `in`、增长 `out`），写的是 **UFS 目录项**（peek 出 `.`/`..`=0x2e/0x2e，
+    d_reclen=12/d_type=4/d_namlen=1），即 fsck/rc 在改写目录。
+- **逐字节核对**：我们的 superblock 读取前 512 字节与磁盘**完全一致**（magic 0x19540119 正确、fs_fsmnt="/"），
+  排除“读数据损坏”。差异仅在时间戳/校验区（guest 自己写的）。
+- 用 `EASYEMU_NO_NIC` 去掉网卡后停顿点从 `vtnet0` 变为 `lo0`——只是改了最后打印的接口，**根因非网卡**。
+- 用 `EASYEMU_RIP`（SIGUSR1 采样 RIP）取不到样本：BSP 线程不在可中断的 KVM_RUN 驻留点（在跑），AP 才是忙的。
+
+**结论/下一步**：guest 在内核/userland 里**静默运行并改写目录**但串口无 userland 输出——需要 (a) 抓 VGA 文本
+framebuffer 或 (b) 用 FreeBSD kgdb 连上取 RIP/符号，判断到底是 `init/rc` 死循环还是静默 panic 后 dumping core。
+这两条都是独立的大工作量。已实现并提交的 modern virtio-blk + GET_ID 是稳定收益（Linux 完全启动、FreeBSD 走 modern）。
