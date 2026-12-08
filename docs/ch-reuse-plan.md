@@ -283,3 +283,31 @@ guest 的严重可观测性 bug。
 
 注：目前 pc+UEFI 上 FreeBSD 已能“经 OVMF 交棒后由内核自己枚举 PCI”并使用 virtio-blk(MSI-X)——即内核侧完全可用；
 卡点是 **OVMF 固件自身**要不要枚举（用于从 virtio-blk 直接引导，以及 Shell 里可见）。
+
+### 阶段 2 续：两组真 bug 修复 + OVMF 绑定最后一环的精确定位
+
+**修复（已提交 5ee1d0f）**：
+1. virtio-pci-blk 改 **transitional**（0x1001 + rev0 + subsystem 2 + legacy 0.9.5 寄存器窗口 @BAR0 0x00 +
+   modern caps @0x1000+）。Linux 回归通过（仍用 modern caps 挂 /dev/vda）。
+2. **OVMF 延迟循环端口 0x0 的读**原来被 `tracing::enabled!(DEBUG)` 门控（debug 才返回递增计数器），
+   INFO 下行为不同 → 改为无条件。
+3. （本系列早先）删除了 `IoIn`/`IoOut` 的 `if tracing::enabled!(DEBUG)` 短路分支——它们会在开 debug 时吞掉
+   **所有**端口读写（PCI config 读全返回 0xFF），使“开日志调试”本身破坏 guest。
+
+**精确定位（运行时实测）**：用 Ubuntu OVMF（`/usr/share/OVMF/OVMF_CODE_4M.fd`，解压确认**含** VirtioBlkDxe +
+VirtioPciDeviceDxe）跑 pc+UEFI：
+- OVMF 经 **ECAM 完整枚举 dev2**：读到 id=`0x1001`、rev=`0x00`、subsystem=`0x0002`（三者都符合
+  VirtioPciDeviceDxe 0x1000..0x103F+rev0 与 VirtioBlkDxe subsystem==2 的条件）；
+- **分配了 BAR0=0x80000000、BAR1=0x8000c000，并写了 command(0x04) 使能设备**（13 次）；
+- 但 **BAR0 窗口访问次数 = 0**（legacy 窗口和 modern 窗口都没被碰）→ **VirtioPciDeviceDxe 的 Start() 从未执行**
+  → VirtioBlkDxe 没有设备可绑 → BDS 只有 "EFI Internal Shell"，`map` 无 FS。
+- 即“Supported 匹配条件均满足，但驱动仍未 Start”。这是 OVMF 驱动派发/绑定的最后一环。
+
+**旁证/待办**：我们自己用 edk2 源码 `build -p OvmfPkg/OvmfPkgX64.dsc -b RELEASE` 产出的 OVMF 在 easyemu 上
+**早期就 KVM_EXIT_INTERNAL_ERROR（suberror=3，invalid guest state）**，而 Ubuntu 的 OVMF 能跑——说明我们的
+VMM 对自编 OVMF 的早期 PEI 状态/指令支持有缺口（另一条线）。
+
+**下一步（定位“为何 Supported 满足却仍不 Start”）**：需要能看 OVMF 内部驱动派发的手段：
+- 用 UEFI Shell 的 `drivers`（列已加载驱动）、`devtree`/`dh`（看 dev2 有无 handle、有无 VirtioBlk 子 handle）、
+  `connect -r`（重新连接驱动）——可在 Shell 里手工确认 VirtioBlkDxe 是否加载、是否连到 dev2。
+- 或修好“自编 OVMF 早期 KVM_EXIT_INTERNAL_ERROR”，用自编 OVMF + 我们加的驱动日志。
