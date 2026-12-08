@@ -4463,6 +4463,20 @@ impl MicroVm {
                     }
                 }
             }
+            // Publish the guest's current LAPIC LVT-timer vector into BSP_TIMER_VEC so the host
+            // TIMER_TICK thread can re-inject it to wake a parked (HLT) idle vCPU. Needed because the
+            // in-kernel periodic/one-shot LAPIC timer is not waking FreeBSD's idle cpu0 here.
+            if std::env::var_os("EASYEMU_TIMER_TICK").is_some() {
+                if let Ok(l) = vcpu.get_lapic() {
+                    let lvt = u32::from_le_bytes([
+                        l.regs[0x320] as u8, l.regs[0x321] as u8, l.regs[0x322] as u8, l.regs[0x323] as u8,
+                    ]);
+                    let vec = (lvt & 0xff) as u8;
+                    if vec >= 0x20 {
+                        BSP_TIMER_VEC.store(vec, std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
             // LAPIC/TIMER SNAPSHOT (EASYEMU_LAPICLOG): dump the BSP LVT-timer / initial / current count
             // and TSC-deadline MSR every ~2000 iterations, to compare LAPIC timer programming between a
             // working boot (illumos) and a stalled one (FreeBSD: idle cpu0 waiting for a tick).

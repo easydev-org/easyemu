@@ -261,7 +261,13 @@ pub(crate) fn apply_cpu_model_n(
                 e.eax = 0;
                 e.ebx = 0;
                 e.ecx = 0;
-                e.edx = 0;
+                // EDX = APM features. bit 8 = Invariant TSC (TSC ticks at a constant rate across
+                // P/C-states). FreeBSD's lapic refuses the TSC-deadline timer unless the TSC is
+                // invariant; without it FreeBSD falls back to periodic/one-shot LAPIC, whose interrupt
+                // is not delivered to an idle (HLT) vCPU on this split-irqchip VMM -> boot stalls in
+                // cpu_idle/cpu_activeclock. Advertising InvariantTSC lets FreeBSD use the TSC-deadline
+                // path (the same one illumos uses and which works). This IS true on KVM (TSC is stable).
+                e.edx = 1 << 8;
             }
             0x8000_0008 => {
                 // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
