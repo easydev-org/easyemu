@@ -742,38 +742,6 @@ impl Devices {
                     warn_unmodeled_io("out", addr);
                 }
             }
-            VcpuExit::IoIn(addr, data) if tracing::enabled!(tracing::Level::DEBUG) => {
-                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                    tracing::info!(port = format!("{:#x}", addr), len = data.len(), "IO IN");
-                }
-                let v = match addr {
-                    0x3f8 => self
-                        .serial_rx
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .pop_front()
-                        .unwrap_or(0),
-                    0x3fd => {
-                        let dr = if self
-                            .serial_rx
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner())
-                            .is_empty()
-                        {
-                            0u8
-                        } else {
-                            1
-                        };
-                        0x60 | dr
-                    }
-                    0x3f8..=0x3ff => 0x60,
-                    _ => 0xff,
-                };
-                for b in data.iter_mut() {
-                    *b = v;
-                }
-            }
             VcpuExit::IoIn(addr, data) => {
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2605,16 +2573,9 @@ impl MicroVm {
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
-            br.add(
-                0,
-                4,
-                0,
-                Box::new(nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
-            );
-            // Also expose the boot disk as modern virtio-blk at dev2 so OVMF's VirtioBlkDxe can bind
-            // it (over MSI-X) and the guest can boot/mount from it (/dev/vda).
+            // Boot disk exposed ONLY as modern virtio-blk at dev2 (MSI-X). NVMe is not attached: it
+            // cannot obtain an MSI here and FreeBSD's NVMe driver page-faults without one; virtio-blk
+            // over MSI-X is the single, specification-clean storage path.
             let ifile = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
             br.add(
