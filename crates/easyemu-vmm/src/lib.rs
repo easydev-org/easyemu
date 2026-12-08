@@ -4340,6 +4340,22 @@ impl MicroVm {
         let profile = tracing::enabled!(tracing::Level::DEBUG);
         let mut cnt = [0u64; 8];
         let mut last_report = std::time::Instant::now();
+        // EASYEMU_NMI=<secs>: after `secs` uptime, deliver ONE diagnostic fault to the BSP so FreeBSD
+        // prints a SYMBOLIZED backtrace of the interrupted context. With EASYEMU_INJECT_UD we inject a
+        // #UD exception (FreeBSD's trap_fatal prints '#0..#N at symbol+off'); otherwise a plain NMI
+        // (which panic()s but with an empty trace). A parked HLT vCPU never reaches the loop body, so
+        // we also SIGUSR1-kick the BSP every 500ms to make KVM_RUN return EINTR.
+        if std::env::var_os("EASYEMU_NMI").is_some() {
+            std::thread::spawn(move || loop {
+                std::thread::sleep(std::time::Duration::from_millis(500));
+                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst) { break; }
+                let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+                if t != 0 {
+                    // SAFETY: t is the BSP's pthread_t; pthread_kill only signals it.
+                    unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+                }
+            });
+        }
         let mut mpstate = String::new();
         loop {
             // Drive the level-triggered virtio IRQ lines BEFORE entering the guest. Doing this at the
@@ -4391,6 +4407,26 @@ impl MicroVm {
                             rflags = format!("{:#x}", r.rflags),
                             "STATE"
                         );
+                    }
+                }
+            }
+            if let Some(secs) = std::env::var_os("EASYEMU_NMI") {
+                static SENT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                static T0: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+                let secs: u64 = secs.to_string_lossy().parse().unwrap_or(40);
+                let elapsed = T0.get_or_init(std::time::Instant::now).elapsed().as_secs();
+                if elapsed >= secs && !SENT.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                    if std::env::var_os("EASYEMU_INJECT_UD").is_some() {
+                        eprintln!("EASYINJECT #UD to BSP after {}s", elapsed);
+                        if let Ok(mut ev) = vcpu.get_vcpu_events() {
+                            ev.exception.injected = 1;
+                            ev.exception.nr = 6; // #UD
+                            ev.exception.has_error_code = 0;
+                            let _ = vcpu.set_vcpu_events(&ev);
+                        }
+                    } else {
+                        eprintln!("EASYNMI injecting NMI to BSP after {}s", elapsed);
+                        let _ = vcpu.nmi();
                     }
                 }
             }
