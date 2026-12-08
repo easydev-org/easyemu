@@ -223,3 +223,32 @@ MSI-X 全局黑名单。
    ISR/revision/class；或对比 Linux/FreeBSD 能 attach 而 OVMF 不能的差异）。这是 pc+UEFI 从 virtio-blk 启动的关键。
 2. 或给 NVMe 加 INTx 让 FreeBSD 回退（避免崩溃），保留 NVMe 引导 + virtio-blk 双盘。
 3. 之后再推进 virtio-gpu/net 统一到 MSI-X transport、以及 CH virtio-devices/block IO 后端替换。
+
+### 阶段 2：OVMF 绑定 virtio-blk 的定位（关键，EDK2 源码证据）
+
+在 `/root/edk2` 里查上游 OVMF 驱动源码，定位到 OVMF 绑定 virtio 的**真实条件**：
+
+- `OvmfPkg/VirtioPciDeviceDxe/VirtioPciDevice.c` 的 `VirtioPciDeviceBindingSupported()`：
+  ```c
+  if ((Pci.Hdr.VendorId == VIRTIO_VENDOR_ID) &&
+      (Pci.Hdr.DeviceId >= 0x1000) && (Pci.Hdr.DeviceId <= 0x103F) &&
+      (Pci.Hdr.RevisionID == 0x00))  // <-- 只接受 LEGACY 0.9.5 区间 + 修订 0
+  ```
+  → **modern-only 的 0x1042 不在 0x1000..0x103F**，`VirtioPciDeviceDxe` 直接不认。
+- `OvmfPkg/VirtioBlkDxe/VirtioBlk.c`：`if (VirtIo->SubSystemDeviceId != VIRTIO_SUBSYSTEM_BLOCK_DEVICE /*2*/) return UNSUPPORTED;`
+  → 还要求 **PCI Subsystem ID == 2**。
+- OVMF VirtioBlkDxe 用**轮询**（`virtqueue_poll`），不依赖中断 → 理论上 legacy 设备无需 INTx。
+
+**尝试**：把 virtio-blk 做成 **transitional**（device id 0x1001 + rev 0 + Subsystem ID 2 + 在 BAR0 0x00 加 legacy
+virtio-0.9.5 寄存器窗口，modern 窗口后移到 0x1000+）→ **OVMF 反而在早期 triple fault**（port 0x92 reset），
+且**从未访问 legacy 窗口**（`EASYVBLK` 日志 0 次）。说明问题发生在更早的 PCI 枚举/config 访问阶段，不是
+legacy 寄存器读写本身。该 WIP 已 `git stash`（"transitional legacy virtio + subsystem id"），HEAD 保持稳定
+（0x1042 modern + HostBridge PCIe RC，Linux/FreeBSD 的 virtblk 均可用）。
+
+**下一步（受控诊断，不要盲改）**：
+1. 需要一份 **带 DEBUG 的 OVMF**（`-D DEBUG_ON_SERIAL_PORT=TRUE` 或建 `OvmfPkg` DEBUG），把 OVMF 的
+   `VirtioPciDeviceDxe`/`PciBus` 日志打到串口，直接看它为什么跳过/崩在 dev2。
+2. 或用本仓库自带的 `CLOUDHV.fd`（edk2 CloudHv，含 QemuVideoDxe）配合 `--firmware` —— 但 CloudHv 平台
+   ACPI 假设不同；可考虑给 CloudHv 固件也加 VirtioBlkDxe 再测。
+3. 先确认 OVMF 是否枚举到 dev2（在 config 0x00 读处打印 bus/dev/func），再决定走 legacy(0x1001) 还是
+   modern 且让 Virtio10Dxe 绑定（modern 需 rev>=1 且 id 0x1040+）。
