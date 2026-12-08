@@ -311,3 +311,24 @@ VMM 对自编 OVMF 的早期 PEI 状态/指令支持有缺口（另一条线）�
 - 用 UEFI Shell 的 `drivers`（列已加载驱动）、`devtree`/`dh`（看 dev2 有无 handle、有无 VirtioBlk 子 handle）、
   `connect -r`（重新连接驱动）——可在 Shell 里手工确认 VirtioBlkDxe 是否加载、是否连到 dev2。
 - 或修好“自编 OVMF 早期 KVM_EXIT_INTERNAL_ERROR”，用自编 OVMF + 我们加的驱动日志。
+
+### 阶段 2：交互式串口完成（B）+ 用 UEFI Shell 黑盒定位到 VirtioBlkDxe 绑定
+
+**B 已交付**：给 create_pc（pc/UEFI）接上 `serial_in`（此前只 microvm 有），可把字节写入 fifo 打进 COM1，
+UEFI Shell 现在能接收并执行命令（已实测成功，提交 00becb6）。
+
+**UEFI Shell 黑盒诊断结果（OVMF pc 机器，serial_in=fifo 交互）**：
+- `drivers`：VirtioPciDeviceDxe(58, 状态 D=已驱动)、Virtio10、**VirtioBlkDxe(5A, 状态 ?=未启动)**、
+  VirtioNetDxe、VirtioGpuDxe 都已加载。
+- `dh -p FA920010-6785-4941-B6EC-498C579F160A`（= gVirtioDeviceProtocolGuid）→ **A1 = Pci(0x2,0x0) 挂载了
+  VirtioDevice 协议**，即 **VirtioPciDeviceDxe 成功 Start 了我们的 virtio-blk**。
+- `mm -io 0x0CFC`（选中 dev2 0x2C）读到 **`0x00021AF4`** → SubsystemID(0x2E:0x2F)=**0x0002**，正是
+  VirtioBlkDxe 要求的 `VIRTIO_SUBSYSTEM_BLOCK_DEVICE`。
+- 但 `connect A1` → “No drivers could be connected”；`dh -p BlockIo` → 无 BlockIo handle；`map -r` → Not Found。
+
+**精确剩余问题**：VirtioPciDevice 已绑、SubsystemID=2 正确、VirtioDevice 协议存在，但 **VirtioBlkDxe 没有连接到
+该 VirtioDevice**（没有 BlockIo 子句柄，挂不出 FS）。这不是设备标识问题，而是 VirtioBlkDxe 与
+VirtioPciDevice 之间的绑定/独占打开（BY_DRIVER）或 Start 阶段的问题，需 OVMF 内部调试进一步确认。
+
+**下一步**：用自编 OVMF（含驱动、可加日志）——但自编 OVMF 目前早期 KVM_EXIT_INTERNAL_ERROR(suberror=3,
+invalid guest state)，需先让 easyemu 能跑自编 OVMF；或在 VirtioBlkDxe/VirtioPciDevice 里加打印重编 OVMF。
