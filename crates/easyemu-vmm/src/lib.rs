@@ -4395,17 +4395,9 @@ impl MicroVm {
                 }
             }
             if std::env::var_os("EASYEMU_RIP").is_some() {
-                static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 5 == 0 {
-                    if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
-                        let ring = sr.cs.selector & 3;
-                        let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip).unwrap_or_default();
-                        eprintln!(
-                            "EASYRIP n={} rip={:#x} cs={:#x} ring={} rsp={:#x} if={} cr3={:#x} stack=[{}]",
-                            n, r.rip, sr.cs.selector, ring, r.rsp,
-                            r.rflags & 0x200 != 0, sr.cr3, stack
-                        );
+                if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
+                    if r.rip >= 0xffffffff80000000 {
+                        eprintln!("EASYRIP rip={:#x}", r.rip);
                     }
                 }
             }
