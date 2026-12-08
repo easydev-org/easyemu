@@ -332,3 +332,52 @@ VirtioPciDevice 之间的绑定/独占打开（BY_DRIVER）或 Start 阶段的�
 
 **下一步**：用自编 OVMF（含驱动、可加日志）——但自编 OVMF 目前早期 KVM_EXIT_INTERNAL_ERROR(suberror=3,
 invalid guest state)，需先让 easyemu 能跑自编 OVMF；或在 VirtioBlkDxe/VirtioPciDevice 里加打印重编 OVMF。
+
+### 阶段 3：virtio-blk 改为纯 modern（device 0x1042/rev1/subsystem 0x1042）——重大突破
+
+**根因链条（层层剥开，均有实测）**：
+
+1. **OVMF 的 legacy virtio 走 I/O 端口**：`OvmfPkg/VirtioPciDeviceDxe` 通过 `PciIo->Io`（I/O 空间）读写
+   legacy 0.9.5 寄存器。我们把 legacy 窗口放在 memory BAR 是错的。→ 重构为 BAR0=I/O BAR(legacy)、
+   BAR1=modern memory、BAR2=MSI-X；`pci.rs` 加 `find_io()`，`lib.rs` 的 IoIn/IoOut 路由到 I/O BAR。
+   此后 OVMF 能用 legacy virtio 引导 FreeBSD 到用户态，但 legacy 路径会**破坏 guest 内存**（大 I/O 后内核
+   panic，fault 地址像 ASCII "sh\0pon\0" 被当指针）。
+
+2. **seg_max 读取 bug**：`legacy_read` 设备配置窗口写 `img[0x14+k]` 读 `img[offset+k]`，索引不一致，使
+   `seg_max` 恒为 0 → FreeBSD 报 `fewer than minimum number of segments`。修正为 `img[offset+k]`。
+
+3. **legacy MSI-X 向量寄存器**：实现端口 0x14(config-vector)/0x16(queue-vector)，MSI-X 使能时设备配置偏移
+   移到 0x18（`VIRTIO_PCI_CONFIG_OFF`）。修好 FreeBSD 的 `exhausted all interrupt allocation attempts`。
+
+4. **PIO 写后未投递 MSI**：I/O BAR 队列 notify 完成后未调用 `drain_pci_msi()`，补上。
+
+5. **决定性转向“纯 modern”**（对齐 Cloud Hypervisor）：把 virtio-blk 改为 **device id 0x1042，revision 1，
+   subsystem id 0x1042**，BAR0=modern 窗口(memory)、BAR1=MSI-X，删除整条 legacy I/O 路径。关键点：
+   - OVMF `Virtio10Dxe` 要求 `DeviceId∈[0x1040,0x107F] && RevisionID>=1 && **SubsystemID>=0x40**`
+     （`Virtio10.c`）——旧的 subsystem=2 会被拒；Cloud Hypervisor 用 `subsystem_id = device_id`。
+   - FreeBSD 的 modern virtio_pci 驱动也会绑定（获得 `VirtIO PCI (modern) Block adapter`）。
+
+**另一处 modern 关键修复**：OVMF `Virtio10Dxe` **读** `queue_size` 学到最大值后**只写 queue_enable，不写回
+queue_size**。我们的 `process()` 因 `queue.num==0` 早退 → OVMF 首次读盘永远不完成、卡死 early boot。
+修复：`queue_enable` 置位时若 `queue.num==0` 则默认 `QUEUE_MAX`。
+
+**验证结果**：
+- **Linux（直连内核 arch）完全正常**：`virtio_blk virtio0 [vda] 137GB`，ext4 挂载 `/dev/vda`，systemd 262 起来。
+- **FreeBSD 15.1 现在走 `VirtIO PCI (modern) Block adapter`**（此前是 legacy），能挂 root、
+  进多用户（`lo0`/`vtnet0` up，加载内核模块），不再内核 panic。
+- 150 个单元测试全过（含改造后的 MSI-X/容量链测试）。
+
+**剩余问题：FreeBSD 停在 init/rc 交接的“串口没有 userland 输出”**。
+实测：guest 仍在做大量磁盘读（加载 `/etc/rc.d` 模块，`atkbdc` 探测 0x60/0x64 等），即**内核已进用户态且在跑
+rc**；但内核消息（`lo0/vtnet0 up`）之后 **userland 输出不再出现在串口**。对比 qemu：同一块盘 qemu 打印
+`Setting hostuuid → fsck → Mounting local filesystems → Starting Network → login:`。
+差异点在**控制台路由**：easyemu 暴露了 legacy ISA VGA（FreeBSD 挂 `vtvga0`/`vga0 PNP0900`），`/dev/console`
+用户态输出走 VGA（我们看不到），而 qemu 走串口。已排除：磁盘（换 pristine 盘一样）、SMP（1 vCPU 一样）、
+PIT/PIC（guest 掩掉 PIC 用 LAPIC timer）、定时器唤醒（已有 SIGUSR1 看门狗）。
+
+**下一步**：改 FreeBSD 控制台到纯串口（loader `console=comconsole` / `boot.config` 或 `hint.uart`），或让
+easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同时验证 guest 是否其实已达 login（可读 VGA
+文本 framebuffer 取证）。
+
+**顺带**：split-irqchip 下新增独立 host PIT tick 线程 + PIC 向量经 MSI 投递到 BSP LAPIC（i8254 作为时钟源
+的 guest 在完全 HLT 时不再饿死）。Linux 回归通过。

@@ -562,6 +562,16 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
+                // = Device I/O BAR (legacy virtio-0.9.5, OVMF reads/writes via PciIo->Io) =====
+                if let Some((si, bar, off)) = self.pci.as_ref().and_then(|br| br.find_io(addr)) {
+                    if let Some(pb) = self.pci.as_mut() {
+                        pb.slots[si].dev_obj.mmio_write(bar, off, data, &ctx.memory);
+                    }
+                    // A legacy queue-notify can complete a request and raise the queue's MSI-X
+                    // vector; inject it now, exactly as the MMIO BAR path does.
+                    self.drain_pci_msi(ctx);
+                    return ExitAction::Continue;
+                }
                 if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
                     tracing::info!(port = format!("{:#x}", addr), val = ?data, "PM OUT");
                 }
@@ -743,6 +753,13 @@ impl Devices {
                     if n % 400000 == 0 {
                         tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
                     }
+                }
+                // = Device I/O BAR read (legacy virtio-0.9.5 via PciIo->Io) =============
+                if let Some((si, bar, off)) = self.pci.as_ref().and_then(|br| br.find_io(addr)) {
+                    if let Some(pb) = self.pci.as_mut() {
+                        pb.slots[si].dev_obj.mmio_read(bar, off, data);
+                    }
+                    return ExitAction::Continue;
                 }
                 // = ACPI PM block (0x600-0x60f) debug =================================
                 if tracing::enabled!(tracing::Level::DEBUG) && (0x600..=0x60f).contains(&addr) {
@@ -1295,6 +1312,39 @@ impl Devices {
     /// Apply pending assert/deassert actions for every interrupt-capable device to the KVM irq lines.
     /// Called both at the top of the run loop (so an ack/deassert from the previous exit is applied
     /// before KVM_RUN) and at the bottom (so newly raised interrupts are asserted promptly).
+    /// Advance the userspace i8254 PIT by the wall-clock elapsed since the last call and, if IRQ0
+    /// fired, deliver it as the guest's timer interrupt (GSI2 via IOAPIC0 under split). This is called
+    /// from BOTH the vCPU run loop (on every exit) AND a dedicated host tick thread: the run-loop call
+    /// alone starves a guest that fully HLTs on the i8254 (FreeBSD's attimer0), because with no vCPU
+    /// exit the PIT would never advance and IRQ0 would never fire, leaving the halted vCPU asleep
+    /// forever. Linux masks this with the in-kernel LAPIC TSC-deadline timer; FreeBSD's i8254 does not.
+    /// Advance the userspace i8254 PIT by the wall-clock elapsed since the last call and, if IRQ0
+    /// fired, deliver it as the guest's timer interrupt. Called from BOTH the vCPU run loop (on every
+    /// exit) AND a dedicated host tick thread (split-irqchip): the run-loop call alone starves a guest
+    /// that fully HLTs on the i8254 (FreeBSD's attimer0), because with no vCPU exit the PIT would never
+    /// advance and IRQ0 would never fire. Linux masks this with the in-kernel LAPIC TSC-deadline timer;
+    /// a PIC-routed i8254 has no such backstop.
+    pub fn advance_pit(&mut self, ctx: &DevCtx) {
+        let now = std::time::Instant::now();
+        let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
+        self.split_last_tick = now;
+        if ns == 0 || !self.pit_pic.advance(ns) {
+            return;
+        }
+        if ctx.split_irqchip {
+            // Split mode: deliver a PIC-routed IRQ0 (FreeBSD programs the 8259) as an MSI to the BSP
+            // LAPIC (address 0xFEE00000, data = vector). This is the only consumer of pending_vector().
+            if let Some(vec) = self.pit_pic.pending_vector() {
+                let _ = signal_msi_raw(&ctx.vm, 0xFEE0_0000u64, vec as u32);
+            }
+        }
+        // Also offer it on the IOAPIC0 RTE2 route for guests that route the timer there.
+        if self.ioapic0.msi_for_gsi(2, true).is_some() {
+            self.inject_irq(2, true, ctx);
+            self.inject_irq(2, false, ctx);
+        }
+    }
+
     fn drive_irq_lines(&mut self, ctx: &DevCtx) {
         // ASYNC virtio-blk: reap any io_uring completions that finished since the last loop, post their
         // used entries, and submit any requests the guest queued while we were in KVM_RUN. This is what
@@ -1309,17 +1359,7 @@ impl Devices {
         // to the PIT control port (0x43) — the observed NetBSD freeze. Linux/FreeBSD use TSC/LAPIC
         // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
         // model is the only source of IRQ0.
-        {
-            let now = std::time::Instant::now();
-            let ns = now.duration_since(self.split_last_tick).as_nanos() as u64;
-            self.split_last_tick = now;
-            if ns > 0 && self.pit_pic.advance(ns) {
-                // IRQ0 fired: deliver via the guest's timer GSI. Under split the guest routes IRQ0
-                // to GSI2 (IOAPIC0 RTE2); inject one edge (assert+deassert) so it doesn't storm.
-                self.inject_irq(2, true, ctx);
-                self.inject_irq(2, false, ctx);
-            }
-        }
+        self.advance_pit(ctx);
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {
@@ -3642,6 +3682,32 @@ impl MicroVm {
                 }
             }
         }
+        // = HOST PIT TICK THREAD (split-irqchip only) ==================================
+        // Under split there is no in-kernel PIT, so our userspace i8254 must be advanced from THIS
+        // thread on wall-clock time. The run loop also advances it on every vCPU exit, but a guest
+        // that fully idles (HLT) waiting for IRQ0 produces no exits, so without an independent ticker
+        // the PIT never fires and the halted vCPU sleeps forever. Linux avoids this via the in-kernel
+        // LAPIC TSC-deadline timer; FreeBSD picks the i8254 (attimer0, quality 100) and stalls at the
+        // init/rc handoff without this thread. It only touches Devices under the shared mutex, so it
+        // is safe alongside the run loop and AP threads.
+        if self.split_irqchip {
+            let devs_tick = self.devices.clone();
+            let ctx_tick = self.ctx.clone();
+            std::thread::spawn(move || loop {
+                if SHUTDOWN.load(std::sync::atomic::Ordering::SeqCst)
+                    || VM_STOP.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    break;
+                }
+                {
+                    let mut d = devs_tick.lock().unwrap_or_else(|e| e.into_inner());
+                    d.advance_pit(&ctx_tick);
+                }
+                // ~1 ms cadence: the PIT itself decides when a programmed count elapses; sampling at
+                // 1 kHz keeps IRQ0 edge timing accurate to within a tick without busy-spinning.
+                std::thread::sleep(std::time::Duration::from_micros(800));
+            });
+        }
         if std::env::var_os("EASYEMU_BLK_WORKER").is_some() {
             let mut d = self.devices.lock().unwrap_or_else(|e| e.into_inner());
             let fds = d.blk.as_ref().and_then(|b| b.worker_fds());
@@ -4477,6 +4543,13 @@ impl MicroVm {
                                 .as_ref()
                                 .map(|s| format!("{:#x}", s.efer))
                                 .unwrap_or_default(),
+                            cs = sr.as_ref().map(|s| format!("sel={:#x} base={:#x} l={} db={} type={:#x}", s.cs.selector, s.cs.base, s.cs.l, s.cs.db, s.cs.type_)).unwrap_or_default(),
+                            ss = sr.as_ref().map(|s| format!("sel={:#x} base={:#x}", s.ss.selector, s.ss.base)).unwrap_or_default(),
+                            ds = sr.as_ref().map(|s| format!("sel={:#x}", s.ds.selector)).unwrap_or_default(),
+                            tr = sr.as_ref().map(|s| format!("sel={:#x} type={:#x}", s.tr.selector, s.tr.type_)).unwrap_or_default(),
+                            idt = sr.as_ref().map(|s| format!("base={:#x} lim={:#x}", s.idt.base, s.idt.limit)).unwrap_or_default(),
+                            gdt = sr.as_ref().map(|s| format!("base={:#x} lim={:#x}", s.gdt.base, s.gdt.limit)).unwrap_or_default(),
+                            cr2 = sr.as_ref().map(|s| format!("{:#x}", s.cr2)).unwrap_or_default(),
                             "KVM_EXIT_INTERNAL_ERROR"
                         );
                     }

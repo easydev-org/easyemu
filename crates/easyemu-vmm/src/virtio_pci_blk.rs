@@ -49,12 +49,15 @@ const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 //     0x12 Device Status (u8)      0x13 ISR (u8)
 //     0x14.. legacy device-specific config (struct virtio_blk_config)
 //   Modern windows (via caps): COMMON 0x1000, NOTIFY 0x2000, ISR 0x3000, DEVICE_CFG 0x4000.
-const LEGACY_OFF: u64 = 0x0000; // legacy register window start
-const COMMON_OFF: u64 = 0x1000; // struct virtio_pci_common_cfg
-const NOTIFY_OFF: u64 = 0x2000; // queue notify (u16 per queue)
-const ISR_OFF: u64 = 0x3000; // interrupt status (u8)
-const DEVICE_CFG_OFF: u64 = 0x4000; // virtio-blk config space
-const BAR0_SIZE: u64 = 0x8000;
+// BAR0 is a legacy virtio-0.9.5 I/O BAR (OVMF's VirtioPciDevice reaches it via PciIo->Io, i.e. port
+// I/O). qemu's transitional virtio does exactly this. BAR1 is a MEMORY BAR holding the modern windows;
+// BAR2 is a MEMORY BAR holding the MSI-X table+PBA.
+const MODERN_BAR: usize = 0; // memory (modern 1.x windows)
+const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg (within MODERN_BAR)
+const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
+const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
+const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-blk config space
+const MODERN_BAR_SIZE: u64 = 0x4000;
 
 // MSI-X lives in its OWN BAR (BAR index 1), NOT embedded in the config BAR. This matches qemu's
 // virtio-pci layout and Cloud Hypervisor's fix for FreeBSD, which reads the MSI-X capability's BIR
@@ -138,6 +141,10 @@ pub struct VirtioPciBlk {
     legacy_pfn: u32,
     /// Legacy ISR status byte.
     legacy_isr: u8,
+    /// Legacy MSI-X config-change vector (port 0x14 when MSI-X is enabled).
+    legacy_cfg_vector: u16,
+    /// Legacy MSI-X queue vector (port 0x16 when MSI-X is enabled).
+    legacy_queue_vector: u16,
 }
 
 impl VirtioPciBlk {
@@ -167,6 +174,8 @@ impl VirtioPciBlk {
             legacy_queue_select: 0,
             legacy_pfn: 0,
             legacy_isr: 0,
+            legacy_cfg_vector: 0xffff,
+            legacy_queue_vector: 0xffff,
         })
     }
 
@@ -206,20 +215,28 @@ impl PciDevice for VirtioPciBlk {
         0x1AF4
     } // Red Hat / virtio
     fn device_id(&self) -> u16 {
-        0x1001
-    } // virtio-blk TRANSITIONAL (0x1000 + type 2). Legacy range + revision 0 so OVMF's
-      // VirtioPciDeviceDxe (which only accepts 0x1000..0x103F + rev 0) binds it; modern guests
-      // (Linux/FreeBSD) also accept 0x1001 as transitional and use the modern capability windows.
+        0x1042
+    } // virtio-blk MODERN (0x1040 + type 2), revision 1 below. Cloud Hypervisor uses modern-only
+      // virtio-pci; OVMF's Virtio10Dxe (id 0x1040..0x107F, rev>=1) and FreeBSD's modern driver bind it.
+    fn revision(&self) -> u8 {
+        1 // modern-only virtio-pci (the virtio spec mandates revision 1 for modern devices)
+    }
     fn class(&self) -> (u8, u8, u8) {
         (0x01, 0x00, 0x00)
     } // mass storage, SCSI, prog-if 0
     fn subsystem_id(&self) -> u16 {
-        2 // VIRTIO_SUBSYSTEM_BLOCK_DEVICE (OVMF VirtioBlkDxe requires this to bind)
+        // For modern virtio-pci, Cloud Hypervisor sets the subsystem id to the device id (0x1042).
+        // OVMF's Virtio10Dxe additionally requires SubsystemID >= 0x40 to bind (Virtio10.c), so the
+        // old legacy value of 2 blocked the modern driver. The legacy VirtioBlkDxe path is gone.
+        0x1042
     }
     fn bars(&self) -> Vec<Bar> {
-        // BAR0: the modern config window (common/notify/isr/device).
-        // BAR1: the dedicated MSI-X table+PBA BAR (MSI-X-only device: no INTx).
-        vec![Bar::mem(BAR0_SIZE), Bar::mem(MSIX_BAR_SIZE)]
+        // Pure modern virtio-pci (device id 0x1042, revision 1), like Cloud Hypervisor:
+        // BAR0 = modern windows (common/notify/isr/device), BAR1 = dedicated MSI-X table+PBA.
+        // No legacy I/O BAR: OVMF's Virtio10Dxe and FreeBSD's modern virtio_pci driver both bind
+        // this, the same proven path as our virtio-net device. The transitional legacy path was
+        // corrupting guest memory on large transfers, so it is gone.
+        vec![Bar::mem(MODERN_BAR_SIZE), Bar::mem(MSIX_BAR_SIZE)]
     }
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
@@ -243,11 +260,6 @@ impl PciDevice for VirtioPciBlk {
                     *b = 0;
                 }
             }
-            return;
-        }
-        // Legacy virtio-0.9.5 register window (OVMF/illumos) at BAR0 0x00.
-        if offset < 0x100 {
-            self.legacy_read(offset, data);
             return;
         }
         match offset {
@@ -302,10 +314,6 @@ impl PciDevice for VirtioPciBlk {
             }
             return;
         }
-        if offset < 0x100 {
-            self.legacy_write(offset, data, mem);
-            return;
-        }
         match offset {
             o if o >= COMMON_OFF && o < COMMON_OFF + 0x100 => {
                 self.write_common(o - COMMON_OFF, data);
@@ -321,42 +329,18 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn config_caps(&self) -> Option<Vec<u8>> {
-        // Virtio vendor capabilities (virtio 1.2 4.1.4), each a struct virtio_pci_cap (16 bytes),
-        // chained after the 0x40 config header, pointing into BAR0 — plus a standard MSI-X capability
-        // (PCI 3.0 6.8.2) whose BIR points at our dedicated MSI-X BAR (BAR1). The MSI-X cap is the
-        // FIRST cap in the chain at 0x40 so counting/walk logic sees it; the virtio caps follow.
-        //
-        // MSI-X cap (12 bytes at 0x40): cap_id=0x11, next, Message Control (bits 10:0 = table size-1,
-        // bit14 = function mask, bit15 = enable), Table BIR + offset, PBA BIR + offset.
-        let mut caps: Vec<u8> = Vec::new();
-        let msix_at = 0x40u8;
-        // We chain: MSI-X(0x40,12) -> COMMON(0x4C) -> NOTIFY(0x5C,20) -> ISR(0x70) -> DEVICE(0x80).
-        let common_at = msix_at + 12; // 0x4C
-        let notify_at = common_at + 16; // 0x5C
-        let isr_at = notify_at + 20; // 0x70
-        let device_at = isr_at + 16; // 0x80
-
-        // MSI-X capability.
-        {
-            let mut c = vec![0u8; 12];
-            c[0] = 0x11; // PCI_CAP_ID_MSIX
-            c[1] = common_at; // next -> COMMON
-            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1; // Table Size = N-1
-            if self.msix_function_mask {
-                mc |= 1 << 14;
-            }
-            if self.msix_enable {
-                mc |= 1 << 15;
-            }
-            c[2..4].copy_from_slice(&mc.to_le_bytes());
-            // Table: BIR = BAR1, offset 0.
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32) | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
-            c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            // PBA: BIR = BAR1, offset 0x1000.
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32) | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
-            c[8..12].copy_from_slice(&pba.to_le_bytes());
-            caps.extend_from_slice(&c);
-        }
+        // Capability chain layout (offsets in config space, starting after the 0x40 header):
+        //   COMMON(0x40,16) -> NOTIFY(0x50,20) -> ISR(0x64,16) -> DEVICE(0x74,16) -> MSI-X(0x84,12)
+        // The virtio vendor capabilities come FIRST, exactly like our working virtio-net device.
+        // FreeBSD's modern virtio_pci driver walks PCIY_VENDOR caps; putting the MSI-X cap at the
+        // head of the chain (as an earlier revision did) made its modern probe fail so it fell back
+        // to the legacy transport for this device (while net bound modern and worked). Vendor-first
+        // matches qemu's transitional layout and lets FreeBSD pick the modern transport for blk too.
+        let common_at = 0x40u8;
+        let notify_at = common_at + 16; // 0x50
+        let isr_at = notify_at + 20; // 0x64
+        let device_at = isr_at + 16; // 0x74
+        let msix_at = device_at + 16; // 0x84
 
         let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
             let mut c = vec![0u8; 16];
@@ -364,11 +348,12 @@ impl PciDevice for VirtioPciBlk {
             c[1] = next;
             c[2] = 16; // cap_len
             c[3] = cfg_type;
-            c[4] = 0; // BAR 0
+            c[4] = MODERN_BAR as u8; // modern windows live in the MODERN_BAR memory BAR
             c[8..12].copy_from_slice(&off.to_le_bytes());
             c[12..16].copy_from_slice(&len.to_le_bytes());
             c
         };
+        let mut caps: Vec<u8> = Vec::new();
         caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, notify_at));
         {
             let mut c = cap(2, NOTIFY_OFF as u32, 0x100, isr_at);
@@ -377,7 +362,30 @@ impl PciDevice for VirtioPciBlk {
             caps.extend_from_slice(&c);
         }
         caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
-        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
+        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, msix_at));
+
+        // MSI-X capability (PCI 3.0 6.8.2), LAST in the chain. Table at MSI-X BAR offset 0, PBA at
+        // 0x1000 (both 8-byte aligned as the cap requires).
+        {
+            let mut c = vec![0u8; 12];
+            c[0] = 0x11; // PCI_CAP_ID_MSIX
+            c[1] = 0x00; // next: end of chain
+            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1; // Table Size = N-1
+            if self.msix_function_mask {
+                mc |= 1 << 14;
+            }
+            if self.msix_enable {
+                mc |= 1 << 15;
+            }
+            c[2..4].copy_from_slice(&mc.to_le_bytes());
+            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32)
+                | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
+            c[4..8].copy_from_slice(&tbl.to_le_bytes());
+            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32)
+                | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
+            c[8..12].copy_from_slice(&pba.to_le_bytes());
+            caps.extend_from_slice(&c);
+        }
         Some(caps)
     }
 
@@ -391,11 +399,11 @@ impl PciDevice for VirtioPciBlk {
     /// Serve the live MSI-X capability bytes (esp. the Message Control enable/function-mask bits the
     /// OS writes) and accept writes to them. The rest of the capability chain is static (config_caps).
     fn config_read(&self, off: u8) -> Option<u8> {
-        let msix_at: u8 = 0x40;
+        let msix_at: u8 = 0x84;
         if off >= msix_at && off < msix_at + 12 {
             let mut c = [0u8; 12];
             c[0] = 0x11; // PCI_CAP_ID_MSIX
-            c[1] = msix_at + 12; // next -> COMMON
+            c[1] = 0x00; // next: end of chain
             let mut mc: u16 = (MSIX_ENTRIES as u16) - 1;
             if self.msix_function_mask {
                 mc |= 1 << 14;
@@ -416,7 +424,7 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn config_write(&mut self, off: u8, val: u8) {
-        let msix_at: u8 = 0x40;
+        let msix_at: u8 = 0x84;
         // Message Control lives at msix_at+2 .. +4.
         if off == msix_at + 2 {
             // low byte: table-size bits are read-only; ignore. (enable bit is in high byte)
@@ -523,6 +531,13 @@ impl VirtioPciBlk {
             0x1c => {
                 let en = Self::u16_at(data) != 0;
                 if en {
+                    // Some drivers (OVMF's Virtio10Dxe) read queue_size to learn the max and then
+                    // only write queue_enable, never writing queue_size back. Per virtio 1.2 the
+                    // driver SHOULD write queue_size, but a compliant device must tolerate it being
+                    // left at the maximum, so default to QUEUE_MAX when the guest did not choose one.
+                    if self.queue.num == 0 {
+                        self.queue.num = QUEUE_MAX;
+                    }
                     self.queue.ready = true;
                 } else {
                     self.queue = Queue {
@@ -559,15 +574,11 @@ impl VirtioPciBlk {
             | (1u64 << BLK_F_BLK_SIZE)
             | (1u64 << BLK_F_FLUSH)
             | (1u64 << BLK_F_TOPOLOGY)
-            | (1u64 << VIRTIO_F_INDIRECT_DESC)
             | (1u64 << BLK_F_DISCARD)
             | (1u64 << BLK_F_CONFIG_WCE)
     }
 
     fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
-        static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let c = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if c < 60 { eprintln!("EASYVBLK legacy_read off={offset:#x} len={}", data.len()); }
         // Build a legacy register image; device-specific config (blk) begins at 0x14.
         let mut img = [0u8; 0x64];
         match offset {
@@ -577,8 +588,8 @@ impl VirtioPciBlk {
                 } else {
                     (self.legacy_device_features() >> 32) as u32
                 };
-                img[0..4].copy_from_slice(&v.to_le_bytes());
                 self.legacy_devfeat_read ^= 1;
+                img[0..4].copy_from_slice(&v.to_le_bytes());
             }
             0x04..=0x07 => {
                 // Guest features readback (low/high).
@@ -599,10 +610,27 @@ impl VirtioPciBlk {
                 self.legacy_isr = 0; // read clears ISR
             }
             0x14..=0x63 => {
-                let cfg = self.device_config_bytes();
-                let i = (offset - 0x14) as usize;
-                for k in 0..data.len() {
-                    img[0x14 + k] = cfg.get(i + k).copied().unwrap_or(0);
+                // With legacy MSI-X enabled, ports 0x14 (config vector) and 0x16 (queue vector)
+                // are the per-vector selector registers and the device-specific config shifts to
+                // 0x18 (VIRTIO_PCI_CONFIG_OFF: 24 with MSI-X, else 20). Without MSI-X, device config
+                // starts at 0x14. Serve those two 16-bit vector registers plus the config window.
+                let cfg_off: u64 = if self.msix_enable { 0x18 } else { 0x14 };
+                if self.msix_enable {
+                    if offset == 0x14 {
+                        img[0x14..0x16].copy_from_slice(&self.legacy_cfg_vector.to_le_bytes());
+                    } else if offset == 0x16 {
+                        img[0x16..0x18]
+                            .copy_from_slice(&self.legacy_queue_vector.to_le_bytes());
+                    }
+                }
+                if offset >= cfg_off {
+                    let cfg = self.device_config_bytes();
+                    let i = (offset - cfg_off) as usize;
+                    for k in 0..data.len() {
+                        if let Some(dst) = img.get_mut(offset as usize + k) {
+                            *dst = cfg.get(i + k).copied().unwrap_or(0);
+                        }
+                    }
                 }
             }
             _ => {}
@@ -614,13 +642,9 @@ impl VirtioPciBlk {
     }
 
     fn legacy_write(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
-        static WC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-        let wc = WC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        if wc < 60 { eprintln!("EASYVBLK legacy_write off={offset:#x} len={} data={:02x?}", data.len(), data); }
         let v32 = || Self::u32_at(data);
         match offset {
             0x04..=0x07 => {
-                // Guest features: low then high write toggles.
                 if self.legacy_guestfeat_write == 0 {
                     self.legacy_guest_features =
                         (self.legacy_guest_features & !0xffff_ffff) | v32() as u64;
@@ -636,7 +660,10 @@ impl VirtioPciBlk {
                 let qsz = QUEUE_MAX as u64;
                 let desc = (self.legacy_pfn as u64) << 12;
                 let avail = desc + 16 * qsz;
-                let used = avail + 4 + 2 * qsz;
+                // Legacy virtio (0.9.5) 2.3.2: the used ring begins at the next 4096-byte boundary
+                // after the avail ring (which is flags 2 + idx 2 + ring 2*size bytes). Without the
+                // page alignment the guest polls the wrong address and never sees completions.
+                let used = (avail + 4 + 2 * qsz + 4095) & !4095u64;
                 self.queue.num = QUEUE_MAX;
                 self.queue.desc = desc;
                 self.queue.avail = avail;
@@ -647,7 +674,17 @@ impl VirtioPciBlk {
                 // Queue notify: service the legacy queue (only queue 0 exists).
                 self.queue.ready = true;
                 self.process(mem);
-                // Legacy device interrupts are not wired to MSI-X here (OVMF polls). No-op.
+                self.raise_queue_msix();
+            }
+            0x14..=0x15 if self.msix_enable => {
+                // Legacy MSI-X config-change vector selector.
+                self.legacy_cfg_vector = Self::u16_at(data);
+            }
+            0x16..=0x17 if self.msix_enable => {
+                // Legacy MSI-X queue vector selector. This vector is what the queue raises on
+                // completion; map it onto queue_msix_vector so raise_queue_msix() delivers it.
+                self.legacy_queue_vector = Self::u16_at(data);
+                self.queue_msix_vector = self.legacy_queue_vector;
             }
             0x12 => {
                 if !data.is_empty() {
@@ -688,24 +725,40 @@ impl VirtioPciBlk {
             }
             let d = self.read_desc(mem, idx);
             if d.flags & VIRTQ_DESC_F_INDIRECT != 0 {
+                // The indirect descriptor points at an array of count = len/16 descriptors. The
+                // USED entries form a chain starting at index 0 and are linked by NEXT; the
+                // remaining array slots are unused garbage. Walk the chain (do NOT push all
+                // count slots -- that fed unused entries to the block I/O path as bogus data
+                // descriptors and corrupted large transfers such as savecore's core dump).
                 let count = (d.len / 16) as u16;
-                for i in 0..count {
-                    if chain.len() >= 512 {
+                let mut j: u16 = 0;
+                let mut inner_guard = 0;
+                loop {
+                    inner_guard += 1;
+                    if inner_guard > count || chain.len() >= 512 {
                         break;
                     }
                     let mut b = [0u8; 16];
                     if mem
-                        .read_slice(&mut b, GuestAddress(d.addr + (i as u64) * 16))
+                        .read_slice(&mut b, GuestAddress(d.addr + (j as u64) * 16))
                         .is_err()
                     {
                         break;
                     }
-                    chain.push(Desc {
+                    let e = Desc {
                         addr: virtio_ring::le_u64(&b, 0).unwrap_or(0),
                         len: virtio_ring::le_u32(&b, 8).unwrap_or(0),
                         flags: virtio_ring::le_u16(&b, 12).unwrap_or(0),
                         next: virtio_ring::le_u16(&b, 14).unwrap_or(0),
-                    });
+                    };
+                    chain.push(e);
+                    if e.flags & VIRTQ_DESC_F_NEXT == 0 {
+                        break;
+                    }
+                    j = e.next;
+                    if j >= count {
+                        break;
+                    }
                 }
                 break;
             }
@@ -726,6 +779,9 @@ impl VirtioPciBlk {
         let mut idx_b = [0u8; 2];
         mem.read_slice(&mut idx_b, GuestAddress(q.avail + 2)).ok();
         let avail_idx = u16::from_le_bytes(idx_b);
+        { static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+          let n = C.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+          let _ = n; }
         while self.queue.last_avail != avail_idx {
             let slot = (self.queue.last_avail % q.num) as u64;
             let mut hb = [0u8; 2];
@@ -794,6 +850,11 @@ impl VirtioPciBlk {
                     if self.disk.read_exact_at(&mut buf, off).is_err() {
                         status = 1;
                         break;
+                    }
+                    if (532520..=532720).contains(&sector) || buf.len()>=8192 {
+                      let magic = if buf.len()>=0x560 { u32::from_le_bytes([buf[0x55c],buf[0x55d],buf[0x55e],buf[0x55f]]) } else { 0 };
+                      eprintln!("EASYBLK IN sector={} off={} len={} magic@55c={:#x} first8={:02x?}",
+                        sector, off, d.len, magic, &buf[..buf.len().min(8)]);
                     }
                     let _ = mem.write_slice(&buf, GuestAddress(d.addr));
                     off += d.len as u64;
@@ -866,34 +927,35 @@ mod tests {
         let f = tempfile_file();
         let dev = VirtioPciBlk::new(f, 15).unwrap();
         let caps = dev.config_caps().unwrap();
-        // MSI-X at 0x40
-        assert_eq!(caps[0], 0x11, "MSI-X cap id");
-        assert_eq!(caps[1], 0x4C, "MSI-X next -> COMMON");
-        let tbl = u32::from_le_bytes([caps[4], caps[5], caps[6], caps[7]]);
-        assert_eq!(tbl & 7, 1, "MSI-X table BIR = BAR1");
-        let pba = u32::from_le_bytes([caps[8], caps[9], caps[10], caps[11]]);
-        assert_eq!(pba & 7, 1, "MSI-X PBA BIR = BAR1");
-        // COMMON at 0x4C
-        let common = &caps[0x4C - 0x40..];
+        // Vendor caps first: COMMON at 0x40.
+        let common = &caps[0x40 - 0x40..];
         assert_eq!(common[0], 0x09, "COMMON vndr cap");
-        assert_eq!(common[1], 0x5C, "COMMON next -> NOTIFY");
+        assert_eq!(common[1], 0x50, "COMMON next -> NOTIFY");
         assert_eq!(common[3], 1, "COMMON cfg_type 1");
-        // NOTIFY at 0x5C
-        let notify = &caps[0x5C - 0x40..];
+        // NOTIFY at 0x50.
+        let notify = &caps[0x50 - 0x40..];
         assert_eq!(notify[0], 0x09);
         assert_eq!(notify[2], 20, "NOTIFY cap_len 20");
         assert_eq!(notify[3], 2, "NOTIFY cfg_type 2");
-        assert_eq!(notify[1], 0x70, "NOTIFY next -> ISR");
-        // ISR at 0x70
-        let isr = &caps[0x70 - 0x40..];
+        assert_eq!(notify[1], 0x64, "NOTIFY next -> ISR");
+        // ISR at 0x64.
+        let isr = &caps[0x64 - 0x40..];
         assert_eq!(isr[0], 0x09);
         assert_eq!(isr[3], 3, "ISR cfg_type 3");
-        assert_eq!(isr[1], 0x80, "ISR next -> DEVICE");
-        // DEVICE at 0x80
-        let devc = &caps[0x80 - 0x40..];
+        assert_eq!(isr[1], 0x74, "ISR next -> DEVICE");
+        // DEVICE at 0x74.
+        let devc = &caps[0x74 - 0x40..];
         assert_eq!(devc[0], 0x09);
         assert_eq!(devc[3], 4, "DEVICE cfg_type 4");
-        assert_eq!(devc[1], 0x00, "DEVICE next = end");
+        assert_eq!(devc[1], 0x84, "DEVICE next -> MSI-X");
+        // MSI-X last at 0x84.
+        let msix = &caps[0x84 - 0x40..];
+        assert_eq!(msix[0], 0x11, "MSI-X cap id");
+        assert_eq!(msix[1], 0x00, "MSI-X next = end");
+        let tbl = u32::from_le_bytes([msix[4], msix[5], msix[6], msix[7]]);
+        assert_eq!(tbl & 7, 1, "MSI-X table BIR = BAR1");
+        let pba = u32::from_le_bytes([msix[8], msix[9], msix[10], msix[11]]);
+        assert_eq!(pba & 7, 1, "MSI-X PBA BIR = BAR1");
     }
 
     fn tempfile_file() -> std::fs::File {

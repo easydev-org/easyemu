@@ -168,6 +168,11 @@ pub trait PciDevice: Send {
     fn header_type(&self) -> u8 {
         0x00
     } // single-function type-0
+    /// PCI revision id (config 0x08). Modern-only virtio devices use revision 1; transitional/legacy
+    /// use 0. Defaults to 0.
+    fn revision(&self) -> u8 {
+        0x00
+    }
     /// Number of BARs this function exposes (1..=6).
     fn bars(&self) -> Vec<Bar>;
     /// Read `len` bytes from the function's MMIO BAR region `bar` at `offset`.
@@ -316,7 +321,7 @@ impl PciBridge {
                 }
             } // status low: CAPABILITIES_LIST
             0x07 => 0x00,                        // status high
-            0x08 => 0x00,                        // revision (0 = legacy-compatible; OVMF VirtioPciDeviceDxe requires 0)
+            0x08 => slot.dev_obj.revision(), // revision id (0 = transitional/legacy)
             0x09 => pi,
             0x0a => sub,
             0x0b => cls,
@@ -481,6 +486,21 @@ impl PciBridge {
         }
         None
     }
+
+    /// Route an I/O-port access to the function whose I/O BAR contains `port`. Returns
+    /// Some(slot_index, bar_index, offset) if matched. Legacy virtio-0.9.5 uses an I/O BAR (OVMF's
+    /// VirtioPciDevice reads it via PciIo->Io), so devices with a legacy I/O BAR are reached here.
+    pub fn find_io(&self, port: u16) -> Option<(usize, u8, u64)> {
+        let addr = port as u64;
+        for (si, slot) in self.slots.iter().enumerate() {
+            for (bi, bar) in slot.bars.iter().enumerate() {
+                if bar.is_io && bar.size > 0 && addr >= bar.base && addr < bar.base + bar.size {
+                    return Some((si, bi as u8, addr - bar.base));
+                }
+            }
+        }
+        None
+    }
 }
 
 #[cfg(test)]
@@ -586,19 +606,20 @@ mod cap_tests {
             0,
             "status CAP list"
         );
-        // First cap at 0x40 is now the MSI-X capability (0x11), next -> 0x4C (COMMON).
+        // First cap at 0x40 is the COMMON vendor capability (0x09), next -> 0x50 (NOTIFY).
         let c0 = br.read_config(0, 2, 0, 0x40, 4);
-        assert_eq!(c0 & 0xff, 0x11, "PCI_CAP_ID_MSIX at 0x40");
-        assert_eq!((c0 >> 8) & 0xff, 0x4C, "next cap 0x4C");
-        // COMMON vendor cap at 0x4C: cap_vndr=0x09, type at 0x4F = COMMON_CFG(1).
-        let c1 = br.read_config(0, 2, 0, 0x4C, 4);
-        assert_eq!(c1 & 0xff, 0x09, "PCI_CAP_ID_VNDR at 0x4C");
-        assert_eq!((c1 >> 24) & 0xff, 1, "COMMON_CFG type");
-        // NOTIFY type at 0x5F should be 2 (NOTIFY at 0x5C).
+        assert_eq!(c0 & 0xff, 0x09, "PCI_CAP_ID_VNDR (COMMON) at 0x40");
+        assert_eq!((c0 >> 8) & 0xff, 0x50, "next cap 0x50");
+        assert_eq!((c0 >> 24) & 0xff, 1, "COMMON_CFG type");
+        // NOTIFY at 0x50: cap_vndr=0x09, type = 2 at offset +3.
+        let c1 = br.read_config(0, 2, 0, 0x50, 4);
+        assert_eq!(c1 & 0xff, 0x09, "PCI_CAP_ID_VNDR (NOTIFY) at 0x50");
+        assert_eq!((c1 >> 24) & 0xff, 2, "NOTIFY type");
+        // MSI-X cap is last, at 0x84 (id 0x11).
         assert_eq!(
-            (br.read_config(0, 2, 0, 0x5C, 4) >> 24) & 0xff,
-            2,
-            "NOTIFY type"
+            br.read_config(0, 2, 0, 0x84, 1) & 0xff,
+            0x11,
+            "PCI_CAP_ID_MSIX at 0x84"
         );
     }
 
@@ -611,11 +632,11 @@ mod cap_tests {
         .unwrap();
         let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
         br.add(0, 2, 0, Box::new(dev));
-        // 1-byte read at 0x40 must be 0x11 (PCI_CAP_ID_MSIX): MSI-X cap leads the chain.
+        // 1-byte read at 0x40 must be 0x09 (PCI_CAP_ID_VNDR): COMMON cap leads the chain.
         assert_eq!(
             br.read_config(0, 2, 0, 0x40, 1) & 0xff,
-            0x11,
-            "cap id at 0x40 = MSI-X"
+            0x09,
+            "cap id at 0x40 = VNDR (COMMON)"
         );
     }
 }
