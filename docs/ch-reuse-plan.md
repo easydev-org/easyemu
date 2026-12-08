@@ -164,3 +164,34 @@ qemu q35 有 HPET（`acpihpet0`）；easyemu 无。实测 qemu `hpet=off` 也能
 **留 easyemu 的：CPU 模型/CPUID、PIT/PIC/IOAPIC、ACPI/MP/SMBIOS/CMOS/UART/fw_cfg、机器拓扑与启动路径、
 虚拟显示(VNC/输入)、快照/指标/agent 等产品件。**
 **必修：virtio-pci 的 MSI-X 旧布局（BAR0 内嵌）→ 专用 BAR；可选补 INTx 与 HPET。**
+
+## 移植日志：virtio-pci-blk → MSI-X（阶段 1 完成），PCIe/BSD（阶段 2 分析）
+
+### 阶段 1：MSI-X-only virtio-pci-blk（已提交 ce1f8aa / 6c16929）
+- MSI-X 表/PBA 放独立 BAR1；config 链首位放 MSI-X capability；`queue_msix_vector` + notify→
+  `raise_queue_msix`→`take_pending_msi`→KVM_SIGNAL_MSI。删 INTx（强制 MSI-X-only）。
+- 验证：Linux(pc+direct-kernel) `1af4:1042` → BAR0+BAR1 → `/dev/vda` 挂 ext4 root → systemd；
+  150 单测通过。单测覆盖 caps 链 / notify 触发 MSI / 未启用不发。
+
+### 阶段 2：让 FreeBSD/BSD 能分配 MSI（分析结论，未完成）
+现象（FreeBSD 15.1, pc+UEFI）：
+- `virtio_pci0 <VirtIO PCI (modern) Block adapter> mem 0x80008000,0x8000c000 at device 2.0`
+  —— BAR0 + 独立 MSI-X BAR1 **都被 FreeBSD 正确枚举**（说明 MSI-X 布局 OK）。
+- 但 `virtio_pci0: exhausted all interrupt allocation attempts`；**同机 NVMe 也 `unable to allocate MSI`**。
+  → FreeBSD 在 easyemu pc 机上整体分配不到 MSI/MSI-X，是所有 PCI 设备的问题，不是 virtio 布局。
+
+根因（实测定位）：
+- easyemu 的 host bridge 是 **conventional PCI**（无 PCIe），所有设备是无 PCIe capability 的端点。
+- qemu q35 给设备带 PCIe capability、且 host bridge 是 PCIe root complex，FreeBSD 才走 PCIe MSI-X。
+- 尝试 1：在 virtio 设备 config 链**末尾**加 PCIe cap（v2 + link caps）→ OVMF 枚举时直接挂（串口 0 字节）。
+- 尝试 2：照抄 Cloud Hypervisor 的精确字节（`PcieCapability`：**v1, endpoint, 其余全 0**，CH 注释明确写
+  「唯一目的是让 guest 的 PCI 层看到 PCI-Express 芯片组，FreeBSD 否则拒绝 MSI」）并把它放到 **cap 链首位**
+  （CH 的顺序：PCIe 在 0x40 最先，MSI-X 最后）→ **OVMF 仍挂**。
+- 结论：**仅有端点 PCIe capability 不够；OVMF 要求承载它的 host bridge / bus 本身是 PCIe（root complex）**。
+  在 conventional-PCI host bridge 上挂 PCIe cap 会让 OVMF 的 PciBus 死循环。真正修复必须把
+  **host bridge 升级为 PCIe root complex**（端口/总线/设备统一 PCIe 化），即计划里的「移植 CH pci crate」。
+
+下一步（阶段 2 落地）：
+1. 用 CH `pci` crate 的 `PciConfiguration` + PCIe root complex/端口模型替换 `pci.rs` 的 HostBridge/总线。
+2. 设备侧保留阶段 1 的 MSI-X 独立 BAR + PCIe cap（届时 OVMF 不再挂）。
+3. 重测 FreeBSD/NetBSD/OpenBSD 的 MSI-X virtio-blk；再推进 virtio-gpu/net 统一。
