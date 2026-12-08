@@ -52,6 +52,7 @@ struct PitChan {
     /// Latch state for a 2-byte read: 0 = expect low, 1 = low latched, 2 = none pending.
     read_state: u8,
     read_low: u8,
+    read_high: u8,
     /// Accumulator to convert guest-facing 2-byte I/O into a full count write.
     write_state: u8,
     write_low: u8,
@@ -68,6 +69,7 @@ impl Default for PitChan {
             mode: PitMode::Square,
             read_state: 0,
             read_low: 0,
+            read_high: 0,
             write_state: 0,
             write_low: 0,
             fired: false,
@@ -79,6 +81,10 @@ pub struct PitPic {
     chan: [PitChan; 3],
     /// Pending time in PIT input cycles accumulated since the last `tick()`.
     acc: u64,
+    /// Sub-cycle nanosecond remainder carried between `advance()` calls. Without this, small deltas
+    /// (a tight `in 0x40` DELAY loop calls advance with a few hundred ns) truncate `ns*PIT_HZ/1e9` to
+    /// 0 so the i8254 counter never decrements and FreeBSD's PIT-based DELAY() spins forever.
+    rem_ns: u64,
     ch0_out: bool,
     /// Free-running counter for unprogrammed channels (so a guest delay() that reads the counter
     /// sees it change even when no divisor was programmed).
@@ -114,6 +120,7 @@ impl PitPic {
         PitPic {
             chan: [PitChan::default(); 3],
             acc: 0,
+            rem_ns: 0,
             ch0_out: false,
             free_run: 0,
             pic: [Pic8259::default(); 2],
@@ -141,8 +148,14 @@ impl PitPic {
     /// Advance by `ns` nanoseconds. Returns true if IRQ0 (the timer line) is asserted this step so the
     /// run loop can inject it. We model only channel 0's OUT; channels 1/2 are stored but unused.
     pub fn advance(&mut self, ns: u64) -> bool {
-        // Convert elapsed ns to PIT input cycles.
-        self.acc += ns * PIT_HZ / 1_000_000_000;
+        // Convert elapsed ns to PIT input cycles, carrying the sub-cycle remainder so a series of
+        // tiny deltas (a busy-poll DELAY loop) still advances the counter instead of truncating to 0.
+        let total_ns = self.rem_ns + ns;
+        // cycles = floor(total_ns * PIT_HZ / 1e9); carry the leftover nanoseconds exactly.
+        let cycles = total_ns.saturating_mul(PIT_HZ) / 1_000_000_000;
+        let used_ns = cycles.saturating_mul(1_000_000_000) / PIT_HZ;
+        self.acc += cycles;
+        self.rem_ns = total_ns - used_ns;
         let mut irq0 = false;
         for ch in 0..3 {
             let c = &mut self.chan[ch];
@@ -327,6 +340,18 @@ impl PitPic {
                     return;
                 }
                 let access = (val >> 4) & 0x3;
+                if access == 0 {
+                    // Latch command (access bits 5:4 = 00): snapshot the current counter so the
+                    // next two reads of the channel return a coherent low/high pair. FreeBSD's
+                    // DELAY() uses exactly this (out 0x43,0; in 0x40 twice); without latching, the
+                    // counter reads never advance coherently and DELAY spins forever.
+                    let c = &mut self.chan[ch];
+                    let v = c.count.min(0xffff) as u16;
+                    c.read_state = 1;
+                    c.read_low = (v & 0xff) as u8;
+                    c.read_high = (v >> 8) as u8;
+                    return;
+                }
                 let mode = match (val >> 1) & 0x7 {
                     0 => PitMode::Count,
                     1 => PitMode::OneShot,
@@ -410,10 +435,11 @@ impl PitPic {
                     c.read_state = 2;
                     return c.read_low;
                 }
-                // Plain read: return current count low then high (lobyte/hibyte).
                 if c.read_state == 2 {
                     c.read_state = 0;
+                    return c.read_high;
                 }
+                // Plain read: return current count low then high (lobyte/hibyte).
                 let v = if c.reload == 0 {
                     // Unprogrammed channel still has a free-running counter in real hardware;
                     // NetBSD's delay() reads ch0 to measure elapsed time and spins forever if it

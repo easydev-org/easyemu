@@ -780,9 +780,6 @@ impl VirtioPciBlk {
         let mut idx_b = [0u8; 2];
         mem.read_slice(&mut idx_b, GuestAddress(q.avail + 2)).ok();
         let avail_idx = u16::from_le_bytes(idx_b);
-        { static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-          let n = C.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
-          let _ = n; }
         while self.queue.last_avail != avail_idx {
             let slot = (self.queue.last_avail % q.num) as u64;
             let mut hb = [0u8; 2];
