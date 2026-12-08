@@ -138,6 +138,21 @@ impl PciDevice for HostBridge {
         }
     }
     fn mmio_write(&mut self, _b: u8, _o: u64, _d: &[u8], _m: &crate::GuestMem) {}
+    /// Expose a PCI Express Root Complex capability (cap id 0x10, type 0x4) on the host bridge at
+    /// config 0x40. FreeBSD's pci_alloc_msix() blacklists MSI-X system-wide unless at least one PCI
+    /// function carries a PCIY_EXPRESS capability ("assume a PCI-express chipset if we have at least
+    /// one PCI-express device"); without it FreeBSD reports "unable to allocate MSI" for virtio AND
+    /// nvme. A Root Complex capability is the semantically-correct place to advertise this on the host
+    /// bridge (qemu q35's 00:00.0 is a PCIe root complex). Linux/OVMF accept a PCIe RC on 00:00.0.
+    fn config_caps(&self) -> Option<Vec<u8>> {
+        // PCIe capability on a Root Complex (0x14 bytes): version 1 (bits3:0), device/port type =
+        // 0x4 Root Complex (bits7:4), slot implemented 0. Device Capabilities Link fields zero.
+        let mut c = vec![0u8; 0x14];
+        c[0] = 0x10; // PCI_CAP_ID_EXP
+        c[1] = 0x00; // next = end
+        c[2..4].copy_from_slice(&0x0004u16.to_le_bytes()); // version 1, type 4 (Root Complex)
+        Some(c)
+    }
 }
 
 /// A PCI function attached to the bridge.
