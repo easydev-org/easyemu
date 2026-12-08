@@ -417,3 +417,22 @@ framebuffer 或 (b) 用 FreeBSD kgdb 连上取 RIP/符号，判断到底是 `ini
 - 输入无回显（ttyu0 无 getty），确认**未到多用户 login**。
 → 强烈指向：guest 在 rc 早期**静默**走了异常路径（panic/trap 后 dumping，或 init 死循环），需要 VGA 文本
 framebuffer 抓屏或 kgdb 才能定论。这是与 virtio-blk 解耦的独立深水区。
+
+**阶段 3 决胜取证（EASYEMU_RIP 采样 + 反汇编）**：
+- 用 `EASYEMU_RIP` 在 run loop 每次退出采样 guest RIP（注意：`dbg_env` 在 release 下恒 false，改用真实 env 检查）。
+- 停顿点：BSP 100% 停在 **`rip=0xffffffff8099fe67`，cs=0x20、ring=0、IF=1（内核、中断开）**，rsp 在内核栈
+  `0xfffffe00...`，多次采样 rsp 略有不同 = 在内核里**循环执行**（非 spinlock、非 HLT）。
+- 从磁盘镜像提取内核 ELF（成员在 ~0x61a25000，基址 0xffffffff80200000），反汇编该函数：
+  它先 `call [oid+0x18]`（sysctl handler）取字符串，再逐字节比较 **`[str]=='1'`**，再 `strcmp(str,"yes")`、
+  `"true"`、`"on"` —— **正是布尔 tunable/sysctl 的解析**（`getenv_boolean`/`sysctl_handle` 同型）。
+  这些字符串指针 `0x22e63b`/`0x23a3fd`/`0x2611df` 从镜像读出分别是 **"yes"/"true"/"on"**（已确认）。
+- 栈回溯里能看到 **`vtblk_startio`(0x809aa8ca)/`g_disk_start`(0x80ab997c)/`g_io_request`(0x80abcc2c)/`physio`**
+  —— 与**之前那次 page fault panic 的调用链完全一致**（`bus_dmamap_load_mem`←`bus_dmamap_load_bio`←`vtblk_startio`）。
+
+**推论**：guest 在 virtio-blk 的 I/O 路径（vtblk/bus_dma）中，反复进入一个布尔解析函数并循环；同一路径此前直接
+page fault。强烈指向**我们的 virtio-blk 给 vtblk 的段/描述符信息让 `bus_dmamap_load_bio` 反复重试**（seg_max/
+dmamap 段数、或 used-ring 长度不符使 sglist 迭代异常）。
+
+**下一步（最有效）**：实装一个 QEMU-gdbstub 式子集（在 run loop 里处理 gdb RSP 包，支持读寄存器/读内存/
+继续），即可用 host 上的 `gdb`+`kgdb` 直接 `bt` 拿到**带符号**的调用栈与变量，一击定位。或退一步：先按
+seg_max/dmamap 假设做 A/B（调 seg_max、去 DISCARD/TOPOLOGY/GEOMETRY 特性）验证。
