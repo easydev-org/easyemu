@@ -252,3 +252,34 @@ legacy 寄存器读写本身。该 WIP 已 `git stash`（"transitional legacy vi
    ACPI 假设不同；可考虑给 CloudHv 固件也加 VirtioBlkDxe 再测。
 3. 先确认 OVMF 是否枚举到 dev2（在 config 0x00 读处打印 bus/dev/func），再决定走 legacy(0x1001) 还是
    modern 且让 Virtio10Dxe 绑定（modern 需 rev>=1 且 id 0x1040+）。
+
+### 阶段 2：关键修复 + OVMF 枚举停滞的精确定位（EDK2 源码 + 运行时日志）
+
+**修复 1（真 bug，已提交 e5c7687）**：`lib.rs` 里 `VcpuExit::IoIn(addr, data) if tracing::enabled!(DEBUG)`
+这个 **debug-only match 分支**会吞掉“所有”端口读，只答串口、其余返回 0xFF——包括 PCI 配置数据口
+`0xCFC..0xCFF`。于是**只要开 RUST_LOG=debug，每个 PCI config 读都返回 0xFF（设备不存在），OVMF 看不到任何
+PCI 设备**（triple fault / 无 FS）。已删除该短路分支，所有 IN 走真正的处理路径。这是一个会让调试本身破坏
+guest 的严重可观测性 bug。
+
+**修复 2（已提交 f180b9a）**：HostBridge（00:00.0）加 PCIe Root Complex capability → FreeBSD 解除 MSI-X
+全局黑名单，**FreeBSD 自己的 vtblk 驱动能 attach virtio-blk 并读容量**。
+
+**精确定位的剩余阻塞（运行时实测，非推测）**：在 info 与 debug（修复后）下用 OVMF 跑 pc+UEFI：
+- OVMF 只做 **11 次 CF8-读 d=0（host bridge）**，DeviceID 正确读到 0x29C0（`EASYCFC ... -> 0x29c0`）。
+- **从不读 d=2（virtio）**；**从不访问 ECAM（0xE0000000）**（`ECAM RD/WR = 0`）；总 MMIO 读只有 2 次（TPM）。
+- 结论：**OVMF 的 PciHostBridgeDxe 没有创建根总线 / 没有枚举下游**，所以 VirtioBlkDxe 没有设备可绑，
+  落到内置 UEFI Shell。这不是 virtio 设备本身的问题（FreeBSD 的 vtblk 能 attach），而是 **OVMF 需要从
+  ACPI（PCI0 的 `_CRS` + MCFG）取得总线号与 MMIO/IO 窗口才会枚举**，而当前的 ACPI 没让 OVMF 建立根桥。
+- 旁证：OVMF 早期只读了 `fw_cfg key=0x0`（signature）就停，没读 `etc/acpi/tables`——它对我们的
+  fw_cfg/ACPI 加载路径的消费方式与 qemu 不同（qemu 用 QemuFwCfgAcpiPlatform 直接拿 table-loader）。
+
+**下一步（ACPI / fw_cfg 对齐，OVMF 专用）**：
+1. 对比 qemu q35 + OVMF 的 `fw_cfg` 文件集与 `etc/table-loader` 内容，确保 OVMF 的 `QemuFwCfgAcpiPlatform`
+   确实读取并安装我们的 XSDT/DSDT/MCFG（可能在 DMA vs PIO、或 table-loader 指令格式上有差异）。
+2. 或直接确认 OVMF 是否从 MCFG 或 PcdPciExpressBaseAddress(0xE0000000) 枚举 ECAM：给 ECAM 读写加“命中即打印”，
+   看是否根本无访问（已观察=0，倾向根桥未建立）。
+3. 校验 DSDT 里 PCI0 的 `_CRS`（bus 0 + MMIO 0xC0000000/256MiB + IO 0x600/0x80）是否被 ACPICA/OVMF 正确解析。
+4. 回归：Linux(pc+direct) 与 FreeBSD(pc+UEFI, 经 NVMe 或将来经 virtio-blk) 仍能挂载。
+
+注：目前 pc+UEFI 上 FreeBSD 已能“经 OVMF 交棒后由内核自己枚举 PCI”并使用 virtio-blk(MSI-X)——即内核侧完全可用；
+卡点是 **OVMF 固件自身**要不要枚举（用于从 virtio-blk 直接引导，以及 Shell 里可见）。
