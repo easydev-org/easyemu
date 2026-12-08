@@ -703,7 +703,14 @@ impl Devices {
                             // the written value into place, so `outw 0xCFE` targets DeviceID etc.
                             let lane = (addr - pci::CONFIG_DATA) as u8;
                             let coff = reg.wrapping_add(lane);
-                            let raw = u32::from_le_bytes([data[0], data[1], data[2], data[3]]);
+                            // A guest may access the config-data register with 1/2/4-byte widths
+                            // (e.g. illumos does outw 0xCFE). Build the value from whatever bytes are
+                            // present; indexing data[2]/[3] on a 2-byte write panicked the VMM.
+                            let mut rb = [0u8; 4];
+                            for (i, b) in data.iter().take(4).enumerate() {
+                                rb[i] = *b;
+                            }
+                            let raw = u32::from_le_bytes(rb);
                             let val = raw << (8 * lane.min(3) as u32);
                             br.write_config(bus, dev, func, coff, data.len(), val);
                         }
@@ -4247,7 +4254,9 @@ impl MicroVm {
             // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
             let dup_fd = unsafe { libc::dup(vm_fd) };
             if dup_fd >= 0 {
-                let us: u64 = dbg_env_var("EASYEMU_TIMER_TICK")
+                // EASYEMU_TIMER_TICK (microseconds) — honor in release too (dbg_env_var is debug-only).
+                let us: u64 = std::env::var("EASYEMU_TIMER_TICK")
+                    .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
                 if us > 0 {

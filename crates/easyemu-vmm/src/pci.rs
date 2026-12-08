@@ -150,7 +150,11 @@ impl PciDevice for HostBridge {
         let mut c = vec![0u8; 0x14];
         c[0] = 0x10; // PCI_CAP_ID_EXP
         c[1] = 0x00; // next = end
-        c[2..4].copy_from_slice(&0x0004u16.to_le_bytes()); // version 1, type 4 (Root Complex)
+        // PCI Express Capabilities Register: bits 3:0 = capability version (must be 1), bits 7:4 =
+        // device/port type (4 = Root Complex). The old value 0x0004 put 4 in the VERSION nibble
+        // (version 4) and type 0 (endpoint): illumos rejected it ("PCIe capability with unsupported
+        // capability version: 0x4") and treated 00:00.0 as an endpoint. Correct value = 0x0041.
+        c[2..4].copy_from_slice(&0x0041u16.to_le_bytes());
         Some(c)
     }
 }
