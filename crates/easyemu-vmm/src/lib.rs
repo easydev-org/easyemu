@@ -952,10 +952,10 @@ impl Devices {
                     // but bit1 set kept (a) looping); 0x00 stopped (a) but kept (b) looping. 0x01 = bit0
                     // set, bit1 clear satisfies BOTH exit conditions. (No real keyboard data present.)
                     for b in data.iter_mut() {
-                        *b = 0x00;
+                        *b = 0xff;
                     }
                 } else if addr == 0x60 {
-                    // i8042 data port: no key -> 0x00.
+                    // i8042 data port: absent -> 0xff.
                     for b in data.iter_mut() {
                         *b = 0x00;
                     }
