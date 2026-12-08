@@ -566,18 +566,17 @@ mod cap_tests {
             0,
             "status CAP list"
         );
-        // First cap at 0x40: cap_vndr=0x09, type at 0x43 = COMMON_CFG(1).
+        // First cap at 0x40 is now the MSI-X capability (0x11), next -> 0x4C (COMMON).
         let c0 = br.read_config(0, 2, 0, 0x40, 4);
-        assert_eq!(c0 & 0xff, 0x09, "PCI_CAP_ID_VNDR");
-        assert_eq!((c0 >> 24) & 0xff, 1, "COMMON_CFG type");
-        // next ptr at 0x41 = 0x50; that cap type (at 0x53) = NOTIFY(2).
+        assert_eq!(c0 & 0xff, 0x11, "PCI_CAP_ID_MSIX at 0x40");
+        assert_eq!((c0 >> 8) & 0xff, 0x4C, "next cap 0x4C");
+        // COMMON vendor cap at 0x4C: cap_vndr=0x09, type at 0x4F = COMMON_CFG(1).
+        let c1 = br.read_config(0, 2, 0, 0x4C, 4);
+        assert_eq!(c1 & 0xff, 0x09, "PCI_CAP_ID_VNDR at 0x4C");
+        assert_eq!((c1 >> 24) & 0xff, 1, "COMMON_CFG type");
+        // NOTIFY type at 0x5F should be 2 (NOTIFY at 0x5C).
         assert_eq!(
-            (br.read_config(0, 2, 0, 0x40, 4) >> 8) & 0xff,
-            0x50,
-            "next cap 0x50"
-        );
-        assert_eq!(
-            (br.read_config(0, 2, 0, 0x50, 4) >> 24) & 0xff,
+            (br.read_config(0, 2, 0, 0x5C, 4) >> 24) & 0xff,
             2,
             "NOTIFY type"
         );
@@ -592,11 +591,11 @@ mod cap_tests {
         .unwrap();
         let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
         br.add(0, 2, 0, Box::new(dev));
-        // 1-byte read at 0x40 must be 0x09 (PCI_CAP_ID_VNDR).
+        // 1-byte read at 0x40 must be 0x11 (PCI_CAP_ID_MSIX): MSI-X cap leads the chain.
         assert_eq!(
             br.read_config(0, 2, 0, 0x40, 1) & 0xff,
-            0x09,
-            "cap id at 0x40"
+            0x11,
+            "cap id at 0x40 = MSI-X"
         );
     }
 }

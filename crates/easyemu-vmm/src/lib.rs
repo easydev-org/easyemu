@@ -2829,6 +2829,19 @@ impl MicroVm {
                 0,
                 Box::new(nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
             );
+            // Also expose the same disk as modern virtio-blk at dev2 so Linux drives it over PCI
+            // MSI-X (/dev/vda). Re-open the backing file for the second device.
+            let ifile = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
+            br.add(
+                0,
+                2,
+                0,
+                Box::new(
+                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                ),
+            );
         }
         if config.display.is_some() {
             let gpu = virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI);
