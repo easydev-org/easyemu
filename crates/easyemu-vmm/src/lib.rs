@@ -960,6 +960,21 @@ impl Devices {
                     for b in data.iter_mut() {
                         *b = v;
                     }
+                } else if addr == 0x64 {
+                    // i8042 keyboard-controller STATUS. Two poll loops exist in FreeBSD's boot code:
+                    //  (a) `in al,64; test al,2; je done`  -> exits when bit1 (IBF) == 0
+                    //  (b) `in al,64; test al,1; je back`  -> exits when bit0 (OBF) == 1
+                    // 0xFF satisfied neither exit cleanly (bit1 set stopped (a); bit0 set stopped (b)
+                    // but bit1 set kept (a) looping); 0x00 stopped (a) but kept (b) looping. 0x01 = bit0
+                    // set, bit1 clear satisfies BOTH exit conditions. (No real keyboard data present.)
+                    for b in data.iter_mut() {
+                        *b = 0x00;
+                    }
+                } else if addr == 0x60 {
+                    // i8042 data port: no key -> 0x00.
+                    for b in data.iter_mut() {
+                        *b = 0x00;
+                    }
                 } else {
                     warn_unmodeled_io("in", addr);
                     for b in data.iter_mut() {
@@ -4446,6 +4461,38 @@ impl MicroVm {
                     if r.rip >= 0xffffffff80000000 {
                         eprintln!("EASYRIP rip={:#x}", r.rip);
                     }
+                }
+            }
+            // LAPIC/TIMER SNAPSHOT (EASYEMU_LAPICLOG): dump the BSP LVT-timer / initial / current count
+            // and TSC-deadline MSR every ~2000 iterations, to compare LAPIC timer programming between a
+            // working boot (illumos) and a stalled one (FreeBSD: idle cpu0 waiting for a tick).
+            if std::env::var_os("EASYEMU_LAPICLOG").is_some() {
+                static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n % 2000 == 0 {
+                    let g = |regs: &[i8], o: usize| -> u32 {
+                        u32::from_le_bytes([regs[o] as u8, regs[o+1] as u8, regs[o+2] as u8, regs[o+3] as u8])
+                    };
+                    let lvt = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x320));
+                    let init = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x380));
+                    let cur = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x390));
+                    let svr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0xF0));
+                    let tscdl = {
+                        use kvm_bindings::{kvm_msr_entry, Msrs};
+                        Msrs::new(1).ok().and_then(|mut m| {
+                            m.as_mut_slice()[0] = kvm_msr_entry { index: 0x6e0, reserved: 0, data: 0 };
+                            vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data)
+                        })
+                    };
+                    let irr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x200));
+                    let isr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x100));
+                    let tpr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x80));
+                    let rflags = vcpu.get_regs().map(|r| r.rflags).unwrap_or(0);
+                    let regs = vcpu.get_regs().ok();
+                    let rip = regs.map(|r| r.rip).unwrap_or(0);
+                    let rdx = regs.map(|r| r.rdx).unwrap_or(0);
+                    eprintln!("EASYLAPIC n={} lvt={:x?} cur={:x?} irr={:x?} isr={:x?} if={} rip={:#x} rdx={:#x} tscdl={:x?}",
+                        n, lvt, cur, irr, isr, rflags & 0x200 != 0, rip, rdx, tscdl);
                 }
             }
             let run_result = vcpu.run();
