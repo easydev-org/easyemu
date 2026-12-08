@@ -851,11 +851,6 @@ impl VirtioPciBlk {
                         status = 1;
                         break;
                     }
-                    if (532520..=532720).contains(&sector) || buf.len()>=8192 {
-                      let magic = if buf.len()>=0x560 { u32::from_le_bytes([buf[0x55c],buf[0x55d],buf[0x55e],buf[0x55f]]) } else { 0 };
-                      eprintln!("EASYBLK IN sector={} off={} len={} magic@55c={:#x} first8={:02x?}",
-                        sector, off, d.len, magic, &buf[..buf.len().min(8)]);
-                    }
                     let _ = mem.write_slice(&buf, GuestAddress(d.addr));
                     off += d.len as u64;
                 }
