@@ -857,6 +857,7 @@ impl VirtioPciBlk {
                 }
             }
             VIRTIO_BLK_T_OUT => {
+                let t0=std::time::Instant::now();
                 let mut off = sector * SECTOR;
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];

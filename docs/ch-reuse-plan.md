@@ -409,3 +409,11 @@ easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同�
 **结论/下一步**：guest 在内核/userland 里**静默运行并改写目录**但串口无 userland 输出——需要 (a) 抓 VGA 文本
 framebuffer 或 (b) 用 FreeBSD kgdb 连上取 RIP/符号，判断到底是 `init/rc` 死循环还是静默 panic 后 dumping core。
 这两条都是独立的大工作量。已实现并提交的 modern virtio-blk + GET_ID 是稳定收益（Linux 完全启动、FreeBSD 走 modern）。
+
+**最终取证结论（fs_clean 确认 clean，但仍 fsck）**：
+- 逐字节确认 pristine 镜像 superblock `fs_clean=0x01`（clean），qemu 正确 `SKIPPING CHECKS`。
+- 我们的 superblock 读取前 512 字节与磁盘**完全一致**，所以不是“读坏”。
+- 但 easyemu 下 guest 不打印 `Starting file system checks` 就直接进目录改写风暴、伪装成 fsck。
+- 输入无回显（ttyu0 无 getty），确认**未到多用户 login**。
+→ 强烈指向：guest 在 rc 早期**静默**走了异常路径（panic/trap 后 dumping，或 init 死循环），需要 VGA 文本
+framebuffer 抓屏或 kgdb 才能定论。这是与 virtio-blk 解耦的独立深水区。
