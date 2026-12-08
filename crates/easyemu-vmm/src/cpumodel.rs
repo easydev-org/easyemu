@@ -261,13 +261,11 @@ pub(crate) fn apply_cpu_model_n(
                 e.eax = 0;
                 e.ebx = 0;
                 e.ecx = 0;
-                // EDX = APM features. bit 8 = Invariant TSC (TSC ticks at a constant rate across
-                // P/C-states). FreeBSD's lapic refuses the TSC-deadline timer unless the TSC is
-                // invariant; without it FreeBSD falls back to periodic/one-shot LAPIC, whose interrupt
-                // is not delivered to an idle (HLT) vCPU on this split-irqchip VMM -> boot stalls in
-                // cpu_idle/cpu_activeclock. Advertising InvariantTSC lets FreeBSD use the TSC-deadline
-                // path (the same one illumos uses and which works). This IS true on KVM (TSC is stable).
-                e.edx = 1 << 8;
+                // EDX = features. Only leaf 0x80000007 defines EDX (APM); its bit 8 = Invariant TSC.
+                // FreeBSD's lapic refuses the TSC-deadline timer unless the TSC is invariant; without
+                // it FreeBSD falls back to periodic/one-shot LAPIC, whose interrupt did not reach the
+                // idle (HLT) vCPU on this split-irqchip VMM. Leaps 0x80000005/06 (cache/TLB) keep EDX=0.
+                e.edx = if e.function == 0x8000_0007 { 1 << 8 } else { 0 };
             }
             0x8000_0008 => {
                 // phys addr bits = 39, virt = 48, single core (NC=0, no threads).
@@ -480,14 +478,19 @@ mod tests {
     fn cpu_model_zeroes_amd_cache_leaves() {
         let mut es = host_like();
         apply_cpu_model(&mut es, true);
-        for f in [0x8000_0005u32, 0x8000_0006, 0x8000_0007] {
+        for f in [0x8000_0005u32, 0x8000_0006] {
             let e = find(&es, f, 0);
             assert_eq!(
                 e.eax | e.ebx | e.ecx | e.edx,
                 0,
-                "AMD leaf {f:#x} must be zeroed"
+                "AMD cache leaf {f:#x} must be zeroed"
             );
         }
+        // Leaf 0x80000007: all zero EXCEPT EDX bit8 = Invariant TSC (needed for FreeBSD's
+        // TSC-deadline timer).
+        let e7 = find(&es, 0x8000_0007, 0);
+        assert_eq!(e7.eax | e7.ebx | e7.ecx, 0, "0x80000007 EAX/EBX/ECX zeroed");
+        assert_eq!(e7.edx, 1 << 8, "0x80000007 EDX = InvariantTSC");
     }
 
     #[test]
