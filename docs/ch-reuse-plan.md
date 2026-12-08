@@ -381,3 +381,14 @@ easyemu 不提供 legacy VGA 探测点，使 `/dev/console` 回落串口；同�
 
 **顺带**：split-irqchip 下新增独立 host PIT tick 线程 + PIC 向量经 MSI 投递到 BSP LAPIC（i8254 作为时钟源
 的 guest 在完全 HLT 时不再饿死）。Linux 回归通过。
+
+**补充诊断（阶段 3 剩余问题定位）**：
+- **排除“VGA 抢占控制台”**：用 qemu `-vga std`（带 legacy VGA）跑同一块盘，FreeBSD **仍**能在串口打印
+  `Starting Network … login:`（ttyu0）。所以“有 VGA 就把 userland 输出重定向到 VGA”是**错的**——qemu 有 VGA 也走串口。
+  真正是 easyemu 侧 guest 停在 init/rc 交接。
+- **loader 倒计时异常**：easyemu 下 FreeBSD 引导菜单显示 `Autoboot in -86390 seconds`（负数/巨大），qemu 正常。
+  说明 **loader 的时间源（PM timer @0x608 / TSC 差值）在 easyemu 下算出的 delta 不对**（虽仍能 autoboot）。
+  这是我们 AMI/ACPI PM timer 或 TSC 语义与 OVMF `MicroSecondDelay` 期望不一致的旁证，值得单独查。
+- 已排除：磁盘（pristine 盘同样停）、SMP（1 vCPU 同样停）、PIT/PIC（guest 掩 PIC 用 LAPIC）、看门狗唤醒（已有）。
+- **待验证**：guest 是否卡在 `init` 打开 `/dev/console` 或某个 early-rc 设备探测；COM1 的 IRQ4 在 split 下若走
+  PIC（而非 IOAPIC0 RTE4）则 `inject_irq(4)` 返回 None、串口 TX 中断不投递——下一步给 GSI4 也加 PIC 路径并实测。
