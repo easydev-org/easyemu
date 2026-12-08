@@ -1708,7 +1708,7 @@ fn setup_irqchip(
             // second vCPU is up. Checking the extension and advertising the CPUID bit lets the kernel
             // program MSR_IA32_TSCDEADLINE, which KVM arms precisely, so idle vCPUs wake on time (incl. SMP).
             if vm.check_extension_int(kvm_ioctls::Cap::TscDeadlineTimer) > 0
-                && !dbg_env("EASYEMU_NO_TSD")
+                && std::env::var_os("EASYEMU_NO_TSD").is_none()
             {
                 tracing::info!("KVM_CAP_TSC_DEADLINE_TIMER available");
                 TSC_DEADLINE_OK.store(true, std::sync::atomic::Ordering::Relaxed);
