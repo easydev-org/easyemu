@@ -775,14 +775,7 @@ impl Devices {
                 // = ACPI fixed-hardware PM block reads (PM1a_EVT 0x600, PM1a_CNT 0x604) ==
                 if acpi_pm::AcpiPm::owns(addr) {
                     // PM timer overflow flag: the timer is 24-bit; bit 23 was set on the last tick.
-                    let overflow = {
-                        use std::sync::OnceLock;
-                        static START: OnceLock<std::time::Instant> = OnceLock::new();
-                        let t0 = START.get_or_init(std::time::Instant::now);
-                        let ns = t0.elapsed().as_nanos() as u64;
-                        let ticks = (ns * 3_579_545 / 1_000_000_000) as u32;
-                        ticks & (1 << 23) != 0
-                    };
+                    let overflow = pm_timer_ticks() & (1 << 23) != 0;
                     for (i, b) in data.iter_mut().enumerate() {
                         *b = self.acpi_pm.read(addr + i as u16, overflow);
                     }
@@ -790,16 +783,7 @@ impl Devices {
                 }
                 // = ACPI PM timer (0x608): free-running 3.579545 MHz counter =============
                 if addr == 0x608 {
-                    use std::sync::OnceLock;
-                    static START: OnceLock<std::time::Instant> = OnceLock::new();
-                    let t0 = START.get_or_init(std::time::Instant::now);
-                    let ns = t0.elapsed().as_nanos() as u64;
-                    // PM timer counts at 3.579545 MHz = 3579545 ticks/s. It is a 24-bit
-                    // register (qemu acpi_pm_tmr_get(): `return d & 0xffffff`); returning the
-                    // full 32-bit counter makes OVMF's MicroSecondDelay arithmetic see a wrapped
-                    // value above bit 23 and never terminate its delay loop (measured).
-                    let ticks = ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF;
-
+                    let ticks = pm_timer_ticks();
                     let bytes = ticks.to_le_bytes();
                     for (i, b) in data.iter_mut().enumerate() {
                         *b = bytes.get(i).copied().unwrap_or(0);
@@ -4732,6 +4716,19 @@ fn signal_msi_raw(vm: &kvm_ioctls::VmFd, addr: u64, data: u32) -> Result<(), kvm
         pad: [0; 12],
     };
     vm.signal_msi(msi).map(|_| ())
+}
+
+
+/// Process-wide ACPI PM timer base. ONE instant for ALL readers (the PM1a status overflow check and
+/// the PM_TMR value at 0x608) so both handlers derive the same monotonic 3.579545 MHz counter. Two
+/// separate OnceLock STARTs initialized at different first-call times produced mutually inconsistent
+/// PM-timer values; FreeBSD's DELAY()/timecounter reads PM_TMR in a loop and could then wait forever.
+fn pm_timer_ticks() -> u32 {
+    use std::sync::OnceLock;
+    static START: OnceLock<std::time::Instant> = OnceLock::new();
+    let t0 = START.get_or_init(std::time::Instant::now);
+    let ns = t0.elapsed().as_nanos() as u64;
+    ((ns * 3_579_545 / 1_000_000_000) as u32) & 0x00FF_FFFF
 }
 
 fn warn_unmodeled_io(dir: &str, port: u16) {
