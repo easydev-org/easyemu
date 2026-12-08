@@ -195,3 +195,31 @@ qemu q35 有 HPET（`acpihpet0`）；easyemu 无。实测 qemu `hpet=off` 也能
 1. 用 CH `pci` crate 的 `PciConfiguration` + PCIe root complex/端口模型替换 `pci.rs` 的 HostBridge/总线。
 2. 设备侧保留阶段 1 的 MSI-X 独立 BAR + PCIe cap（届时 OVMF 不再挂）。
 3. 重测 FreeBSD/NetBSD/OpenBSD 的 MSI-X virtio-blk；再推进 virtio-gpu/net 统一。
+
+### 阶段 2 进展：HostBridge PCIe Root Complex（已提交 f180b9a）+ 新发现的阻塞
+
+**关键突破**：FreeBSD 源码 `pci.c`：`pci_alloc_msix()` 里 `if (pci_msix_blacklisted()) return ENXIO;`，而
+`pci_msix_blacklisted()` 在「系统里没有任何 PCIe 设备」时返回真（注释 "assume a PCI-express chipset if we
+have at least one PCI-express device"）。所以**只要有一个 PCI 功能带合法 PCIe capability**，FreeBSD 就解除
+MSI-X 全局黑名单。
+
+- 给**端点**（virtio 设备）加 PCIe cap（即便照抄 CH 的 v1/全零、放链首）→ **OVMF 枚举时挂死/triple fault**。
+- 给 **HostBridge（00:00.0）** 加 **PCIe Root Complex capability（type 4）**（语义正确：root complex 本就
+  该带 PCIe RC cap，qemu q35 的 00:00.0 也是 PCIe RC）→ **OVMF 正常启动**。
+- 结果（FreeBSD 15.1, pc+UEFI, MSI-X-only virtio-blk）：`virtio_pci0` 枚举（BAR0+独立 MSI-X BAR1）→
+  **`vtblk0: <VirtIO Block Adapter>` attach 成功**、读容量 `131072MB`、**MSI-X 分配成功**（不再
+  "exhausted all interrupt allocation attempts"）。`error getting device identifier: 45` 是 GET_ID 返回
+  UNSUPP（良性，FreeBSD 跳过 ident）。
+
+**新阻塞（与 virtio/MSI-X 无关）**：
+- 崩溃栈是 `nvme_ns_construct` → `nvme_ctrlr_start` 页错误。**是 NVMe(dev4) 崩的**：NVMe 只有 MSI、没有
+  INTx，在此平台拿不到 MSI → `nvme_ctrlr_start` 空指针。
+- 若把 NVMe 去掉、只留 virtio-blk(dev2)，OVMF 进 UEFI Shell 却**找不到可启动卷**——即 **OVMF 的
+  VirtioBlkDxe 一直没能绑定 easyemu 的 virtio-blk**（pre-existing，之前都是靠 NVMe 启动才没暴露）。
+  FreeBSD 自己的 vtblk 驱动能 attach，但 OVMF 的 VirtioBlkDxe 不行。
+
+**下一步**：
+1. 让 OVMF 的 VirtioBlkDxe 能绑定并发布 FS（排查 OVMF 对 modern virtio-blk 的探测要求：feature/device_cfg/
+   ISR/revision/class；或对比 Linux/FreeBSD 能 attach 而 OVMF 不能的差异）。这是 pc+UEFI 从 virtio-blk 启动的关键。
+2. 或给 NVMe 加 INTx 让 FreeBSD 回退（避免崩溃），保留 NVMe 引导 + virtio-blk 双盘。
+3. 之后再推进 virtio-gpu/net 统一到 MSI-X transport、以及 CH virtio-devices/block IO 后端替换。
