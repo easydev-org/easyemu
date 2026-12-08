@@ -38,12 +38,23 @@ const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
 const VIRTQ_DESC_F_INDIRECT: u16 = 4;
 
-// BAR0 layout (silicon of the modern transport).
-const COMMON_OFF: u64 = 0x0000; // struct virtio_pci_common_cfg
-const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
-const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
-const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-blk config space
-const BAR0_SIZE: u64 = 0x4000;
+// BAR0 layout: TRANSITIONAL device — serves BOTH the legacy virtio-0.9.5 window (0x00..) that
+// OVMF's VirtioPciDeviceDxe and illumos require (they reject modern-only ids 0x1040+), AND the
+// modern virtio-1.x windows (via the config capabilities) that Linux/FreeBSD/NetBSD use.
+//
+//   Legacy window (virtio 0.9.5, 2.1) at BAR0 0x00:
+//     0x00 Device Features (u32)   0x04 Guest Features (u32)
+//     0x08 Guest Page Frame (u32)  0x0C Queue Size (u16, RO)
+//     0x0E Queue Select (u16)      0x10 Queue Notify (u16)
+//     0x12 Device Status (u8)      0x13 ISR (u8)
+//     0x14.. legacy device-specific config (struct virtio_blk_config)
+//   Modern windows (via caps): COMMON 0x1000, NOTIFY 0x2000, ISR 0x3000, DEVICE_CFG 0x4000.
+const LEGACY_OFF: u64 = 0x0000; // legacy register window start
+const COMMON_OFF: u64 = 0x1000; // struct virtio_pci_common_cfg
+const NOTIFY_OFF: u64 = 0x2000; // queue notify (u16 per queue)
+const ISR_OFF: u64 = 0x3000; // interrupt status (u8)
+const DEVICE_CFG_OFF: u64 = 0x4000; // virtio-blk config space
+const BAR0_SIZE: u64 = 0x8000;
 
 // MSI-X lives in its OWN BAR (BAR index 1), NOT embedded in the config BAR. This matches qemu's
 // virtio-pci layout and Cloud Hypervisor's fix for FreeBSD, which reads the MSI-X capability's BIR
@@ -115,6 +126,18 @@ pub struct VirtioPciBlk {
     queue_msix_vector: u16,
     /// Pending MSI (address, data) to deliver via KVM_SIGNAL_MSI; drained by the run loop.
     pending_msi: Option<(u64, u32)>,
+    // Legacy virtio-0.9.5 transport state (OVMF/illumos).
+    /// Legacy Device Features read toggles: 0 => return low 32 features, 1 => high 32.
+    legacy_devfeat_read: u8,
+    /// Legacy Guest Features write toggles the same way.
+    legacy_guestfeat_write: u8,
+    legacy_guest_features: u64,
+    /// Legacy queue-select register (which virtqueue the legacy window addresses).
+    legacy_queue_select: u16,
+    /// Legacy guest page frame number (queue physical address = pfn << 12).
+    legacy_pfn: u32,
+    /// Legacy ISR status byte.
+    legacy_isr: u8,
 }
 
 impl VirtioPciBlk {
@@ -138,6 +161,12 @@ impl VirtioPciBlk {
             msix_table: [MsixEntry::default(); MSIX_ENTRIES],
             queue_msix_vector: 0xffff,
             pending_msi: None,
+            legacy_devfeat_read: 0,
+            legacy_guestfeat_write: 0,
+            legacy_guest_features: 0,
+            legacy_queue_select: 0,
+            legacy_pfn: 0,
+            legacy_isr: 0,
         })
     }
 
@@ -177,11 +206,16 @@ impl PciDevice for VirtioPciBlk {
         0x1AF4
     } // Red Hat / virtio
     fn device_id(&self) -> u16 {
-        0x1042
-    } // virtio-blk modern (0x1040 + 2)
+        0x1001
+    } // virtio-blk TRANSITIONAL (0x1000 + type 2). Legacy range + revision 0 so OVMF's
+      // VirtioPciDeviceDxe (which only accepts 0x1000..0x103F + rev 0) binds it; modern guests
+      // (Linux/FreeBSD) also accept 0x1001 as transitional and use the modern capability windows.
     fn class(&self) -> (u8, u8, u8) {
         (0x01, 0x00, 0x00)
     } // mass storage, SCSI, prog-if 0
+    fn subsystem_id(&self) -> u16 {
+        2 // VIRTIO_SUBSYSTEM_BLOCK_DEVICE (OVMF VirtioBlkDxe requires this to bind)
+    }
     fn bars(&self) -> Vec<Bar> {
         // BAR0: the modern config window (common/notify/isr/device).
         // BAR1: the dedicated MSI-X table+PBA BAR (MSI-X-only device: no INTx).
@@ -209,6 +243,11 @@ impl PciDevice for VirtioPciBlk {
                     *b = 0;
                 }
             }
+            return;
+        }
+        // Legacy virtio-0.9.5 register window (OVMF/illumos) at BAR0 0x00.
+        if offset < 0x100 {
+            self.legacy_read(offset, data);
             return;
         }
         match offset {
@@ -261,6 +300,10 @@ impl PciDevice for VirtioPciBlk {
                     }
                 }
             }
+            return;
+        }
+        if offset < 0x100 {
+            self.legacy_write(offset, data, mem);
             return;
         }
         match offset {
@@ -502,6 +545,121 @@ impl VirtioPciBlk {
             0x34 => {
                 self.queue.used =
                     (self.queue.used & 0xFFFFFFFF) | ((Self::u32_at(data) as u64) << 32)
+            }
+            _ => {}
+        }
+    }
+
+    /// Legacy virtio-0.9.5 device-features low 32 bits: the blk feature bitmask without the
+    /// modern-only VIRTIO_F_VERSION_1 (which lives at bit 32 and is not advertised in legacy mode).
+    fn legacy_device_features(&self) -> u64 {
+        // Legacy low-32 feature set = the modern blk feature bits (VERSION_1 is bit 32, not legacy).
+        (1u64 << BLK_F_SEG_MAX)
+            | (1u64 << BLK_F_GEOMETRY)
+            | (1u64 << BLK_F_BLK_SIZE)
+            | (1u64 << BLK_F_FLUSH)
+            | (1u64 << BLK_F_TOPOLOGY)
+            | (1u64 << VIRTIO_F_INDIRECT_DESC)
+            | (1u64 << BLK_F_DISCARD)
+            | (1u64 << BLK_F_CONFIG_WCE)
+    }
+
+    fn legacy_read(&mut self, offset: u64, data: &mut [u8]) {
+        static C: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let c = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if c < 60 { eprintln!("EASYVBLK legacy_read off={offset:#x} len={}", data.len()); }
+        // Build a legacy register image; device-specific config (blk) begins at 0x14.
+        let mut img = [0u8; 0x64];
+        match offset {
+            0x00..=0x03 => {
+                let v = if self.legacy_devfeat_read == 0 {
+                    (self.legacy_device_features() & 0xffff_ffff) as u32
+                } else {
+                    (self.legacy_device_features() >> 32) as u32
+                };
+                img[0..4].copy_from_slice(&v.to_le_bytes());
+                self.legacy_devfeat_read ^= 1;
+            }
+            0x04..=0x07 => {
+                // Guest features readback (low/high).
+                let v = if self.legacy_guestfeat_write == 0 {
+                    (self.legacy_guest_features & 0xffff_ffff) as u32
+                } else {
+                    (self.legacy_guest_features >> 32) as u32
+                };
+                img[4..8].copy_from_slice(&v.to_le_bytes());
+            }
+            0x08..=0x0b => img[8..12].copy_from_slice(&self.legacy_pfn.to_le_bytes()),
+            0x0c..=0x0d => img[12..14].copy_from_slice(&QUEUE_MAX.to_le_bytes()),
+            0x0e..=0x0f => img[14..16].copy_from_slice(&self.legacy_queue_select.to_le_bytes()),
+            0x10..=0x11 => { /* notify: read 0 */ }
+            0x12 => img[0x12] = self.device_status,
+            0x13 => {
+                img[0x13] = self.legacy_isr;
+                self.legacy_isr = 0; // read clears ISR
+            }
+            0x14..=0x63 => {
+                let cfg = self.device_config_bytes();
+                let i = (offset - 0x14) as usize;
+                for k in 0..data.len() {
+                    img[0x14 + k] = cfg.get(i + k).copied().unwrap_or(0);
+                }
+            }
+            _ => {}
+        }
+        let o = offset as usize;
+        for (k, b) in data.iter_mut().enumerate() {
+            *b = img.get(o + k).copied().unwrap_or(0);
+        }
+    }
+
+    fn legacy_write(&mut self, offset: u64, data: &[u8], mem: &GuestMem) {
+        static WC: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let wc = WC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if wc < 60 { eprintln!("EASYVBLK legacy_write off={offset:#x} len={} data={:02x?}", data.len(), data); }
+        let v32 = || Self::u32_at(data);
+        match offset {
+            0x04..=0x07 => {
+                // Guest features: low then high write toggles.
+                if self.legacy_guestfeat_write == 0 {
+                    self.legacy_guest_features =
+                        (self.legacy_guest_features & !0xffff_ffff) | v32() as u64;
+                } else {
+                    self.legacy_guest_features =
+                        (self.legacy_guest_features & 0xffff_ffff) | ((v32() as u64) << 32);
+                }
+                self.legacy_guestfeat_write ^= 1;
+            }
+            0x08..=0x0b => {
+                self.legacy_pfn = v32();
+                // Legacy queue layout: desc at pfn<<12, avail = desc + 16*size, used = avail + 6 + 2*size.
+                let qsz = QUEUE_MAX as u64;
+                let desc = (self.legacy_pfn as u64) << 12;
+                let avail = desc + 16 * qsz;
+                let used = avail + 4 + 2 * qsz;
+                self.queue.num = QUEUE_MAX;
+                self.queue.desc = desc;
+                self.queue.avail = avail;
+                self.queue.used = used;
+            }
+            0x0e..=0x0f => self.legacy_queue_select = Self::u16_at(data),
+            0x10..=0x11 => {
+                // Queue notify: service the legacy queue (only queue 0 exists).
+                self.queue.ready = true;
+                self.process(mem);
+                // Legacy device interrupts are not wired to MSI-X here (OVMF polls). No-op.
+            }
+            0x12 => {
+                if !data.is_empty() {
+                    self.device_status = data[0];
+                    if self.device_status == 0 {
+                        self.legacy_pfn = 0;
+                        self.queue = Queue {
+                            notify_off: 0,
+                            ..Default::default()
+                        };
+                    }
+                }
             }
             _ => {}
         }

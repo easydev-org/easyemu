@@ -160,6 +160,11 @@ pub trait PciDevice: Send {
     fn vendor_id(&self) -> u16;
     fn device_id(&self) -> u16;
     fn class(&self) -> (u8, u8, u8); // (class, subclass, prog-if)
+    /// PCI subsystem device id. Defaults to the device id; virtio devices override it with the
+    /// virtio subsystem code (e.g. block = 2) which OVMF's VirtioBlkDxe requires to bind.
+    fn subsystem_id(&self) -> u16 {
+        self.device_id()
+    }
     fn header_type(&self) -> u8 {
         0x00
     } // single-function type-0
@@ -311,7 +316,7 @@ impl PciBridge {
                 }
             } // status low: CAPABILITIES_LIST
             0x07 => 0x00,                        // status high
-            0x08 => 0x00,                        // revision
+            0x08 => 0x00,                        // revision (0 = legacy-compatible; OVMF VirtioPciDeviceDxe requires 0)
             0x09 => pi,
             0x0a => sub,
             0x0b => cls,
@@ -323,8 +328,8 @@ impl PciBridge {
             0x10..=0x27 => self.bar_byte(slot, off),
             0x2c => (vid & 0xff) as u8, // subsystem vendor = vendor for simplicity
             0x2d => (vid >> 8) as u8,
-            0x2e => (did & 0xff) as u8, // subsystem id
-            0x2f => (did >> 8) as u8,
+            0x2e => (slot.dev_obj.subsystem_id() & 0xff) as u8, // subsystem id (virtio: device type)
+            0x2f => (slot.dev_obj.subsystem_id() >> 8) as u8,
             0x34 => {
                 if caps.is_some() {
                     0x40

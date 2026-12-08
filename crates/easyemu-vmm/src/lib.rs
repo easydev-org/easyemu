@@ -551,12 +551,6 @@ impl Devices {
     /// services its OWN MMIO/PIO exits against the same devices, no forwarding to another thread.
     fn handle_exit(&mut self, ex: VcpuExit, ctx: &DevCtx) -> ExitAction {
         match ex {
-            VcpuExit::IoOut(_a, _d) if tracing::enabled!(tracing::Level::DEBUG) => {
-                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                if N.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 200 {
-                    tracing::info!(port = format!("{:#x}", _a), val = ?_d, "IO OUT");
-                }
-            }
             VcpuExit::IoOut(addr, data) => {
                 // = isa-debugcon (0x402): OVMF writes DEBUG()/assert output here ======
                 if addr == 0x402 {
@@ -793,7 +787,11 @@ impl Devices {
                     // Port 0x0 (DMA chan0 address) is used by OVMF's early delay loop: it reads the
                     // port twice and needs the two reads to differ. Return a free-running counter
                     // byte for 0x0 so a two-read diff advances; other DMA ports use the device.
-                    if addr == 0x0 && tracing::enabled!(tracing::Level::DEBUG) {
+                    if addr == 0x0 {
+                        // OVMF's early delay loop reads port 0x0 twice and needs the two reads to
+                        // differ. Always return a free-running counter byte (previously this was
+                        // mistakenly gated behind DEBUG logging, so at INFO level the delay loop did
+                        // not advance and OVMF behaved differently/broke).
                         static CTR: std::sync::atomic::AtomicU8 =
                             std::sync::atomic::AtomicU8::new(0);
                         let v = CTR.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
