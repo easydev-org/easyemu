@@ -951,6 +951,8 @@ impl Devices {
                     // 0xFF satisfied neither exit cleanly (bit1 set stopped (a); bit0 set stopped (b)
                     // but bit1 set kept (a) looping); 0x00 stopped (a) but kept (b) looping. 0x01 = bit0
                     // set, bit1 clear satisfies BOTH exit conditions. (No real keyboard data present.)
+                    // MEASURED: 0x01 makes atkbd attach loop reading phantom data; 0xFF lets the
+                    // controller probe fail cleanly (no keyboard) and boots further. Use 0xFF.
                     for b in data.iter_mut() {
                         *b = 0xff;
                     }
