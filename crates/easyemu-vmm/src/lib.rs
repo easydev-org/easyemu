@@ -4290,7 +4290,7 @@ impl MicroVm {
                             std::sync::atomic::AtomicU64::new(0);
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if n % 500 == 0 {
+                            if n % 100 == 0 {
                                 let (rip, iflag) = ap_vcpu
                                     .get_regs()
                                     .ok()
@@ -4621,7 +4621,7 @@ impl MicroVm {
             if std::env::var_os("EASYEMU_OWNFREEZE").is_some() {
                 static FC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = FC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 500 == 0 {
+                if n % 100 == 0 {
                     if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                         eprintln!("OWNFREEZE n={} rip={:#x} cr0={:#x} cr4={:#x} efer={:#x} rflags={:#x}",
                             n, r.rip, sr.cr0, sr.cr4, sr.efer, r.rflags);
@@ -4664,12 +4664,23 @@ impl MicroVm {
                 use std::sync::atomic::{AtomicU64, Ordering};
                 static N: AtomicU64 = AtomicU64::new(0);
                 let n = N.fetch_add(1, Ordering::Relaxed);
-                if n % 500 == 0 {
+                if n % 100 == 0 {
                     if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                         if r.rip >= 0xffff_8000_0000_0000 {
                             let bytes = read_guest_va(&self.memory, sr.cr3, r.rip, 16);
                             let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
-                            eprintln!("RIPBYTES n={} rip={:#x} rdx={:#x} cr3={:#x} bytes={}", n, r.rip, r.rdx, sr.cr3, hex);
+                            // Dump the first 6 stack qwords to recover the caller return address(es),
+                            // plus rax (a helper's return value) and rsi/rdi/rcx (loop state).
+                            let mut stk = String::new();
+                            for i in 0..6u64 {
+                                let w = read_guest_va(&self.memory, sr.cr3, r.rsp.wrapping_add(i*8), 8);
+                                if w.len()==8 {
+                                    let v = u64::from_le_bytes([w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7]]);
+                                    stk.push_str(&format!("{:x} ", v));
+                                }
+                            }
+                            eprintln!("RIPBYTES n={} rip={:#x} rax={:#x} rdx={:#x} rsi={:#x} rdi={:#x} cr3={:#x} bytes={} stack=[{}]",
+                                n, r.rip, r.rax, r.rdx, r.rsi, r.rdi, sr.cr3, hex, stk);
                         }
                     }
                 }
@@ -4691,7 +4702,7 @@ impl MicroVm {
             if std::env::var_os("EASYEMU_LAPICLOG").is_some() {
                 static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 500 == 0 {
+                if n % 100 == 0 {
                     let g = |regs: &[i8], o: usize| -> u32 {
                         u32::from_le_bytes([regs[o] as u8, regs[o+1] as u8, regs[o+2] as u8, regs[o+3] as u8])
                     };
