@@ -170,6 +170,7 @@ const H_INCOMPAT_FEATURES: u64 = 72; // u64 (v3): compressed/encrypted/external-
 const H_COMPAT_FEATURES: u64 = 80; // u64
 const H_AUTOCLEAR_FEATURES: u64 = 88; // u64
 const H_REFCOUNT_ORDER: u64 = 96; // u32 (v3)
+const H_COMPRESSION_TYPE: u64 = 104; // u8 (v3): 0=deflate, 1=zstd
 
 // v3 incompat feature bits we must reject if set (qemu QCOW2_INCOMPAT_*).
 const INCOMPAT_DIRTY: u64 = 1 << 0;
@@ -179,8 +180,11 @@ const INCOMPAT_COMPRESSION: u64 = 1 << 3;
 const INCOMPAT_EXTENDED_L2: u64 = 1 << 4;
 
 // L2 entry low bits (standard cluster descriptor).
-const L2_E_OFLAG: u64 = 1 << 62; // copied (not a backing reference)
-const L2_E_COMPRESSED: u64 = 1 << 62; // when offset == 0 in a compressed entry
+// L2 entry flag bits (qcow2 spec, "L2 table entry"): bit63 = copied/refcount-1 (OFLAG), bit62 =
+// compressed. These were BOTH 1<<62 before -- a real bug: every normal cluster (which sets OFLAG) was
+// then mistaken for a compressed one, and the compressed reader ran on plain data.
+const L2_E_OFLAG: u64 = 1 << 63; // copied marker (refcount == 1), not a backing reference
+const L2_E_COMPRESSED: u64 = 1 << 62; // compressed cluster descriptor
 const L2_OFFSET_MASK: u64 = 0x00ff_ffff_ffff_fe00;
 const L2_ZERO_FLAG: u64 = 1 << 0; // v3: read as zero without allocation
 
@@ -201,6 +205,7 @@ pub struct Qcow2Disk {
     refcount_table_offset: u64,
     refcount_clusters: u32,
     refcount_order: u32,
+    compression_type: u8,
     // Cached L1 (file offsets of L2 tables, 0 = unallocated) and one L2 table.
     l1: Vec<u64>,
     l2: Option<L2Cache>,
@@ -240,7 +245,10 @@ impl Qcow2Disk {
             ));
         }
         let incompat = be(H_INCOMPAT_FEATURES, 8);
-        let bad = INCOMPAT_DATA_FILE | INCOMPAT_COMPRESSION | INCOMPAT_EXTENDED_L2;
+        // COMPRESSION (bit3) is allowed: we decode zstd-compressed clusters (see read_cluster). The
+        // published easyvm disks are compat 1.1 with compression type zstd. Data-file / extended-L2
+        // remain unsupported and are still refused.
+        let bad = INCOMPAT_DATA_FILE | INCOMPAT_EXTENDED_L2;
         if incompat & bad != 0 {
             return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
                 format!("qcow2 incompatible features {incompat:#x} (data-file/compression/extended-L2) not supported")));
@@ -269,6 +277,23 @@ impl Qcow2Disk {
         } else {
             4
         };
+        // compression_type (v3, offset 104): 0=deflate, 1=zstd. Absent/0 => deflate. The published
+        // disks set this to 1 (zstd) with the COMPRESSION incompat bit.
+        let compression_type = if version >= 3 && incompat & INCOMPAT_COMPRESSION != 0 {
+            if (H_COMPRESSION_TYPE as usize) < hdr.len() {
+                hdr[H_COMPRESSION_TYPE as usize]
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        if compression_type > 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("qcow2 compression_type {compression_type} unsupported (only 0=deflate,1=zstd)"),
+            ));
+        }
         // Read the L1 table.
         let mut l1 = vec![0u64; l1_size as usize];
         if l1_size > 0 {
@@ -288,6 +313,7 @@ impl Qcow2Disk {
             refcount_table_offset,
             refcount_clusters,
             refcount_order,
+            compression_type,
             l1,
             l2: None,
         })
@@ -388,11 +414,53 @@ impl Qcow2Disk {
             return Ok(()); // unallocated: zeros
         }
         let e = self.l2.as_ref().unwrap().table[l2_index as usize];
-        if e & L2_E_COMPRESSED != 0 && (e & L2_OFFSET_MASK) == 0 {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "compressed qcow2 clusters not supported",
-            ));
+        // COMPRESSED cluster (bit62). Per the qcow2 spec, "Compressed Clusters Descriptor"
+        // (x = 62 - (cluster_bits - 8)):
+        //   bits 0..x-1  : host file offset (NOT cluster/sector aligned)
+        //   bits x..61   : number of ADDITIONAL 512-byte sectors of compressed data beyond the sector
+        //                  that contains the offset. Total compressed bytes = (csize+1)*512, but the
+        //                  data occupies the smallest number of sectors covering `coffset & 511 + ...`.
+        // We read those sectors and decompress the whole guest cluster. zstd (type 1) and deflate
+        // (type 0) are the only types; we implement zstd (the published disks' type) and reject deflate
+        // loudly (no silent mis-read).
+        if e & L2_E_COMPRESSED != 0 {
+            let cb = self.cluster_bits;
+            let x = 62u32 - (cb - 8);
+            let off_mask: u64 = (1u64 << x) - 1;
+            let coffset = e & off_mask;
+            let csize_512 = (e >> x) & ((1u64 << (62 - x)) - 1);
+            // The compressed stream starts exactly at `coffset` and occupies `(csize_512 + 1) * 512`
+            // bytes (the sector containing the offset plus csize_512 additional sectors). Read that many
+            // bytes from `coffset` directly.
+            let comp_len = ((csize_512 + 1) * 512) as usize;
+            let mut comp = vec![0u8; comp_len];
+            self.file.read_exact_at(&mut comp, coffset)?;
+            let decompressed = if self.compression_type == 1 {
+                // zstd frame(s). ruzstd decodes one frame; a cluster is one frame.
+                use std::io::Read as _;
+                let mut d = ruzstd::decoding::StreamingDecoder::new(comp.as_slice())
+                    .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData,
+                        format!("qcow2 zstd init: {err}")))?;
+                let mut v = vec![0u8; self.cluster_size as usize];
+                let mut filled = 0usize;
+                while filled < v.len() {
+                    match d.read(&mut v[filled..]) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(err) => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,
+                            format!("qcow2 zstd decode: {err}"))),
+                    }
+                }
+                v
+            } else {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "qcow2 deflate-compressed clusters not supported (only zstd)",
+                ));
+            };
+            let n = (self.cluster_size - off_in_cluster) as usize;
+            out[..n].copy_from_slice(&decompressed[off_in_cluster as usize..off_in_cluster as usize + n]);
+            return Ok(());
         }
         if e & L2_ZERO_FLAG != 0 && (e & L2_OFFSET_MASK) == 0 {
             return Ok(()); // explicitly zero
@@ -462,18 +530,38 @@ impl Disk for Qcow2Disk {
             }
             // Ensure the data cluster exists (COW: allocate a new one on first write).
             let e = self.l2.as_ref().unwrap().table[l2 as usize];
-            let mut host = e & L2_OFFSET_MASK;
+            let old_host = e & L2_OFFSET_MASK;
+            let old_allocated = old_host != 0 && e & L2_ZERO_FLAG == 0 && e & L2_E_COMPRESSED == 0;
+            // If writing the WHOLE cluster, we can overwrite in place (allocating if needed) without
+            // preserving old bytes. Otherwise a partial write must preserve the rest of the cluster:
+            // for a standard allocated cluster read it back; for a COMPRESSED / zero / absent cluster
+            // the old content lives elsewhere (or is zeros), so materialise it first -- reading the
+            // newly-allocated (zero) cluster would erase the untouched bytes (this corrupted OVMF's
+            // FAT edits on the zstd disks and made it report the ESP as unbootable).
+            let whole = off_in == 0 && n == self.cluster_size as usize;
+            let _ = old_allocated;
+            let mut host = old_host;
             if host == 0 || e & L2_ZERO_FLAG != 0 || e & L2_E_COMPRESSED != 0 {
+                // Materialise the old cluster contents (decompress / zeros) before allocating.
+                let mut old_data = vec![0u8; self.cluster_size as usize];
+                if e & L2_E_COMPRESSED != 0 {
+                    self.read_cluster(l1, l2, &mut old_data, 0)?;
+                } // else: zero cluster / unallocated -> old_data stays zeros
                 host = self.alloc_cluster()?;
+                if !whole {
+                    old_data[off_in as usize..off_in as usize + n]
+                        .copy_from_slice(&buf[done..done + n]);
+                    self.file.write_all_at(&old_data, host)?;
+                } else {
+                    self.file.write_all_at(&buf[done..done + n], host)?;
+                }
                 let newe = host | L2_E_OFLAG;
                 self.l2.as_mut().unwrap().table[l2 as usize] = newe;
                 let l2_off = self.l2.as_ref().unwrap().host_cluster;
                 self.file
                     .write_all_at(&newe.to_be_bytes(), l2_off + l2 * 8)?;
-            }
-            // Write into the cluster, preserving the surrounding bytes (read-modify-write for a partial
-            // cluster write).
-            if off_in != 0 || n < self.cluster_size as usize {
+            } else if !whole {
+                // Standard allocated cluster, partial write: read-modify-write in place.
                 let mut cluster = vec![0u8; self.cluster_size as usize];
                 self.file.read_exact_at(&mut cluster, host)?;
                 cluster[off_in as usize..off_in as usize + n].copy_from_slice(&buf[done..done + n]);
@@ -584,3 +672,10 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 }
+
+
+
+
+
+
+

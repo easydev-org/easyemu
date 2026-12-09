@@ -2114,7 +2114,7 @@ impl MicroVm {
             let mut br = pci::PciBridge::new();
             if let Some(d) = config.disks.first() {
                 tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-                let file = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+                let file = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                     .map_err(|e| VmmError::Load(format!("open disk {}: {e}", d.path)))?;
                 let dev = virtio_pci_blk::VirtioPciBlk::new(file, PCI_BLK_GSI)
                     .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?;
@@ -2629,7 +2629,7 @@ impl MicroVm {
             // Boot disk exposed ONLY as modern virtio-blk at dev2 (MSI-X). NVMe is not attached: it
             // cannot obtain an MSI here and FreeBSD's NVMe driver page-faults without one; virtio-blk
             // over MSI-X is the single, specification-clean storage path.
-            let ifile = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
             br.add(
                 0,
@@ -2660,7 +2660,8 @@ impl MicroVm {
         }
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
-            let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
+            let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
+            let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
                 .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
             br.add(0, 6, 0, Box::new(dev));
         }
@@ -2893,7 +2894,7 @@ impl MicroVm {
             );
             // Also expose the same disk as modern virtio-blk at dev2 so Linux drives it over PCI
             // MSI-X (/dev/vda). Re-open the backing file for the second device.
-            let ifile = diskfile::open_disk_file(&d.path, d.overlay, &config.work_dir)
+            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
                 .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
             br.add(
                 0,
@@ -2923,7 +2924,8 @@ impl MicroVm {
         }
         if let Some(seed) = &config.cloud_seed {
             let sf = std::fs::File::open(seed).map_err(|e| VmmError::Load(format!("seed: {e}")))?;
-            let dev = virtio_pci_blk::VirtioPciBlk::new(sf, PCI_SEED_GSI)
+            let sd: Box<dyn disk::Disk> = Box::new(disk::RawDisk::new(sf).map_err(|e| VmmError::Load(format!("seed raw: {e}")))?);
+            let dev = virtio_pci_blk::VirtioPciBlk::new(sd, PCI_SEED_GSI)
                 .map_err(|e| VmmError::Load(format!("seed blk: {e}")))?;
             br.add(0, 6, 0, Box::new(dev));
         }

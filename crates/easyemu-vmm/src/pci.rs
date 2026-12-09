@@ -596,7 +596,8 @@ mod cap_tests {
             std::env::temp_dir().join(format!("pci-cap-{}.img", std::process::id())),
         )
         .unwrap();
-        let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
+        let dev = crate::virtio_pci_blk::VirtioPciBlk::new(
+            Box::new(crate::disk::RawDisk::new(f).unwrap()), 15).unwrap();
         br.add(0, 2, 0, Box::new(dev));
         // Capability pointer at 0x34 must be 0x40.
         assert_eq!(
@@ -634,7 +635,8 @@ mod cap_tests {
             std::env::temp_dir().join(format!("pci-40-{}.img", std::process::id())),
         )
         .unwrap();
-        let dev = crate::virtio_pci_blk::VirtioPciBlk::new(f, 15).unwrap();
+        let dev = crate::virtio_pci_blk::VirtioPciBlk::new(
+            Box::new(crate::disk::RawDisk::new(f).unwrap()), 15).unwrap();
         br.add(0, 2, 0, Box::new(dev));
         // 1-byte read at 0x40 must be 0x09 (PCI_CAP_ID_VNDR): COMMON cap leads the chain.
         assert_eq!(

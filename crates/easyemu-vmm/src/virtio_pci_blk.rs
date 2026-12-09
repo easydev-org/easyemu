@@ -109,7 +109,7 @@ struct Queue {
 }
 
 pub struct VirtioPciBlk {
-    disk: File,
+    disk: Box<dyn crate::disk::Disk>,
     capacity_sectors: u64,
     // common cfg state
     device_feature_select: u32,
@@ -149,8 +149,11 @@ pub struct VirtioPciBlk {
 }
 
 impl VirtioPciBlk {
-    pub fn new(disk: File, _gsi: u32) -> std::io::Result<Self> {
-        let len = disk.metadata()?.len();
+    pub fn new(disk: Box<dyn crate::disk::Disk>, _gsi: u32) -> std::io::Result<Self> {
+        // Capacity MUST be the guest-visible virtual size (qcow2 virtual_size), not the host file
+        // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
+        // virtual disk. The Disk trait hides which format backs it.
+        let len = disk.len();
         Ok(VirtioPciBlk {
             disk,
             capacity_sectors: len / SECTOR,
@@ -845,7 +848,7 @@ impl VirtioPciBlk {
                 let mut off = sector * SECTOR;
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];
-                    if self.disk.read_exact_at(&mut buf, off).is_err() {
+                    if self.disk.read_at(&mut buf, off).is_err() {
                         status = 1;
                         break;
                     }
@@ -859,7 +862,7 @@ impl VirtioPciBlk {
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];
                     let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
-                    if self.disk.write_all_at(&buf, off).is_err() {
+                    if self.disk.write_at(&buf, off).is_err() {
                         status = 1;
                         break;
                     }
@@ -867,7 +870,7 @@ impl VirtioPciBlk {
                 }
             }
             VIRTIO_BLK_T_FLUSH => {
-                let _ = self.disk.sync_data();
+                let _ = self.disk.sync();
             }
             VIRTIO_BLK_T_DISCARD => {
                 use std::os::unix::io::AsRawFd;
@@ -887,16 +890,9 @@ impl VirtioPciBlk {
                         let Some(num) = virtio_ring::le_u32(&rec, 8) else {
                             break;
                         };
-                        let fd = self.disk.as_raw_fd();
-                        // SAFETY: `fd` is a valid open disk fd; fallocate takes no user pointer; best-effort result ignored.
-                        let _ = unsafe {
-                            libc::fallocate(
-                                fd,
-                                0x03,
-                                (sec * SECTOR) as i64,
-                                (num as u64 * SECTOR) as i64,
-                            )
-                        };
+                        // Best-effort discard; the Disk backend holes-punches or ignores. qcow2 keeps
+                        // its allocation map consistent; raw fallocates PUNCH_HOLE.
+                        let _ = self.disk.discard(sec * SECTOR, num as u64 * SECTOR);
                     }
                 }
             }
@@ -964,7 +960,7 @@ mod tests {
         assert_eq!(pba & 7, 1, "MSI-X PBA BIR = BAR1");
     }
 
-    fn tempfile_file() -> std::fs::File {
+    fn tempfile_file() -> Box<dyn crate::disk::Disk> {
         // 1 MiB sparse temp file standing in for a disk.
         let mut path = std::env::temp_dir();
         path.push(format!("easyemu-vpblk-test-{}", std::process::id()));
@@ -977,7 +973,8 @@ mod tests {
             .unwrap();
         f.set_len(1 << 20).unwrap();
         let _ = std::fs::remove_file(&path);
-        f
+        // wrap: tests just need a Disk backend
+        Box::new(crate::disk::RawDisk::new(f).unwrap())
     }
 }
 
@@ -986,7 +983,7 @@ mod msix_e2e {
     use super::*;
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-    fn tmp_disk() -> std::fs::File {
+    fn tmp_disk() -> Box<dyn crate::disk::Disk> {
         let mut path = std::env::temp_dir();
         path.push(format!("easyemu-vpblk-e2e-{}", std::process::id()));
         let f = std::fs::OpenOptions::new()
@@ -997,7 +994,7 @@ mod msix_e2e {
         (&f).write_all(&data).unwrap();
         f.set_len(4096).unwrap();
         let _ = std::fs::remove_file(&path);
-        f
+        Box::new(crate::disk::RawDisk::new(f).unwrap())
     }
 
     // Drive the full MSI-X path: enable MSI-X, map vector 1 -> a (addr,data), program the queue,

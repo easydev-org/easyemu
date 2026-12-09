@@ -23,6 +23,8 @@ vm-superio = { workspace = true }
 zerocopy = { workspace = true }
 prost = { workspace = true }
 io-uring = { version = "0.7.17", default-features = false }
+# ruzstd: pure-Rust zstd decoder for qcow2 compressed clusters (published disks use zstd).
+ruzstd = "0.9"
 
 [build-dependencies]
 prost-build = { workspace = true }

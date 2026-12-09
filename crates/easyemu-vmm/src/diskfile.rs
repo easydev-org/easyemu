@@ -153,9 +153,32 @@ pub(crate) fn open_disk(
         let _ = f.read_exact(&mut magic);
     }
     if magic == [0x51, 0x46, 0x49, 0xfb] {
+        // With overlay=true the guest MUST NOT mutate the published base image (OVMF/the OS write the
+        // ESP, boot blocks, fs journal). A qcow2 base is not a safe write target for many boots, so copy
+        // it (reflink/sparse) into work_dir first -- exactly what open_disk_file does for raw.
         if overlay {
-            // A qcow2 is already copy-on-write; a reflink/copy overlay would multiply it. Use it directly.
-            tracing::info!(path = %path, "qcow2 disk (overlay handled by the format)");
+            let base = std::path::Path::new(path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "disk.qcow2".into());
+            let ov = std::path::Path::new(work_dir).join(format!("{base}.overlay.qcow2"));
+            std::fs::create_dir_all(work_dir)?;
+            let _ = std::fs::remove_file(&ov);
+            // Reflink (O(1) COW) if supported, else a byte-for-byte copy. A qcow2 is small (the
+            // container, not the 128 GiB virtual size), so a plain copy is acceptable as a fallback.
+            let src = std::fs::File::open(path)?;
+            let dst = std::fs::OpenOptions::new().create(true).write(true).truncate(true).open(&ov)?;
+            use std::os::unix::io::AsRawFd;
+            const FICLONE: libc::c_ulong = 0x4004_9409;
+            // SAFETY: both fds are valid open files; FICLONE takes no user pointer; result is checked.
+            let r = unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE as _, src.as_raw_fd()) };
+            drop(src); drop(dst);
+            if r != 0 {
+                std::fs::copy(path, &ov)?;
+            }
+            tracing::info!(path = %path, overlay = %ov.display(), "qcow2 disk copied to overlay");
+            let f = std::fs::OpenOptions::new().read(true).write(true).open(&ov)?;
+            return Ok(Box::new(crate::disk::Qcow2Disk::open(f)?));
         }
         let f = std::fs::OpenOptions::new()
             .read(true)
