@@ -85,8 +85,8 @@ const RESP_ERR_INVALID_PARAMETER: u32 = 0x1205;
 const RESP_ERR_INVALID_RESOURCE_ID: u32 = 0x1203;
 
 pub const MAX_SCANOUTS: usize = 1; // one display, like a microvm's single virtio-gpu head
-pub const DEFAULT_W: u32 = 1024;
-pub const DEFAULT_H: u32 = 768;
+pub const DEFAULT_W: u32 = 1920;
+pub const DEFAULT_H: u32 = 1080;
 
 const VIRTQ_DESC_F_NEXT: u16 = 1;
 const VIRTQ_DESC_F_WRITE: u16 = 2;
@@ -162,11 +162,15 @@ pub struct GpuCore {
 }
 
 impl GpuCore {
-    pub fn new() -> Self {
+    pub fn new() -> Self { Self::with_size(DEFAULT_W, DEFAULT_H) }
+    /// Build with an explicit initial scanout size (0/0 falls back to DEFAULT_W x DEFAULT_H).
+    pub fn with_size(width: u32, height: u32) -> Self {
+        let w = if width == 0 { DEFAULT_W } else { width };
+        let h = if height == 0 { DEFAULT_H } else { height };
         let fb: SharedFb = std::sync::Arc::new(std::sync::Mutex::new(Framebuffer {
-            pixels: vec![0u8; (DEFAULT_W * DEFAULT_H * 4) as usize],
-            width: DEFAULT_W,
-            height: DEFAULT_H,
+            pixels: vec![0u8; (w * h * 4) as usize],
+            width: w,
+            height: h,
             generation: 0,
         }));
         GpuCore {
@@ -182,8 +186,8 @@ impl GpuCore {
             resources: std::collections::BTreeMap::new(),
             scanouts: [0; MAX_SCANOUTS],
             fb,
-            fb_w: DEFAULT_W,
-            fb_h: DEFAULT_H,
+            fb_w: w,
+            fb_h: h,
             irq_pending: false,
             deassert: false,
         }
@@ -526,11 +530,9 @@ pub struct VirtioGpuMmio {
 }
 
 impl VirtioGpuMmio {
-    pub fn new(gsi: u32) -> Self {
-        VirtioGpuMmio {
-            core: GpuCore::new(),
-            gsi,
-        }
+    pub fn new(gsi: u32) -> Self { Self::with_size(gsi, DEFAULT_W, DEFAULT_H) }
+    pub fn with_size(gsi: u32, w: u32, h: u32) -> Self {
+        VirtioGpuMmio { core: GpuCore::with_size(w, h), gsi }
     }
 
     /// The current framebuffer (BGRA, fb_w*fb_h*4). A display backend (VNC) reads this.

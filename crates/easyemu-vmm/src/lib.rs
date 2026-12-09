@@ -2140,7 +2140,8 @@ impl MicroVm {
         // virtio-net over a second virtio-mmio transport, if the config asks for a NIC.
         let mut gpu_dev: Option<VirtioGpuMmio> = None;
         if config.display.is_some() {
-            gpu_dev = Some(VirtioGpuMmio::new(gpu_gsi));
+            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+            gpu_dev = Some(VirtioGpuMmio::with_size(gpu_gsi, dw, dh));
             mmio_devs.push(acpi::MmioDev {
                 uid: 2,
                 addr: VIRTIO_GPU_ADDR,
@@ -2663,7 +2664,8 @@ impl MicroVm {
         }
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
         if config.display.is_some() {
-            let gpu = virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI);
+            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
             pc_display_fb = Some(gpu.shared_fb());
             br.add(0, 3, 0, Box::new(gpu));
         }
@@ -2929,7 +2931,8 @@ impl MicroVm {
             );
         }
         if config.display.is_some() {
-            let gpu = virtio_pci_gpu::VirtioPciGpu::new(PCI_GPU_GSI);
+            let (dw, dh) = config.display.as_ref().map(|d| (d.width, d.height)).unwrap_or((0, 0));
+            let gpu = virtio_pci_gpu::VirtioPciGpu::with_size(PCI_GPU_GSI, dw, dh);
             pc_display_fb = Some(gpu.shared_fb());
             br.add(0, 3, 0, Box::new(gpu));
         }

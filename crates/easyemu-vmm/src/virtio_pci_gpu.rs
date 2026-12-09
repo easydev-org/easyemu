@@ -29,12 +29,9 @@ pub struct VirtioPciGpu {
 }
 
 impl VirtioPciGpu {
-    pub fn new(gsi: u32) -> Self {
-        VirtioPciGpu {
-            core: GpuCore::new(),
-            queue_select: 0,
-            gsi,
-        }
+    pub fn new(gsi: u32) -> Self { Self::with_size(gsi, crate::virtio_gpu::DEFAULT_W, crate::virtio_gpu::DEFAULT_H) }
+    pub fn with_size(gsi: u32, w: u32, h: u32) -> Self {
+        VirtioPciGpu { core: GpuCore::with_size(w, h), queue_select: 0, gsi }
     }
 
     /// Share the framebuffer with a display backend (VNC).
