@@ -95,6 +95,16 @@ pub(crate) fn apply_cpu_model_n(
             continue;
         }
         match e.function {
+            // LEAF 0xD (XSAVE): pass KVM's layout through (it must match the real XSAVE area), BUT mask
+            // subleaf 1 (EAX = supported XCR0 bits / feature bitmap) to drop XSAVES (bit3). qemu's
+            // Skylake-Client model reports XSAVE Features=0x7 (XSAVEOPT|XSAVEC|XINUSE); the raw host
+            // (Xeon Ice Lake) reports 0xf (+XSAVES). FreeBSD sees XSAVES and uses the supervisor
+            // XSAVES/XRSTORS path, which faults (#UD -> SIGILL) because our vCPU's XCR0/XSS config does
+            // not actually enable it. MEASURED: every early rc binary (kenv, sysctl, dumpon) exited on
+            // signal 4 with the host's 0xf; qemu with the masked 0x7 boots to login on the same disk.
+            0xd if e.index == 1 => {
+                e.eax &= !(1 << 3); // clear XSAVES
+            }
             0x0 => {
                 have_max = true;
                 // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
@@ -112,7 +122,13 @@ pub(crate) fn apply_cpu_model_n(
                 // during secondary bringup; the two leaves must agree.
                 e.ebx = 0x0000_0800 | ((ncpus.max(1) & 0xff) << 16) | ((apic_id & 0xff) << 24);
                 // ECX: Skylake-Client set, AND'd with KVM's, plus OSXSAVE + (gated) TSC_DEADLINE.
-                let model_ecx: u32 = 0x7ffa_3203 & !(if tsc_deadline { 0 } else { 1 << 24 });
+                let mut model_ecx: u32 = 0x7ffa_3203 & !(if tsc_deadline { 0 } else { 1 << 24 });
+                // DIAG: EASYEMU_NO_AVX2 also clears AVX(28)/FMA(12)/F16C(29)/XSAVE(26)/OSXSAVE(27)
+                // to drop the guest to an SSE2 baseline, testing whether the early-rc SIGILLs are
+                // AVX/YMM-state related (KVM XCR0/leaf-0xD mismatch under our Skylake model).
+                if std::env::var_os("EASYEMU_NO_AVX2").is_some() {
+                    model_ecx &= !((1 << 28) | (1 << 12) | (1 << 29) | (1 << 26) | (1 << 27));
+                }
                 e.ecx = (e.ecx & model_ecx) | (1 << 31) /* hypervisor present */;
                 if tsc_deadline {
                     e.ecx |= 1 << 24;
@@ -184,8 +200,26 @@ pub(crate) fn apply_cpu_model_n(
                     continue;
                 }
                 if e.index == 0 {
-                    // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's.
-                    e.ebx &= 0x001c_07a9;
+                    // EBX: Skylake-Client v4 (no HLE/RTM), AND'd with KVM's. DIAG: EASYEMU_NO_AVX2
+                    // also clears AVX2(bit5)/BMI1(bit3)/BMI2(bit8) to test whether the guest's SIGILL
+                    // in early rc binaries (kenv, dumpon) is due to an AVX2/BMI instruction faulting.
+                    let mut mask = 0x001c_07a9u32;
+                    if std::env::var_os("EASYEMU_NO_AVX2").is_some() {
+                        mask &= !((1 << 5) | (1 << 3) | (1 << 8));
+                    }
+                    // DIAG: EASYEMU_NO_FSGSBASE clears FSGSBASE (bit0) — FreeBSD libc may use
+                    // RDFSBASE/WRFSBASE for TLS; if the vCPU advertises it but KVM can't execute it,
+                    // every dynamic binary faults with SIGILL.
+                    if std::env::var_os("EASYEMU_NO_FSGSBASE").is_some() {
+                        mask &= !(1 << 0);
+                    }
+                    // DIAG: EASYEMU_SAFE_CPU drops leaf7 EBX to 0 (no BMI/AVX2/SMEP/SMAP/INVPCID/
+                    // RDSEED/ADX/FSGSBASE) to reach a baseline where a SIGILLing rc binary can be
+                    // bisected against.
+                    if std::env::var_os("EASYEMU_SAFE_CPU").is_some() {
+                        mask = 0;
+                    }
+                    e.ebx &= mask;
                     // ECX/EDX: Skylake-Client has almost nothing here. MEASURED: the host's
                     // leaf 7 ECX carries LA57 (bit 16, 5-level paging), which a Skylake does NOT
                     // have. FreeBSD saw LA57, set CR4.LA57 and CR3 to a 5-level table, and KVM

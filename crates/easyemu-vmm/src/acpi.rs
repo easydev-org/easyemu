@@ -217,11 +217,10 @@ pub fn build_with_pci(
         if tpm {
             inner.extend_from_slice(&aml_tpm(0xFED4_0000, 0x1000, 8));
         }
-        // COM1 16550A UART (PNP0501) at 0x3F8, IRQ4. Without a DSDT entry for the serial device, Linux's
-        // serial8250 never probes the legacy UART on this (ACPI) machine, so /dev/ttyS0 is never created
-        // and systemd's serial-getty@ttyS0 waits forever ("Expecting device dev-ttyS0.device"). qemu's
-        // microvm describes the serial port in ACPI and the guest gets a working ttyS0. Add it here.
-        if ecam.is_none() {
+        // COM1 16550A UART (PNP0501). For the pc/PCI machine it is nested under PCI0.LPCB (see
+        // aml_lpc_with_serial) so FreeBSD's acpi_io_range accepts its _CRS; for the microvm (no PCI
+        // host bridge) keep a direct \_SB.COM1 so Linux's serial8250 still finds /dev/ttyS0.
+        if ecam.is_none() && std::env::var_os("EASYEMU_NO_COM1").is_none() {
             inner.extend_from_slice(&aml_serial());
         }
         // Fixed-feature power button (PNP0C0C), matching qemu microvm's acpi_dsdt_add_power_button.
@@ -639,14 +638,18 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         res.extend_from_slice(&0u32.to_le_bytes()); // translation
         res.extend_from_slice(&win_len.to_le_bytes());
     }
-    // I/O port range (large item 0x87 WordIO is complex; use IO (small item 0x47) fixed range
-    // 0x1000..0xFFFF). IO small item: tag 0x47, len 7: info(1), min u16, max u16, align u8, len u8.
+    // I/O port range: the whole 16-bit ISA I/O space 0x0000..0xFFFF. A PCI host bridge must declare an
+    // I/O window that COVERS every legacy ISA/COM1 port a child device claims (COM1 at 0x3F8, i8042 at
+    // 0x60, PIT at 0x40 ...). The old code declared min=0x1000, max=0xFFFF with length=1, so FreeBSD's
+    // ACPI host bridge rejected COM1 (0x3F8 < 0x1000) as "unknown: I/O range not supported" and never
+    // attached uart0 -> /dev/ttyu0 missing -> rc/getty stalled.
+    // IO small item (tag 0x47), 7 data bytes: decode(1) min u16 max u16 align u8 len u8.
     res.push(0x47);
-    res.push(0x01); // decode=16-bit? info: bit0=decode
-    res.extend_from_slice(&0x1000u16.to_le_bytes()); // min
+    res.push(0x01); // decode: 16-bit I/O
+    res.extend_from_slice(&0x0000u16.to_le_bytes()); // min
     res.extend_from_slice(&0xFFFFu16.to_le_bytes()); // max
     res.push(0x01); // alignment
-    res.push(0x01); // length
+    res.push(0x00); // length 0 => whole [min,max] window
     res.push(0x79);
     res.push(0x00); // EndTag
 
@@ -694,6 +697,11 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     body.push(0x08);
     body.extend_from_slice(b"_PRT");
     body.extend_from_slice(&aml_pci_prt(pci_irqs));
+    // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
+    // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
+    if std::env::var_os("EASYEMU_NO_COM1").is_none() {
+        body.extend_from_slice(&aml_lpc_with_serial());
+    }
 
     let name = b"PCI0";
     let content_len = name.len() + body.len();
@@ -953,12 +961,18 @@ fn aml_ged(ged_gsi: u32) -> Vec<u8> {
 /// which systemd's serial-getty@ttyS0 needs.
 fn aml_serial() -> Vec<u8> {
     let mut body = Vec::new();
-    // Name(_HID, "PNP0501")
+    // Name(_HID, EISAID("PNP0501")) -- qemu/ACPICA encode this as the DWORD 0x0501D041, not the string.
+    // FreeBSD's acpi_match_hid matches the integer form exactly; use it to match qemu byte-for-byte.
     body.push(0x08);
     body.extend_from_slice(b"_HID");
-    body.push(0x0D);
-    body.extend_from_slice(b"PNP0501");
-    body.push(0x00);
+    body.push(0x0C);
+    body.extend_from_slice(&0x0501_D041u32.to_le_bytes());
+    // Name(_STA, 0x0F): device present, enabled, shown in UI, functioning. Without an explicit _STA,
+    // some ACPI drivers treat a device with only _HID/_CRS as not-present and skip binding uart.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
     // Name(_UID, 1)
     body.push(0x08);
     body.extend_from_slice(b"_UID");
@@ -966,12 +980,16 @@ fn aml_serial() -> Vec<u8> {
     body.push(0x01);
     // _CRS: IO(0x3F8-0x3FF) + IRQ(4)
     let mut res = Vec::new();
-    // IO Port descriptor (0x47): IO decode, min 0x3F8, max 0x3FF, align 0, len 8
+    // IO Port Descriptor is a SMALL resource item: tag 0x47 = 0b0100_0111 (bit7=0 small; bits6:3=1000
+    // = IO Port type; bits2:0=7 = 7 data bytes). Payload: decode(1) min(2) max(2) align(1) len(1).
+    // Generic I/O Port Descriptor (small item tag 0x47, 7 data bytes): decode(1) min(2) max(2)
+    // align(1) len(1). decode=0 (16-bit), align=1, len=8 => the standard fixed 8-byte COM1 range that
+    // FreeBSD's acpi_io_range()/qemu both use. (10-bit decode, or align/len=0, are rejected.)
     res.push(0x47);
-    res.push(0x01); // IO decode
+    res.push(0x01); // decode: 1 = 16-bit I/O (FreeBSD ACPI_DECODE_16; 2 would be 10-bit, 0 invalid)
     res.extend_from_slice(&0x3F8u16.to_le_bytes());
     res.extend_from_slice(&0x3FFu16.to_le_bytes());
-    res.push(0x00); // alignment
+    res.push(0x01); // alignment = 1
     res.push(0x08); // length = 8
                     // IRQ descriptor (0x22 = IRQNoFlags small resource): a 2-byte IRQ MASK, not an IRQ number.
                     // IRQ4 => mask (1 << 4) = 0x0010. (Writing 4 here sets bit 2 = IRQ2, the PIC cascade — which is
@@ -980,11 +998,21 @@ fn aml_serial() -> Vec<u8> {
     res.extend_from_slice(&(1u16 << 4).to_le_bytes());
     res.push(0x79);
     res.push(0x00); // EndTag
+    // _CRS = Buffer { resource-template }. AML BufferOp grammar is:
+    //   0x11 PkgLength BufferSize ByteList
+    // so we MUST include the BufferSize term (0x0A <len> = one-byte integer constant) before the raw
+    // resource bytes; PkgLength covers BufferSize + ByteList. Two earlier bugs broke COM1: the IO
+    // descriptor used the wrong tag (0x47, a small-resource header) instead of the Large IO Port tag
+    // (0x87, len 7), and PkgLength omitted the BufferSize term. FreeBSD's strict ACPI parser then
+    // logged "unknown: I/O range not supported" + "AE_AML_..." and never attached uart0.
+    //   0x87 0x07 0x01 <min u16> <max u16> <align> <len>   (IO Port Descriptor, 16-bit decode)
+    //   0x22 0x10 0x00                                     (IRQNoFlags{4}, 2-byte IRQ mask)
+    //   0x79 0x00                                          (EndTag)
     let mut crs = Vec::new();
-    crs.push(0x11);
-    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
-    crs.push(0x0A);
-    crs.push(res.len() as u8);
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len())); // BufferSize (0x0A+byte) + ByteList
+    crs.push(0x0A); // BytePrefix for the BufferSize integer constant
+    crs.push(res.len() as u8); // BufferSize = number of resource bytes
     crs.extend_from_slice(&res);
     body.push(0x08);
     body.extend_from_slice(b"_CRS");
@@ -1000,7 +1028,62 @@ fn aml_serial() -> Vec<u8> {
     dev
 }
 
-/// Build the fixed-feature hardware power button device `\_SB.PWRB` (PNP0C0C), mirroring qemu
+/// Wrap a set of already-encoded child Device nodes in a parent Device node `name` with extra `body`
+/// items (e.g. `_ADR`, `_HID`). Mirrors the AML `Device(name) { body children }` shape.
+fn aml_device(name: &[u8], body: &[u8], children: &[u8]) -> Vec<u8> {
+    let mut content = Vec::new();
+    content.extend_from_slice(body);
+    content.extend_from_slice(children);
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82); // ExtOp Device
+    dev.extend_from_slice(&aml_pkg_length(name.len() + content.len()));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&content);
+    dev
+}
+
+/// Build the LPC/ISA bridge device `\_SB.PCI0.LPCB` (PCI device 0x1F.0, `_ADR 0x001F0000`) and nest
+/// COM1 under it, exactly as qemu's q35 DSDT does. WHY NEST: a serial device declared directly under
+/// \_SB has no parent I/O-space window, so FreeBSD's acpi_io_range() rejects its _CRS with "unknown:
+/// I/O range not supported" and never attaches uart0 (-> /dev/ttyu0 missing -> getty/rc stalls). Under
+/// the LPC bridge (which owns the legacy I/O window) the range is valid and uart0 attaches.
+fn aml_lpc_with_serial() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_ADR, 0x001F0000)  -- PCI device 0x1F function 0 (the ICH9 LPC bridge)
+    body.push(0x08);
+    body.extend_from_slice(b"_ADR");
+    body.extend_from_slice(&0x001F_0000u32.to_le_bytes());
+    // Name(_HID, "PNP0A06") -- generic ISA bridge so FreeBSD creates an ISA bus under it.
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0A06");
+    body.push(0x00);
+    // Name(_CRS): the legacy I/O window this bridge owns (0x0000..0xFFFF). A child device (COM1) may
+    // only claim an I/O range that lies inside a parent bridge's window; this is what makes FreeBSD's
+    // acpi_io_range() accept COM1's _CRS. Small IO descriptor 0x47: decode, min, max, align, len.
+    let mut res = Vec::new();
+    res.push(0x47);
+    res.push(0x01); // decode: 1 = 16-bit I/O
+    res.extend_from_slice(&0x0000u16.to_le_bytes());
+    res.extend_from_slice(&0x03FFu16.to_le_bytes()); // covers COM1 (0x3F8..0x3FF)
+    res.push(0x01); // align
+    res.push(0x00); // len 0 => whole [min,max] window (0x0..0x3FF)
+    res.push(0x79);
+    res.push(0x00); // EndTag
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    let children = aml_serial();
+    aml_device(b"LPCB", &body, &children)
+}
 /// microvm's `acpi_dsdt_add_power_button`. The kernel's acpi button driver binds it and routes the
 /// PM1 power-button event (handled by `acpi_pm`) to systemd-logind for a clean poweroff.
 fn aml_power_button() -> Vec<u8> {
@@ -1647,3 +1730,21 @@ mod extra_dsdt_tests {
         assert!(contains(b"_S5_"), "_S5 package (4-char padded name)");
     }
 }
+
+#[cfg(test)]
+mod serial_check {
+    use super::*;
+    #[test]
+    fn serial_present_in_pc_dsdt() {
+        let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff });
+        let acpi = build_with_pci(1, 24, &[], ecam, Some(0x608), &[], false);
+        let pos = acpi.tables.windows(7).position(|w| w == b"PNP0501");
+        // _HID is now the EISAID integer 0x0501D041 (qemu form), so look for the LPCB + the COM1 HID bytes.
+        let has_lpcb = acpi.tables.windows(4).any(|w| w == b"LPCB");
+        let hid = 0x0501_D041u32.to_le_bytes();
+        let has_hid = acpi.tables.windows(4).any(|w| w == hid);
+        assert!(has_lpcb && has_hid, "COM1 (PNP0501 EISAID) must be under LPCB in the pc/ECAM DSDT");
+    }
+}
+
+

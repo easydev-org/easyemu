@@ -3380,13 +3380,18 @@ impl MicroVm {
                 e.ecx |= 1 << 31;
             }
         }
-        cpumodel::apply_cpu_model_n(
-            entries,
-            TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            self.vcpus as u32,
-            tsc_khz.unwrap_or(0),
-        );
+        // DIAG: EASYEMU_HOST_CPU skips the forced Skylake model and passes the host-supported CPUID
+        // straight through (qemu `-cpu host` equivalent), to A/B whether the forced model breaks the
+        // guest. Only the hypervisor bit is kept (set above).
+        if std::env::var_os("EASYEMU_HOST_CPU").is_none() {
+            cpumodel::apply_cpu_model_n(
+                entries,
+                TSC_DEADLINE_OK.load(std::sync::atomic::Ordering::Relaxed),
+                0,
+                self.vcpus as u32,
+                tsc_khz.unwrap_or(0),
+            );
+        }
         // = KVM PV TIMING INFO (CPUID 0x40000010): TSC + local-APIC bus frequency ==========
         // MEASURED/参照 CH (arch/src/x86_64/mod.rs): the host's KVM supported-CPUID does NOT include
         // 0x40000010; Cloud Hypervisor APPENDS it explicitly with EAX=tsc_khz, EBX=1000000 (KVM's
