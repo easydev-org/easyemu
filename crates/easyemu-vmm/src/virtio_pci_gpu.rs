@@ -258,6 +258,15 @@ impl PciDevice for VirtioPciGpu {
     }
 
     fn config_caps(&self) -> Option<Vec<u8>> {
+        // Capability chain laid out EXACTLY like the working virtio-blk device:
+        //   COMMON(0x40,16) -> NOTIFY(0x50,20) -> ISR(0x64,16) -> DEVICE_CFG(0x74,16)
+        // All vendor caps live in BAR0. OVMF's VirtioPciDeviceDxe walks this chain; a correct,
+        // non-overlapping chain is required for it to bind the device. (The previous hand-packed
+        // chain had inconsistent next-offsets and could confuse the walker.)
+        let common_at: u8 = 0x40;
+        let notify_at: u8 = common_at + 16; // 0x50
+        let isr_at: u8 = notify_at + 20;    // 0x64
+        let device_at: u8 = isr_at + 16;    // 0x74
         let cap = |cfg_type: u8, off: u32, len: u32, next: u8| {
             let mut c = vec![0u8; 16];
             c[0] = 0x09; // PCI_CAP_ID_VNDR
@@ -269,19 +278,15 @@ impl PciDevice for VirtioPciGpu {
             c[12..16].copy_from_slice(&len.to_le_bytes());
             c
         };
-        let mut caps = Vec::new();
-        caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, 0x50));
+        let mut caps: Vec<u8> = Vec::new();
+        caps.extend_from_slice(&cap(1, COMMON_OFF as u32, 0x40, notify_at));
         {
-            let mut c = cap(2, NOTIFY_OFF as u32, 0x100, 0x60);
+            let mut c = cap(2, NOTIFY_OFF as u32, 0x100, isr_at);
             c[2] = 20;
             c.extend_from_slice(&1u32.to_le_bytes()); // notify_off_multiplier
             caps.extend_from_slice(&c);
         }
-        let isr_at = 0x50 + 20; // 0x64
-        let dev_at = isr_at + 16; // 0x74
-        let notify_next_pos = 0x50 - 0x40 + 1;
-        caps[notify_next_pos] = isr_at as u8;
-        caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, dev_at as u8));
+        caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
         caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
         Some(caps)
     }

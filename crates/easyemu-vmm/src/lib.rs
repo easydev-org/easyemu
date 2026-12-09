@@ -2728,10 +2728,16 @@ impl MicroVm {
         fwc.set_ram_size(mem_size);
         // Firmware console selection (FW_CFG_NOGRAPHIC): no display -> serial console on COM1.
         fwc.set_nographic(config.display.is_none());
-        // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console terminal to
-        // ConOut. Without this OVMF has no UEFI serial console handle, so it never writes COM1 even
-        // with nographic set. 0x3F8 = COM1.
-        fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
+        // edk2 OvmfPkg reads "etc/sercon-port" (u16 LE I/O port) to add a serial console to ConOut.
+        // We add it ONLY when there is no graphics display (nographic). With a display present we want
+        // OVMF to use the VIRTIO-GPU graphics console so its GOP (and the Windows boot manager's early
+        // graphical output) actually renders to our framebuffer; adding sercon alongside graphics made
+        // OVMF prefer the serial console and never paint the GPU (measured: UEFI Shell + Windows both
+        // drawn nothing to the 1920x1080 framebuffer -> black). Keep serial output for the log by ALSO
+        // keeping the debug console where possible, but graphics must be the ConOut head.
+        if config.display.is_none() {
+            fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
+        }
         fwc.set_e820(&[
             (0, 0x9_FC00, 1),                                      // low RAM
             (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
