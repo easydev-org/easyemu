@@ -648,9 +648,11 @@ impl Nvme {
         self.irq_pending = true;
         if self.msi_enabled {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
+            if std::env::var_os("EASYEMU_NVMSI").is_some() { eprintln!("NVCOMP MSI addr={:#x} data={:#x}", self.msi_addr, self.msi_data); }
         } else {
             // No MSI: assert the level INTx line so a guest using the PCI interrupt (macOS NVMe) wakes.
             self.intx_asserted = true;
+            if std::env::var_os("EASYEMU_NVMSI").is_some() { eprintln!("NVCOMP INTX qid={}", cqi); }
         }
     }
 }

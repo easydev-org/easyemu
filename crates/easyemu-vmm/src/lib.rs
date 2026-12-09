@@ -780,7 +780,7 @@ impl Devices {
                 // 0, not DLAB) is forwarded by the crate to the shared serial-log sink; every other
                 // register (IER/FCR/LCR/MCR/SCR/DLL/DLM) is latched so a driver that reads it back
                 // sees a consistent chip.
-                if let Some(off) = uart8250::port_offset(addr) {
+                if let Some(off) = if std::env::var_os("EASYEMU_NO_UART").is_some() { None } else { uart8250::port_offset(addr) } {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         // Polled 16550A: THR (offset 0) -> serial file; all else ignored. Forces a
                         // driver that would use IRQs onto pure polling (IER always reads 0).
@@ -971,7 +971,7 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
-                if let Some(off) = uart8250::port_offset(addr) {
+                if let Some(off) = if std::env::var_os("EASYEMU_NO_UART").is_some() { None } else { uart8250::port_offset(addr) } {
                     if tracing::enabled!(tracing::Level::DEBUG) {
                         // Polled: LSR(5)=THRE|TEMT (+DR if rx pending); IER(1)=0; RBR(0)=rx byte;
                         // IIR(2)=no-int; else 0.
