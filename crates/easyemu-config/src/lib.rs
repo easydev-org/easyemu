@@ -139,6 +139,12 @@ pub struct MachineConfig {
     /// Create the in-kernel 8254 PIT (required for TSC calibration on the in-kernel irqchip path).
     #[serde(default = "default_true")]
     pub pit: bool,
+    /// Answer legacy PCI config-address (0xCF8) reads with the latched address so a kernel built
+    /// WITHOUT MMCONFIG support (e.g. the Android-x86/BlissOS kernel) discovers PCI devices via
+    /// mechanism #1. Default false: some Linux kernels (Waydroid's Debian initramfs) misbehave when
+    /// 0xCF8 read-back is present, so this is opt-in per machine. See lib.rs PCI legacy config read.
+    #[serde(default)]
+    pub legacy_pci_config: bool,
     /// Interrupt-controller model. `kernel` (default) or `split`.
     #[serde(default)]
     pub irqchip: Irqchip,

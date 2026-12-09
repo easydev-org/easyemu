@@ -405,6 +405,8 @@ pub struct Devices {
     hpet: hpet::Hpet,
     /// True when the pc machine should service HPET at 0xfed00000 (microvm uses ioapic2 there instead).
     hpet_enabled: bool,
+    /// Answer legacy PCI CF8 reads (opt-in; see MachineConfig::legacy_pci_config).
+    legacy_pci_config: bool,
     /// Userspace IOAPIC0 at 0xfec00000 for split-irqchip (KVM drops the in-kernel one). Serviced via
     /// MMIO below; drives GSI 0-23 (PIT timer GSI2, GED GSI9, ...). Always present but only read/written
     /// when split is enabled (otherwise KVM's in-kernel IOAPIC handles it).
@@ -864,6 +866,24 @@ impl Devices {
                         *b = sig.get(rel + k).copied().unwrap_or(0);
                     }
                     return ExitAction::Continue;
+                }
+                // = PCI legacy config ADDRESS read (0xCF8..0xCFB) ======================
+                // Linux's pci_conf1_detect() writes an address to 0xCF8 then reads it back; a kernel
+                // built WITHOUT (or failing) MMCONFIG support (e.g. the Android-x86/BlissOS kernel,
+                // which prints 'PCI: Fatal: No config space access function found') relies entirely on
+                // this legacy mechanism #1 to find any PCI device. We previously handled only the
+                // WRITE, so the read-back returned all-ones and the probe failed. Return the latched
+                // address, honoring the byte lane for 1/2/4-byte accesses (some probes read CF8 a byte
+                // or word at a time). The latch is only meaningful once a 4-byte write set it.
+                if let Some(br) = self.pci.as_ref() {
+                    if self.legacy_pci_config && (pci::CONFIG_ADDRESS..pci::CONFIG_ADDRESS + 4).contains(&addr) {
+                        let lane = (addr - pci::CONFIG_ADDRESS) as usize;
+                        let v = br.addr_latch.to_le_bytes();
+                        for (k, b) in data.iter_mut().enumerate() {
+                            *b = v.get(lane + k).copied().unwrap_or(0);
+                        }
+                        return ExitAction::Continue;
+                    }
                 }
                 // = PCI legacy config data read (0xCFC..0xCFF) ==========================
                 if let Some(br) = self.pci.as_mut() {
@@ -2524,6 +2544,7 @@ impl MicroVm {
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
                 hpet_enabled: false,
+                legacy_pci_config: false,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
@@ -2863,6 +2884,7 @@ impl MicroVm {
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
                 hpet_enabled: true,
+                legacy_pci_config: config.legacy_pci_config,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
@@ -3113,6 +3135,7 @@ impl MicroVm {
                 ioapic2: ioapic::IoApic2::new(),
                 hpet: hpet::Hpet::new(),
                 hpet_enabled: true,
+                legacy_pci_config: config.legacy_pci_config,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
