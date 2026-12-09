@@ -4724,6 +4724,40 @@ impl MicroVm {
                     }
                 }
             }
+            // DEADLINE-AWARE HOST TIMER INJECTION (EASYEMU_TSD_INJECT): bypass APICv's undelivered
+            // virtual-APIC timer by injecting the guest's own LVT-timer vector via KVM_SIGNAL_MSI once
+            // its TSC-deadline has actually elapsed. MEASURED: with APICv on, KVM accepts the timer
+            // vector into the virtual-APIC IRR but never injects it to the guest. Only fires when the
+            // deadline genuinely passed (tsc >= tscdl) and is still armed (tscdl != 0), once per arming.
+            if std::env::var_os("EASYEMU_TSD_INJECT").is_some() {
+                use kvm_bindings::{kvm_msr_entry, Msrs};
+                let rd = |idx: u32| -> u64 {
+                    Msrs::new(1).ok().and_then(|mut m| {
+                        m.as_mut_slice()[0] = kvm_msr_entry { index: idx, reserved: 0, data: 0 };
+                        vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data)
+                    }).unwrap_or(0)
+                };
+                let tscdl = rd(0x6e0);
+                let tsc = rd(0x10);
+                static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                if tscdl != 0 && tsc >= tscdl
+                    && LAST.swap(tscdl, std::sync::atomic::Ordering::Relaxed) != tscdl
+                {
+                    if let Ok(l) = vcpu.get_lapic() {
+                        let lvt = u32::from_le_bytes([l.regs[0x320] as u8, l.regs[0x321] as u8, l.regs[0x322] as u8, l.regs[0x323] as u8]);
+                        let vec = lvt & 0xff;
+                        if vec >= 0x20 {
+                            #[repr(C)]
+                            struct Msi { alo: u32, ahi: u32, data: u32, flags: u32, devid: u32, pad: [u8; 12] }
+                            let msi = Msi { alo: 0xFEE0_0000, ahi: 0, data: vec, flags: 0, devid: 0, pad: [0; 12] };
+                            const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5;
+                            use std::os::unix::io::AsRawFd;
+                            let rc = unsafe { libc::ioctl(self.vm.as_raw_fd(), KVM_SIGNAL_MSI as _, &msi as *const Msi) };
+                            eprintln!("TSD_INJECT tsc={:#x} tscdl={:#x} vec={:#x} rc={}", tsc, tscdl, vec, rc);
+                        }
+                    }
+                }
+            }
             // LAPIC/TIMER SNAPSHOT (EASYEMU_LAPICLOG): dump the BSP LVT-timer / initial / current count
             // and TSC-deadline MSR every ~2000 iterations, to compare LAPIC timer programming between a
             // working boot (illumos) and a stalled one (FreeBSD: idle cpu0 waiting for a tick).
