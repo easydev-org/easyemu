@@ -859,22 +859,6 @@ impl Devices {
                     }
                     return ExitAction::Continue;
                 }
-                // = PCI legacy config address read (0xCF8..0xCFB) =====================
-                // Linux's pci_conf1_detect() writes an address to 0xCF8 then reads it back and
-                // requires the exact value (with bit 31 set) to confirm mechanism #1 exists. We only
-                // handled the WRITE, so the read-back fell through to "unmodeled" (0), pci_direct_init
-                // failed, and early x86 kernels that probe CF8 before ACPI/ECAM printed
-                // "PCI: Fatal: No config space access function found" and never enumerated the bus
-                // (BlissOS: no virtio-blk -> "Detecting Android-x86..." forever).
-                if let Some(br) = self.pci.as_ref() {
-                    if addr == pci::CONFIG_ADDRESS && data.len() == 4 {
-                        let v = br.addr_latch;
-                        for (i, b) in data.iter_mut().enumerate() {
-                            *b = (v >> (8 * i)) as u8;
-                        }
-                        return ExitAction::Continue;
-                    }
-                }
                 // = PCI legacy config data read (0xCFC..0xCFF) ==========================
                 if let Some(br) = self.pci.as_mut() {
                     if (pci::CONFIG_DATA..pci::CONFIG_DATA + 4).contains(&addr) {
@@ -2758,7 +2742,7 @@ impl MicroVm {
             (0, 0x9_FC00, 1),                                      // low RAM
             (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
             (0x10_0000, mem_size - 0x10_0000, 1),                  // RAM from 1MiB
-            (0xE000_0000, 0x1000_0000, 2),                         // ECAM reserved (256 MiB, bus 00-ff)
+            (0xE000_0000, 0x1000_0000, 2),                         // ECAM reserved (256 MiB, matches MCFG)
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
         ]);
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).
