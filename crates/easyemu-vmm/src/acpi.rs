@@ -185,6 +185,25 @@ pub fn build_with_pci(
             flags: 0,
         });
     }
+    // qemu q35 additionally emits overrides for the PCI legacy IRQs 5/9/10/11 as level-triggered,
+    // active-high (flags 0x000D = polarity 1<<1 | trigger 1<<3 | reserved... actually ISO flags:
+    // bit1 = 1 means active-LOW, bit3 = 1 means LEVEL). qemu uses high-level for these: polarity
+    // default (bit1=0), trigger=level (bit3=1) -> flags 0x000D sets bits 0,2,3? qemu passes 0x000D
+    // (MPS_INTTRIG_LEVEL|MP_IRQ_POLARITY? ) — use 0x000D to match qemu's `ACPI INT_SRC_OVR (bus 0
+    // bus_irq X global_irq X high level)` lines. These matter for PCI INTx routing on Windows.
+    // Only the PC machine (pm_tmr set = legacy IRQs exist) emits them.
+    if pm_tmr.is_some() {
+        for irq in [5u8, 9, 10, 11] {
+            madt.add_structure(IsoOverride {
+                r#type: 2,
+                length: 10,
+                bus: 0,
+                source: irq,
+                gsi: irq as u32,
+                flags: 0x000D, // active-high, level-triggered (qemu: "high level")
+            });
+        }
+    }
     let mut madt_tbl: Vec<u8> = Vec::new();
     madt.to_aml_bytes(&mut madt_tbl);
     // The crate's MADT serializes a *complete* APIC table (its own 36-byte header + structures), so we
@@ -256,6 +275,9 @@ pub fn build_with_pci(
     // touching any queue ("failed to find virt queues"). EDK2's QemuFwCfgAcpiPlatform likewise reaches
     // the DSDT via the FADT pointer, so UEFI boots are also correct with this layout.
     let n_xsdt = if ecam.is_some() { 3 } else { 2 }; // FADT, MADT [, MCFG]  (DSDT is via FADT only)
+    // HPET is additionally listed in the XSDT for the PC machine (pm_tmr set); reserve one more slot so
+    // every table address below is laid out after the final XSDT length.
+    let n_xsdt = n_xsdt + if pm_tmr.is_some() { 1 } else { 0 };
     let xsdt_len = 36 + 8 * n_xsdt;
     let fadt_addr = TABLES_ADDR + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
@@ -265,7 +287,6 @@ pub fn build_with_pci(
     let dsdt_addr = madt_addr + madt_len;
 
     let fadt_tbl = build_fadt(&oem_id, dsdt_addr as u32, pm_tmr);
-
     // ---- MCFG (PCI ECAM), if a PCI host bridge is present ----
     let mcfg_tbl: Option<Vec<u8>> = ecam.as_ref().map(|e| {
         // struct acpi_mcfg_allocation (16 bytes): base u64, segment u16, bus_start u8, bus_end u8,
@@ -283,6 +304,40 @@ pub fn build_with_pci(
     let mcfg_addr = dsdt_addr + dsdt_tbl.len() as u64;
     let _ = &mcfg_tbl;
 
+    // ---- HPET (High Precision Event Timer) ACPI table + FADT HPET_BLK pointer, matching qemu q35.
+    // MEASURED: qemu's q35 ACPI exposes an HPET table at 0xFED00000 and the FADT points to it; both
+    // the Windows 10 HAL and Linux pick/fall back to HPET as a clocksource/clockevent. easyemu
+    // shipped none, so a guest that programs HPET could stall in timer/HAL init. Only for the PC
+    // machine (pm_tmr set). WAET ("Windows ACPI Emulated Timer") is a small signature-only table that
+    // tells Windows the FADT PM timer is reliable (qemu emits it); it is found by signature scan, not
+    // listed in the XSDT.
+    let hpet_present = pm_tmr.is_some();
+    let hpet_tbl: Option<Vec<u8>> = if hpet_present {
+        // struct acpi_hpet: 4 reserved bytes + event_timer_block_id (u32) + base_address GAS (12
+        // bytes: space_id=0 (memory), bit_width=0, bit_offset=0, access_size=0, address u64).
+        let mut body = Vec::new();
+        body.extend_from_slice(&0u32.to_le_bytes()); // reserved (block id low)
+        body.extend_from_slice(&0x8086_A201u32.to_le_bytes()); // event_timer_block_id (qemu value)
+        body.push(0); // GAS space id = system memory
+        body.push(0); // bit width
+        body.push(0); // bit offset
+        body.push(0); // access size
+        body.extend_from_slice(&crate::hpet::HPET_BASE.to_le_bytes());
+        Some(table(b"HPET", &oem_id, b"EASYEMHP", 1, &body))
+    } else {
+        None
+    };
+    let waet_tbl: Option<Vec<u8>> = if hpet_present {
+        // WAET: 36-byte header + 4-byte flags; emulate all timers (bit0 = ACPI PM timer, bit1 = HPET).
+        let mut body = Vec::new();
+        body.extend_from_slice(&0x3u32.to_le_bytes()); // ACPI PM timer + HPET emulated as advertised
+        Some(table(b"WAET", &oem_id, b"EASYEMWA", 1, &body))
+    } else {
+        None
+    };
+    let hpet_addr = mcfg_addr + mcfg_tbl.as_ref().map_or(0, |m| m.len()) as u64;
+    let waet_addr = hpet_addr + hpet_tbl.as_ref().map_or(0, |m| m.len()) as u64;
+
     // ---- XSDT: 64-bit pointers to every table EXCEPT the DSDT (reached via the FADT pointer). ----
     let mut xsdt_body = Vec::new();
     xsdt_body.extend_from_slice(&fadt_addr.to_le_bytes());
@@ -290,6 +345,12 @@ pub fn build_with_pci(
     if mcfg_tbl.is_some() {
         xsdt_body.extend_from_slice(&mcfg_addr.to_le_bytes());
     }
+    if hpet_tbl.is_some() {
+        xsdt_body.extend_from_slice(&hpet_addr.to_le_bytes());
+    }
+    let _ = waet_addr;
+    let n_listed = xsdt_body.len() / 8;
+    let _ = n_listed;
     let xsdt_tbl = table(b"XSDT", &oem_id, b"EASYEMXS", 1, &xsdt_body);
 
     let mut tables = Vec::new();
@@ -299,6 +360,12 @@ pub fn build_with_pci(
     tables.extend_from_slice(&dsdt_tbl);
     if let Some(m) = mcfg_tbl {
         tables.extend_from_slice(&m);
+    }
+    if let Some(h) = hpet_tbl {
+        tables.extend_from_slice(&h);
+    }
+    if let Some(w) = waet_tbl {
+        tables.extend_from_slice(&w);
     }
 
     let rsdp = build_rsdp(&oem_id, TABLES_ADDR);

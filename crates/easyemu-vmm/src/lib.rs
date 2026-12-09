@@ -23,6 +23,7 @@ pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod ged;
+pub mod hpet;
 pub mod i8042;
 pub mod ioapic;
 pub mod mptable;
@@ -399,6 +400,11 @@ pub struct Devices {
     ged: ged::Ged,
     /// Second IOAPIC (microvm): userspace-emulated at 0xfed00000; its RTEs deliver GSI 24+ as MSI.
     ioapic2: ioapic::IoApic2,
+    /// ACPI HPET at 0xfed00000 (pc machine), matching qemu q35. Shares the address with ioapic2, which
+    /// is only instantiated for the microvm, so the two never coexist.
+    hpet: hpet::Hpet,
+    /// True when the pc machine should service HPET at 0xfed00000 (microvm uses ioapic2 there instead).
+    hpet_enabled: bool,
     /// Userspace IOAPIC0 at 0xfec00000 for split-irqchip (KVM drops the in-kernel one). Serviced via
     /// MMIO below; drives GSI 0-23 (PIT timer GSI2, GED GSI9, ...). Always present but only read/written
     /// when split is enabled (otherwise KVM's in-kernel IOAPIC handles it).
@@ -1035,6 +1041,13 @@ impl Devices {
                     self.ged.read(addr, &mut data[..]);
                     return ExitAction::Continue;
                 }
+                // = ACPI HPET (pc machine) at 0xfed00000 ===============================
+                // MUST precede the ioapic2 check: both live at 0xfed00000, but HPET is only enabled on
+                // the pc machine while ioapic2 only exists for the microvm, so the flags are exclusive.
+                if self.hpet_enabled && hpet::Hpet::owns(addr) {
+                    self.hpet.read(addr - hpet::HPET_BASE, &mut data[..]);
+                    return ExitAction::Continue;
+                }
                 // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
                 if ioapic::IoApic2::owns(addr) {
                     self.ioapic2.read(addr, &mut data[..]);
@@ -1163,6 +1176,11 @@ impl Devices {
                         tracing::info!("guest requested reset via ACPI GED (unsupported)");
                         self.ged.reset = false;
                     }
+                    return ExitAction::Continue;
+                }
+                // = ACPI HPET (pc machine) at 0xfed00000 ===============================
+                if self.hpet_enabled && hpet::Hpet::owns(addr) {
+                    self.hpet.write(addr - hpet::HPET_BASE, data);
                     return ExitAction::Continue;
                 }
                 // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
@@ -2504,6 +2522,8 @@ impl MicroVm {
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
                 ioapic2: ioapic::IoApic2::new(),
+                hpet: hpet::Hpet::new(),
+                hpet_enabled: false,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
@@ -2841,6 +2861,8 @@ impl MicroVm {
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
                 ioapic2: ioapic::IoApic2::new(),
+                hpet: hpet::Hpet::new(),
+                hpet_enabled: true,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
@@ -3089,6 +3111,8 @@ impl MicroVm {
                 acpi_pm: acpi_pm::AcpiPm::new(),
                 ged: ged::Ged::new(),
                 ioapic2: ioapic::IoApic2::new(),
+                hpet: hpet::Hpet::new(),
+                hpet_enabled: true,
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
@@ -4385,7 +4409,7 @@ impl MicroVm {
         }
         // STALL WATCHDOG (diagnostic): if EASYEMU_STALL is set, kick the BSP + all AP threads with
         // SIGUSR1 when no vCPU exit has happened for ~8s, so each dumps its kernel stack in-thread.
-        if dbg_env("EASYEMU_STALL") {
+        if dbg_env("EASYEMU_STALL") || std::env::var_os("EASYEMU_STALL").is_some() {
             LAST_EXIT_MS.store(now_millis(), std::sync::atomic::Ordering::Relaxed);
             std::thread::spawn(move || loop {
                 std::thread::sleep(std::time::Duration::from_secs(2));
@@ -4575,7 +4599,7 @@ impl MicroVm {
             let run_result = vcpu.run();
             if let Err(e) = &run_result {
                 if e.errno() == libc::EINTR {
-                    if dbg_env("EASYEMU_STALL") {
+                    if dbg_env("EASYEMU_STALL") || std::env::var_os("EASYEMU_STALL").is_some() {
                         if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                             let stack = dump_kernel_stack_mem(&self.memory, sr.cr3, r.rsp, r.rip)
                                 .unwrap_or_default();
@@ -4643,6 +4667,15 @@ impl MicroVm {
                 }
             }
             let ex = run_result?;
+            if std::env::var_os("EASYEMU_EXITLOG2").is_some() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static C: AtomicU64 = AtomicU64::new(0);
+                let c = C.fetch_add(1, Ordering::Relaxed);
+                if c % 5 == 0 { // log every 5th exit to see ALL activity
+                    let k = match &ex { VcpuExit::IoIn(..)=>"IoIn", VcpuExit::IoOut(..)=>"IoOut", VcpuExit::MmioRead(..)=>"MmioRd", VcpuExit::MmioWrite(..)=>"MmioWr", VcpuExit::Hlt=>"Hlt", VcpuExit::Intr=>"Intr", VcpuExit::Shutdown=>"Shutdown", _=>"Other" };
+                    eprintln!("EX2 n={} {}", c, k);
+                }
+            }
             let is_internal_err = matches!(&ex, VcpuExit::InternalError);
             // Always-on exit accounting (one relaxed atomic bump; negligible on the exit path).
             metrics::global().record_exit(match &ex {
