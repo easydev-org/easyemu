@@ -43,7 +43,7 @@ match easyvm). Evidence screenshots in `docs/evidence-<distro>-1920x1080.png`.
 | Zorin OS 18.1 | desktop "Welcome to Zorin OS 18.1" (screenshot) |
 | Kubuntu 26.04 | serial `vmuser-desktop login:` + KDE Welcome Center (screenshot) |
 | Ubuntu 26.04.1 LTS | serial `vmuser-desktop login:` + GDM login (screenshot) |
-| CachyOS | (pulling) |
+| CachyOS | serial `vmuser-desktop login:` + KDE Plasma desktop (screenshot; Limine loader, cmdline console=ttyS0) |
 | Pop!_OS | (pulling) |
 
 **This was a console-visibility problem, not a boot failure.** The guest kernel always booted; its
