@@ -27,7 +27,7 @@ booted with `easyemu run --config <toml>` on the `kvmdev` pod (KVM, OVMF/UEFI).
 | OpenBSD | ✅ firmware→`BOOTX64`→`booting hd0a:/bsd`→kernel `entry point` (CPU ~100%) — OpenBSD console is VGA by design; its published smoke checks the screen, not serial |
 | NetBSD | ⛔ the published disk is **BIOS/MBR-only**. Re-made as UEFI (see below): OVMF loads and runs NetBSD's `bootx64.efi`, but it `#UD`s inside the loader unless the **full boot chain (`/boot` second stage) is in the ESP** — i.e. needs a properly install-made UEFI disk |
 
-### Linux (desktop) — 11/12 verified booting at 1920x1080 (full graphical desktop)
+### Linux (desktop) — 12/12 verified booting at 1920x1080 — ALL (full graphical desktop)
 All render at **1920x1080** via easyemu's built-in VNC + virtio-gpu (default size now 1920x1080 to
 match easyvm). Evidence screenshots in `docs/evidence-<distro>-1920x1080.png`.
 
@@ -44,7 +44,7 @@ match easyvm). Evidence screenshots in `docs/evidence-<distro>-1920x1080.png`.
 | Kubuntu 26.04 | serial `vmuser-desktop login:` + KDE Welcome Center (screenshot) |
 | Ubuntu 26.04.1 LTS | serial `vmuser-desktop login:` + GDM login (screenshot) |
 | CachyOS | serial `vmuser-desktop login:` + KDE Plasma desktop (screenshot; Limine loader, cmdline console=ttyS0) |
-| Pop!_OS | (pulling) |
+| Pop!_OS 26.04 LTS | serial `pop-os login:` + GDM login (screenshot; needs rootwait) |
 
 **This was a console-visibility problem, not a boot failure.** The guest kernel always booted; its
 console was on VGA. To get *serial* evidence, add `console=ttyS0` to the kernel cmdline. Two GRUB
