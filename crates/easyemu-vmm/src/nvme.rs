@@ -380,6 +380,9 @@ impl Nvme {
             } else {
                 self.io_cmd(opcode, prp1, prp2, cdw10, cdw11, cdw12, mem)
             };
+            if std::env::var_os("EASYEMU_NVMETR").is_some() {
+                eprintln!("NVME q={} op={:#x} cdw10={:#x} status={}", qid, opcode, cdw10, status);
+            }
             let cqid = cqid.unwrap_or(self.sqs[qi].cqid);
             self.finish_cq(cqid, self.sqs[qi].head, qid, cid, status, result, mem);
         }

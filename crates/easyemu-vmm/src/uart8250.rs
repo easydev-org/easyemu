@@ -57,6 +57,12 @@ impl Write for MutexFile {
         // synchronous flush() on EVERY byte starves the guest (it spends all time in io_serial_out and
         // never reaches login — MEASURED). Write to the file buffer only; the OS flushes on its own.
         f.write_all(buf)?;
+        // Optional per-write flush (EASYEMU_SERIAL_FLUSH=1) so a diagnostic run can see a guest that
+        // floods its console (macOS XNU) actually advance; off by default to avoid starving the guest
+        // (see the note above).
+        if std::env::var_os("EASYEMU_SERIAL_FLUSH").is_some() {
+            let _ = f.flush();
+        }
         Ok(buf.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
