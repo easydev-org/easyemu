@@ -4573,12 +4573,6 @@ impl MicroVm {
                 }
             }
             let run_result = vcpu.run();
-            // EINTR IS ALWAYS A "GO BACK AND DRIVE IRQS", NOT AN ERROR. We break KVM_RUN on purpose to
-            // wake a HLT-parked vCPU: (a) the diagnostic stall watchdog, and (b) INPUT — when VNC pushes
-            // key/mouse events the run loop must leave KVM_RUN to drain the queue into the virtio-input
-            // event queue and raise the input IRQ (the guest is otherwise parked in select()/HLT and the
-            // queue would never be drained). `continue` returns to the top of the loop, which calls
-            // drive_irq_lines() and then re-enters KVM_RUN.
             if let Err(e) = &run_result {
                 if e.errno() == libc::EINTR {
                     if dbg_env("EASYEMU_STALL") {
