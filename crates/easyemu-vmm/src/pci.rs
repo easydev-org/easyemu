@@ -115,8 +115,32 @@ impl PciDevice for LpcBridge {
 /// stops at 0:00.0 if it reads all-ones there (it concludes there is no PCI bus); q35 exposes a
 /// host bridge at that slot, so we do too. It is a class-0x06 (bridge) / subclass-0x00 (host) device
 /// with no BARs (config space only).
-pub struct HostBridge;
+pub struct HostBridge {
+    /// q35 MCH PAM (Programmable Attribute Map) registers, config 0x80..=0x92 (19 bytes). A legacy
+    /// BIOS (SeaBIOS) writes these to shadow/map the BIOS ROM area (0xC0000..0x100000) into RAM for
+    /// execute-in-place. Value 0x33 = read/write RAM (shadowed); 0x00 = ROM. We latch whatever the
+    /// BIOS writes and read it back, which is enough for it to believe the remap succeeded.
+    pam: [u8; 0x13],
+}
+impl Default for HostBridge {
+    fn default() -> Self { Self::new() }
+}
+impl HostBridge {
+    pub fn new() -> Self {
+        // Reset default: PAM0 (0x80) reads 0x00, PAM1..6 (0x81..0x92) default to 0x00 (ROM) except
+        // PAM0 upper nibble; q35 resets these to 0. Use 0x00; the BIOS programs them.
+        HostBridge { pam: [0u8; 0x13] }
+    }
+    /// True when config offset `off` is in the PAM range.
+    fn is_pam(off: u8) -> bool { (0x80..=0x92).contains(&off) }
+}
 impl PciDevice for HostBridge {
+    fn config_read(&self, off: u8) -> Option<u8> {
+        if Self::is_pam(off) { Some(self.pam[(off - 0x80) as usize]) } else { None }
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        if Self::is_pam(off) { self.pam[(off - 0x80) as usize] = val; }
+    }
     fn vendor_id(&self) -> u16 {
         0x8086
     }
@@ -653,7 +677,7 @@ mod hostbridge_tests {
     #[test]
     fn host_bridge_present_at_0_0_0() {
         let mut br = PciBridge::new();
-        br.add(0, 0, 0, Box::new(HostBridge));
+        br.add(0, 0, 0, Box::new(HostBridge::new()));
         let id = br.read_config(0, 0, 0, 0x00, 4);
         assert_eq!(id, 0x29C0_8086, "vendor 8086 device 29c0");
         let cls = br.read_config(0, 0, 0, 0x09, 3);
@@ -667,7 +691,7 @@ mod read_width_tests {
     #[test]
     fn host_bridge_word_read_at_2_is_device_id() {
         let mut br = PciBridge::new();
-        br.add(0, 0, 0, Box::new(HostBridge));
+        br.add(0, 0, 0, Box::new(HostBridge::new()));
         // 16-bit read at 0x2 should be 0x29c0 (device id).
         assert_eq!(br.read_config(0, 0, 0, 0x02, 2) & 0xffff, 0x29c0);
         // 16-bit read at 0x0 = vendor 0x8086.

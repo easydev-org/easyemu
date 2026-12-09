@@ -2641,7 +2641,7 @@ impl MicroVm {
         let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
         // Host bridge at 0:00.0 so firmware/OS see a real PCI bus (OVMF stops enumerating if the
         // first slot reads all-ones).
-        br.add(0, 0, 0, Box::new(pci::HostBridge));
+        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
         // ICH9 LPC bridge at 0:1f.0: OVMF finds the ACPI PM base here (PMBASE/ACPI_CTRL registers).
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
@@ -2902,7 +2902,7 @@ impl MicroVm {
         const PC_ECAM_ADDR: u64 = 0xE000_0000;
         let mut br = pci::PciBridge::new();
         let mut pc_display_fb: Option<virtio_gpu::SharedFb> = None;
-        br.add(0, 0, 0, Box::new(pci::HostBridge));
+        br.add(0, 0, 0, Box::new(pci::HostBridge::new()));
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
