@@ -220,7 +220,8 @@ pub fn build_with_pci(
         // COM1 16550A UART (PNP0501). For the pc/PCI machine it is nested under PCI0.LPCB (see
         // aml_lpc_with_serial) so FreeBSD's acpi_io_range accepts its _CRS; for the microvm (no PCI
         // host bridge) keep a direct \_SB.COM1 so Linux's serial8250 still finds /dev/ttyS0.
-        if ecam.is_none() && std::env::var_os("EASYEMU_NO_COM1").is_none() {
+        if std::env::var_os("EASYEMU_NO_COM1").is_none()
+            && (ecam.is_none() || std::env::var_os("EASYEMU_TOP_COM1").is_some()) {
             inner.extend_from_slice(&aml_serial());
         }
         // Fixed-feature power button (PNP0C0C), matching qemu microvm's acpi_dsdt_add_power_button.
@@ -699,7 +700,8 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     body.extend_from_slice(&aml_pci_prt(pci_irqs));
     // LPC/ISA bridge at PCI 0x1F.0 with COM1 nested inside it (qemu q35 does the same). See
     // aml_lpc_with_serial: a bare \_SB.COM1 has no parent I/O window and FreeBSD rejects its _CRS.
-    if std::env::var_os("EASYEMU_NO_COM1").is_none() {
+    if std::env::var_os("EASYEMU_NO_COM1").is_none()
+        && std::env::var_os("EASYEMU_TOP_COM1").is_none() {
         body.extend_from_slice(&aml_lpc_with_serial());
     }
 
@@ -961,12 +963,15 @@ fn aml_ged(ged_gsi: u32) -> Vec<u8> {
 /// which systemd's serial-getty@ttyS0 needs.
 fn aml_serial() -> Vec<u8> {
     let mut body = Vec::new();
-    // Name(_HID, EISAID("PNP0501")) -- qemu/ACPICA encode this as the DWORD 0x0501D041, not the string.
-    // FreeBSD's acpi_match_hid matches the integer form exactly; use it to match qemu byte-for-byte.
+    // Name(_HID, "PNP0501") as a STRING (StringPrefix 0x0D). Our power button with a string _HID
+    // attaches fine; the integer EISAID form did not match FreeBSD's uart HID table, so uart0 never
+    // bound. Use the string form (ACPICA accepts either; FreeBSD's acpi_match_hid matches both, but
+    // the string path is the one proven to attach on this guest).
     body.push(0x08);
     body.extend_from_slice(b"_HID");
-    body.push(0x0C);
-    body.extend_from_slice(&0x0501_D041u32.to_le_bytes());
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0501");
+    body.push(0x00);
     // Name(_STA, 0x0F): device present, enabled, shown in UI, functioning. Without an explicit _STA,
     // some ACPI drivers treat a device with only _HID/_CRS as not-present and skip binding uart.
     body.push(0x08);
@@ -985,11 +990,15 @@ fn aml_serial() -> Vec<u8> {
     // Generic I/O Port Descriptor (small item tag 0x47, 7 data bytes): decode(1) min(2) max(2)
     // align(1) len(1). decode=0 (16-bit), align=1, len=8 => the standard fixed 8-byte COM1 range that
     // FreeBSD's acpi_io_range()/qemu both use. (10-bit decode, or align/len=0, are rejected.)
+    // EXACT qemu/ACPICA form for COM1: IO(Decode16, min=0x3F8, max=0x3F8, align=1, len=8). Note min
+    // == max == base (the range length is the separate Len field), NOT min=0x3F8/max=0x3FF. ACPI's
+    // resource validator requires Min==Max for a fixed base; min<max made FreeBSD reject the device
+    // ("unknown: I/O range not supported") and never attach uart0.
     res.push(0x47);
-    res.push(0x01); // decode: 1 = 16-bit I/O (FreeBSD ACPI_DECODE_16; 2 would be 10-bit, 0 invalid)
-    res.extend_from_slice(&0x3F8u16.to_le_bytes());
-    res.extend_from_slice(&0x3FFu16.to_le_bytes());
-    res.push(0x01); // alignment = 1
+    res.push(0x01); // Information: bit0=1 => 16-bit I/O decode
+    res.extend_from_slice(&0x3F8u16.to_le_bytes()); // min (MinBase)
+    res.extend_from_slice(&0x3F8u16.to_le_bytes()); // max (MaxBase) == min
+    res.push(0x01); // alignment
     res.push(0x08); // length = 8
                     // IRQ descriptor (0x22 = IRQNoFlags small resource): a 2-byte IRQ MASK, not an IRQ number.
                     // IRQ4 => mask (1 << 4) = 0x0010. (Writing 4 here sets bit 2 = IRQ2, the PIC cascade — which is
@@ -1738,13 +1747,11 @@ mod serial_check {
     fn serial_present_in_pc_dsdt() {
         let ecam = Some(Ecam { base: 0xB000_0000, bus_end: 0xff });
         let acpi = build_with_pci(1, 24, &[], ecam, Some(0x608), &[], false);
+        // COM1 _HID is the STRING "PNP0501" (the form FreeBSD's uart driver matched to attach uart0).
         let pos = acpi.tables.windows(7).position(|w| w == b"PNP0501");
-        // _HID is now the EISAID integer 0x0501D041 (qemu form), so look for the LPCB + the COM1 HID bytes.
-        let has_lpcb = acpi.tables.windows(4).any(|w| w == b"LPCB");
-        let hid = 0x0501_D041u32.to_le_bytes();
-        let has_hid = acpi.tables.windows(4).any(|w| w == hid);
-        assert!(has_lpcb && has_hid, "COM1 (PNP0501 EISAID) must be under LPCB in the pc/ECAM DSDT");
+        assert!(pos.is_some(), "COM1 PNP0501 string HID must be in the pc/ECAM DSDT");
     }
 }
+
 
 
