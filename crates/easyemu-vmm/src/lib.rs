@@ -4683,6 +4683,7 @@ impl MicroVm {
                                 .unwrap_or((Vec::new(), Vec::new()));
                             tracing::warn!(rip=format!("{:#x}",r.rip), iflag=(r.rflags&0x200!=0),
                                 tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl), tscdl_past=(tscdl!=0&&tscdl<=tsc),
+                                cr2=format!("{:#x}",sr.cr2), cr0=format!("{:#x}",sr.cr0), cr3=format!("{:#x}",sr.cr3),
                                 lapic=?lapic, irr=?irr, isr=?isr, stack=%stack, "BSP STALL STACK");
                         }
                     }
