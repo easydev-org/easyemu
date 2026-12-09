@@ -4287,15 +4287,26 @@ impl MicroVm {
         // also ticks; the guest ignores the extra vector since it re-arms its own timer).
         {
             use std::os::unix::io::AsRawFd;
+            let split_mode = self.split_irqchip;
             let vm_fd = self.vm.as_raw_fd();
             // SAFETY: dup of a valid fd; the copy is independently owned by the timer thread.
             let dup_fd = unsafe { libc::dup(vm_fd) };
             if dup_fd >= 0 {
-                // EASYEMU_TIMER_TICK (microseconds) — honor in release too (dbg_env_var is debug-only).
-                let us: u64 = std::env::var("EASYEMU_TIMER_TICK")
+                // EASYEMU_TIMER_TICK (microseconds): how often the host thread wakes a PARKED vCPU so
+                // the run loop iterates and advances the userspace 8254 PIT (advance_pit -> IRQ0/GSI2).
+                // WHY THIS MATTERS FOR OVMF: OVMF's DXE timer events (used by the boot manager's
+                // WaitForEvent / systemd-boot's auto-select) advance on the 8254 IRQ0. Our PIT is a
+                // USERSPACE model advanced in the run loop; when the guest HLTs waiting for that very
+                // timer, the loop never iterates and the PIT never ticks -> the timer event never fires
+                // -> the boot manager hangs (0 disk reads, vCPU parked). Default to a 1 kHz KICK (wake
+                // only; the loop injects the real GSI2) in split mode so a parked firmware vCPU is driven.
+                let mut us: u64 = std::env::var("EASYEMU_TIMER_TICK")
                     .ok()
                     .and_then(|v| v.parse().ok())
                     .unwrap_or(0);
+                if us == 0 && split_mode {
+                    us = 1000; // 1 kHz default kick in split mode (userspace PIT needs host-time advance)
+                }
                 if us > 0 {
                     std::thread::spawn(move || {
                         const KVM_SIGNAL_MSI: libc::c_ulong = 0x4020_aea5; // _IOW(0xAE, 0xa5, struct kvm_msi[32])
@@ -4313,8 +4324,12 @@ impl MicroVm {
                                     libc::pthread_kill(bt as libc::pthread_t, libc::SIGUSR1);
                                 }
                             }
-                            if std::env::var_os("EASYEMU_TICK_KICKONLY").is_some() {
-                                continue; // only wake the vCPU; do not inject a synthetic timer MSI
+                            // Default: KICK ONLY (wake the vCPU); the run loop's advance_pit then
+                            // injects the real 8254 IRQ0 via IOAPIC0 GSI2. Injecting a synthetic guest
+                            // LVT vector here is unsafe (it does not update LAPIC timer state). Opt
+                            // INTO the synthetic injection only with EASYEMU_TICK_MSI.
+                            if std::env::var_os("EASYEMU_TICK_MSI").is_none() {
+                                continue;
                             }
                             let vec = BSP_TIMER_VEC.load(std::sync::atomic::Ordering::Relaxed);
                             if vec < 0x20 {
@@ -4458,6 +4473,18 @@ impl MicroVm {
                             rflags = format!("{:#x}", r.rflags),
                             "STATE"
                         );
+                    }
+                }
+            }
+            // OWNFREEZE probe: when EASYEMU_OWNFREEZE is set, every ~60000 loop exits print the BSP
+            // RIP/CR0/CR4/EFER so we can see where firmware/loader code is stuck (e.g. OVMF Bm hang).
+            if std::env::var_os("EASYEMU_OWNFREEZE").is_some() {
+                static FC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                let n = FC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if n % 2000 == 0 {
+                    if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
+                        eprintln!("OWNFREEZE n={} rip={:#x} cr0={:#x} cr4={:#x} efer={:#x} rflags={:#x}",
+                            n, r.rip, sr.cr0, sr.cr4, sr.efer, r.rflags);
                     }
                 }
             }

@@ -105,6 +105,14 @@ pub(crate) fn apply_cpu_model_n(
             0xd if e.index == 1 => {
                 e.eax &= !(1 << 3); // clear XSAVES
             }
+            // Leaf 0xD subleaf 0: EDX:EAX = XCR0 bits the CPU supports (x87/SSE/AVX/AVX-512/...). The
+            // Xeon host advertises AVX-512 state (opmask/ZMM/etc) beyond what our XCR0=0x7 actually
+            // backs, so a UEFI app (e.g. NetBSD's bootx64.efi) that enables those in XCR0 and then runs
+            // XSAVE/XRSTOR faults #UD. Clamp to exactly x87|SSE|AVX (bits 0,1,2), matching XCR0=0x7.
+            0xd if e.index == 0 => {
+                e.eax &= 0x7; // supported XCR0 low: x87|SSE|AVX only
+                e.edx = 0;    // high XCR0 bits (incl. AVX-512) unsupported
+            }
             0x0 => {
                 have_max = true;
                 // max basic leaf = 0xd (Skylake); vendor "GenuineIntel".
