@@ -24,20 +24,73 @@ const MSIX_ENTRIES: usize = 2;
 
 const NUM_QUEUES: u16 = 2;
 
+/// One MSI-X table entry (16 bytes: msg_addr_lo, msg_addr_hi, msg_data, vector_ctl).
+#[derive(Clone, Copy, Default)]
+struct MsixEntry {
+    msg_addr_lo: u32,
+    msg_addr_hi: u32,
+    msg_data: u32,
+    vector_ctl: u32,
+}
+impl MsixEntry {
+    fn masked(&self) -> bool {
+        self.vector_ctl & 1 == 1
+    }
+}
+
 pub struct VirtioPciGpu {
     core: GpuCore,
     queue_select: u16,
     gsi: u32,
-    /// MSI-X vector table (2 entries x 16 bytes), served from BAR1 (like virtio-blk, which OVMF's
-    /// modern virtio driver binds). A single-BAR, MSI-X-less GPU was enumerated but never bound by
-    /// OVMF's VirtioGpuDxe; virtio-blk (with MSI-X) binds fine, so mirror that shape.
-    msix_table: [u8; 2 * 16],
+    /// MSI-X vector table (2 entries), served from BAR1 (like virtio-blk, which OVMF's modern virtio
+    /// driver binds). A single-BAR, MSI-X-less GPU was enumerated but never bound by OVMF's
+    /// VirtioGpuDxe; virtio-blk (with MSI-X) binds fine, so mirror that shape.
+    msix_table: [MsixEntry; MSIX_ENTRIES],
+    /// Message Control enable / function-mask bits the guest sets (live, unlike the static config_caps).
+    msix_enable: bool,
+    msix_function_mask: bool,
+    /// Vector the guest selected for each virtqueue (queue_msix_vector). 0xffff = none.
+    queue_msix_vector: [u16; 2],
+    /// A completion MSI armed for the run loop to inject via KVM's signal_msi.
+    pending_msi: Option<(u64, u32)>,
 }
 
 impl VirtioPciGpu {
     pub fn new(gsi: u32) -> Self { Self::with_size(gsi, crate::virtio_gpu::DEFAULT_W, crate::virtio_gpu::DEFAULT_H) }
     pub fn with_size(gsi: u32, w: u32, h: u32) -> Self {
-        VirtioPciGpu { core: GpuCore::with_size(w, h), queue_select: 0, gsi, msix_table: [0u8; 2 * 16] }
+        VirtioPciGpu {
+            core: GpuCore::with_size(w, h),
+            queue_select: 0,
+            gsi,
+            msix_table: [MsixEntry::default(); MSIX_ENTRIES],
+            msix_enable: false,
+            msix_function_mask: false,
+            queue_msix_vector: [0xffff; 2],
+            pending_msi: None,
+        }
+    }
+
+    /// Deliver the virtqueue-completion MSI-X for `qidx`, if MSI-X is enabled and a vector is mapped.
+    /// MEASURED (qemu baseline): Windows' virtio-gpu driver enables MSI-X and blocks on the
+    /// completion interrupt after each control command. Without this the driver hung after the first
+    /// few commands (20 commands then a black screen, 100% CPU spin).
+    fn raise_queue_msix(&mut self, qidx: usize) {
+        if !self.msix_enable || self.msix_function_mask {
+            return;
+        }
+        let v = self.queue_msix_vector[qidx] as usize;
+        if v >= MSIX_ENTRIES {
+            return; // NO_VECTOR
+        }
+        let e = self.msix_table[v];
+        if e.masked() {
+            return;
+        }
+        let addr = ((e.msg_addr_hi as u64) << 32) | e.msg_addr_lo as u64;
+        let data = e.msg_data;
+        if addr != 0 {
+            self.pending_msi = Some((addr, data));
+        }
     }
 
     /// Share the framebuffer with a display backend (VNC).
@@ -95,7 +148,9 @@ impl VirtioPciGpu {
             q.num as u16
         };
         img[0x18..0x1a].copy_from_slice(&qsize.to_le_bytes());
-        img[0x1a..0x1c].copy_from_slice(&0u16.to_le_bytes()); // queue_msix_vector
+        // queue_msix_vector: echo the vector the driver mapped for the selected queue (0xffff = none).
+        let qv = self.queue_msix_vector[(self.queue_select as usize).min(1)];
+        img[0x1a..0x1c].copy_from_slice(&qv.to_le_bytes());
         img[0x1c..0x1e].copy_from_slice(&(q.ready as u16).to_le_bytes());
         img[0x1e..0x20].copy_from_slice(&(self.queue_select).to_le_bytes()); // queue_notify_off
         img[0x20..0x28].copy_from_slice(&q.desc.to_le_bytes());
@@ -141,7 +196,21 @@ impl VirtioPciGpu {
             }
             0x1c => {
                 let en = Self::u16_at(data) != 0;
+                // MEASURED: OVMF reads queue_size (0x18, reported as QUEUE_MAX while unset) and then
+                // enables the queue WITHOUT writing queue_size back, then rings the doorbell. Our
+                // queue stayed at num==0 so process_control() returned early and no GPU command was
+                // ever handled -> black screen. Adopt the reported max when enabling an unsized queue.
+                if en && self.core.queues[qi].num == 0 {
+                    self.core.queues[qi].set_num(QUEUE_MAX);
+                }
                 self.core.queues[qi].set_ready(en);
+            }
+            // queue_notify_off (0x1e) is read-only; skip.
+            0x1a => {
+                // queue_msix_vector: which MSI-X vector this queue raises on completion. 0xffff = none.
+                if qi < 2 {
+                    self.queue_msix_vector[qi] = Self::u16_at(data);
+                }
             }
             0x20 => {
                 let q = &mut self.core.queues[qi];
@@ -179,6 +248,19 @@ impl PciDevice for VirtioPciGpu {
     fn device_id(&self) -> u16 {
         0x1050
     } // virtio-gpu modern (0x1040 + 0x10)
+    fn revision(&self) -> u8 {
+        // Modern-only virtio-pci (device id >= 0x1040) MUST report revision 1; 0 marks a
+        // transitional/legacy device. OVMF's Virtio10Dxe/VirtioGpuDxe binds modern virtio by
+        // revision 1 and skipped our GPU entirely (zero BAR0 MMIO) while virtio-blk bound fine.
+        1
+    }
+    fn subsystem_id(&self) -> u16 {
+        // The Windows viogpudo.sys WDDM driver matches PCI\VEN_1AF4&DEV_1050&SUBSYS_11001AF4&REV_01
+        // (i.e. subsystem device id 0x1100, virtio's transitional "gpu" subsystem code). Reporting
+        // 0x1050 here meant Windows never bound the GPU driver and stayed on a black screen while
+        // spinning. OVMF binds regardless of subsystem id, but Windows' driver requires 0x1100.
+        0x1100
+    }
     fn class(&self) -> (u8, u8, u8) {
         (0x03, 0x80, 0x00)
     } // display, other
@@ -189,10 +271,24 @@ impl PciDevice for VirtioPciGpu {
 
     fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
         if bar == 1 {
-            // MSI-X table (0..0x1000) / PBA (0x1000..0x2000).
+            // MSI-X table (0..0x1000) / PBA (0x1000..0x2000). Entries are 16 bytes: four u32s.
             if offset < 0x1000 {
-                let o = offset as usize;
-                for (k, b) in data.iter_mut().enumerate() { *b = self.msix_table.get(o + k).copied().unwrap_or(0); }
+                let idx = (offset as usize) / 16;
+                let field = (offset as usize) % 16;
+                let bytes: [u8; 16] = if idx < MSIX_ENTRIES {
+                    let e = &self.msix_table[idx];
+                    let mut b = [0u8; 16];
+                    b[0..4].copy_from_slice(&e.msg_addr_lo.to_le_bytes());
+                    b[4..8].copy_from_slice(&e.msg_addr_hi.to_le_bytes());
+                    b[8..12].copy_from_slice(&e.msg_data.to_le_bytes());
+                    b[12..16].copy_from_slice(&e.vector_ctl.to_le_bytes());
+                    b
+                } else {
+                    [0u8; 16]
+                };
+                for (k, b) in data.iter_mut().enumerate() {
+                    *b = bytes.get(field + k).copied().unwrap_or(0);
+                }
             } else {
                 for b in data.iter_mut() { *b = 0; }
             }
@@ -245,8 +341,30 @@ impl PciDevice for VirtioPciGpu {
     fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
         if bar == 1 {
             if offset < 0x1000 {
+                // MSI-X table entry writes: byte-granular into the u32 fields of entry `idx`.
                 let o = offset as usize;
-                for (k, &b) in data.iter().enumerate() { if o + k < self.msix_table.len() { self.msix_table[o + k] = b; } }
+                let idx = o / 16;
+                let field = o % 16;
+                if idx < MSIX_ENTRIES {
+                    let mut b = [0u8; 16];
+                    {
+                        let e = &self.msix_table[idx];
+                        b[0..4].copy_from_slice(&e.msg_addr_lo.to_le_bytes());
+                        b[4..8].copy_from_slice(&e.msg_addr_hi.to_le_bytes());
+                        b[8..12].copy_from_slice(&e.msg_data.to_le_bytes());
+                        b[12..16].copy_from_slice(&e.vector_ctl.to_le_bytes());
+                    }
+                    for (k, &v) in data.iter().enumerate() {
+                        if field + k < 16 {
+                            b[field + k] = v;
+                        }
+                    }
+                    let e = &mut self.msix_table[idx];
+                    e.msg_addr_lo = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+                    e.msg_addr_hi = u32::from_le_bytes([b[4], b[5], b[6], b[7]]);
+                    e.msg_data = u32::from_le_bytes([b[8], b[9], b[10], b[11]]);
+                    e.vector_ctl = u32::from_le_bytes([b[12], b[13], b[14], b[15]]);
+                }
             }
             return;
         }
@@ -264,9 +382,13 @@ impl PciDevice for VirtioPciGpu {
                 self.write_common(o - COMMON_OFF, data)
             }
             o if o >= NOTIFY_OFF && o < NOTIFY_OFF + 0x100 => {
-                // Queue notify: the written u16 value is the virtqueue index.
+                // Queue notify: the written u16 value is the virtqueue index. Service the ring, then
+                // deliver the completion MSI-X (Windows' virtio-gpu driver blocks on it).
                 let idx = Self::u16_at(data) as u32;
                 self.core.notify(idx, mem);
+                if (idx as usize) < 2 {
+                    self.raise_queue_msix(idx as usize);
+                }
             }
             o if o >= DEVICE_CFG_OFF && o < DEVICE_CFG_OFF + 0x100 => {
                 let coff = o - DEVICE_CFG_OFF;
@@ -332,7 +454,51 @@ impl PciDevice for VirtioPciGpu {
     fn interrupt_pin(&self) -> u8 {
         1
     } // INTA -> routed to the GPU GSI via ACPI _PRT
+
+    /// Live MSI-X capability bytes (the Message Control enable/function-mask bits the OS writes).
+    /// config_caps() returns a static chain; the guest's enable/mask writes must persist and be
+    /// readable, or the driver's MSI-X setup never completes. Mirrors virtio-blk.
+    fn config_read(&self, off: u8) -> Option<u8> {
+        let msix_at: u8 = 0x84;
+        if off >= msix_at && off < msix_at + 12 {
+            let mut c = [0u8; 12];
+            c[0] = 0x11; // PCI_CAP_ID_MSIX
+            c[1] = 0x00;
+            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1;
+            if self.msix_function_mask {
+                mc |= 1 << 14;
+            }
+            if self.msix_enable {
+                mc |= 1 << 15;
+            }
+            c[2..4].copy_from_slice(&mc.to_le_bytes());
+            c[4..8].copy_from_slice(&(1u32).to_le_bytes()); // BAR1, table offset 0
+            c[8..12].copy_from_slice(&(1u32 | 0x1000u32).to_le_bytes()); // BAR1, PBA offset 0x1000
+            return Some(c[(off - msix_at) as usize]);
+        }
+        None
+    }
+    fn config_write(&mut self, off: u8, val: u8) {
+        let msix_at: u8 = 0x84;
+        if off == msix_at + 3 {
+            self.msix_enable = val & 0x80 != 0;
+            self.msix_function_mask = val & 0x40 != 0;
+        }
+    }
+    fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
+        self.pending_msi.take()
+    }
+
     fn irq_actions(&mut self) -> (bool, bool) {
+        // When the guest has enabled MSI-X we deliver completions as MSIs (raise_queue_msix) and must
+        // NOT also drive the legacy INTx line: an MSI-X driver never reads the ISR to clear
+        // core.irq_pending, so asserting the GSI would storm forever (and can break Windows bootmgr).
+        // Only fall back to INTx when MSI-X is off (e.g. OVMF before it sets up MSI-X).
+        if self.msix_enable {
+            self.core.irq_pending = false;
+            self.core.deassert = false;
+            return (false, false);
+        }
         let assert = self.core.irq_pending && !self.core.deassert;
         let deassert = std::mem::take(&mut self.core.deassert);
         if deassert {
