@@ -19,6 +19,8 @@ const NOTIFY_OFF: u64 = 0x1000; // queue notify (u16 per queue)
 const ISR_OFF: u64 = 0x2000; // interrupt status (u8)
 const DEVICE_CFG_OFF: u64 = 0x3000; // virtio-gpu config space
 const BAR0_SIZE: u64 = 0x4000;
+const MSIX_BAR_SIZE: u64 = 0x2000;
+const MSIX_ENTRIES: usize = 2;
 
 const NUM_QUEUES: u16 = 2;
 
@@ -26,12 +28,16 @@ pub struct VirtioPciGpu {
     core: GpuCore,
     queue_select: u16,
     gsi: u32,
+    /// MSI-X vector table (2 entries x 16 bytes), served from BAR1 (like virtio-blk, which OVMF's
+    /// modern virtio driver binds). A single-BAR, MSI-X-less GPU was enumerated but never bound by
+    /// OVMF's VirtioGpuDxe; virtio-blk (with MSI-X) binds fine, so mirror that shape.
+    msix_table: [u8; 2 * 16],
 }
 
 impl VirtioPciGpu {
     pub fn new(gsi: u32) -> Self { Self::with_size(gsi, crate::virtio_gpu::DEFAULT_W, crate::virtio_gpu::DEFAULT_H) }
     pub fn with_size(gsi: u32, w: u32, h: u32) -> Self {
-        VirtioPciGpu { core: GpuCore::with_size(w, h), queue_select: 0, gsi }
+        VirtioPciGpu { core: GpuCore::with_size(w, h), queue_select: 0, gsi, msix_table: [0u8; 2 * 16] }
     }
 
     /// Share the framebuffer with a display backend (VNC).
@@ -177,10 +183,21 @@ impl PciDevice for VirtioPciGpu {
         (0x03, 0x80, 0x00)
     } // display, other
     fn bars(&self) -> Vec<Bar> {
-        vec![Bar::mem(BAR0_SIZE)]
+        // BAR0 = modern virtio windows; BAR1 = dedicated MSI-X table+PBA (mirrors virtio-blk).
+        vec![Bar::mem(BAR0_SIZE), Bar::mem(MSIX_BAR_SIZE)]
     }
 
-    fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
+    fn mmio_read(&mut self, bar: u8, offset: u64, data: &mut [u8]) {
+        if bar == 1 {
+            // MSI-X table (0..0x1000) / PBA (0x1000..0x2000).
+            if offset < 0x1000 {
+                let o = offset as usize;
+                for (k, b) in data.iter_mut().enumerate() { *b = self.msix_table.get(o + k).copied().unwrap_or(0); }
+            } else {
+                for b in data.iter_mut() { *b = 0; }
+            }
+            return;
+        }
         if tracing::enabled!(tracing::Level::DEBUG) {
             tracing::debug!(off = format!("{:#x}", offset), len = data.len(), "VRD RAW");
         }
@@ -225,7 +242,14 @@ impl PciDevice for VirtioPciGpu {
         }
     }
 
-    fn mmio_write(&mut self, _bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+    fn mmio_write(&mut self, bar: u8, offset: u64, data: &[u8], mem: &GuestMem) {
+        if bar == 1 {
+            if offset < 0x1000 {
+                let o = offset as usize;
+                for (k, &b) in data.iter().enumerate() { if o + k < self.msix_table.len() { self.msix_table[o + k] = b; } }
+            }
+            return;
+        }
         if tracing::enabled!(tracing::Level::DEBUG) {
             let v = data.iter().rev().fold(0u64, |a, &b| (a << 8) | b as u64);
             tracing::debug!(
@@ -287,7 +311,18 @@ impl PciDevice for VirtioPciGpu {
             caps.extend_from_slice(&c);
         }
         caps.extend_from_slice(&cap(3, ISR_OFF as u32, 0x100, device_at));
-        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, 0x00));
+        let msix_at = device_at + 16; // 0x84
+        caps.extend_from_slice(&cap(4, DEVICE_CFG_OFF as u32, 0x100, msix_at));
+        // MSI-X capability (id 0x11), LAST in the chain; table in BAR1 offset 0, PBA at 0x1000.
+        {
+            let mut c = vec![0u8; 12];
+            c[0] = 0x11;
+            c[1] = 0x00;
+            c[2..4].copy_from_slice(&((MSIX_ENTRIES as u16) - 1).to_le_bytes());
+            c[4..8].copy_from_slice(&(1u32).to_le_bytes()); // BAR1, offset 0
+            c[8..12].copy_from_slice(&(1u32 | 0x1000u32).to_le_bytes()); // BAR1, offset 0x1000
+            caps.extend_from_slice(&c);
+        }
         Some(caps)
     }
 
