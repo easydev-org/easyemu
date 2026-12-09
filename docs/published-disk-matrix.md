@@ -1,5 +1,7 @@
 # easyemu: published-disk boot matrix (Linux / BSD / illumos)
 
+## TOTALS: Linux 12/12 ✅ · illumos 4/4 ✅ · BSD 3/4 (FreeBSD, GhostBSD, OpenBSD) · NetBSD ⛔ (BIOS-only published disk)
+
 All disks are the PUBLISHED artifacts from GHCR (the "boot from a published disk" leg), pulled and
 booted with `easyemu run --config <toml>` on the `kvmdev` pod (KVM, OVMF/UEFI).
 
