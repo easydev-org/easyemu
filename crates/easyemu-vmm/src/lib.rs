@@ -2742,7 +2742,7 @@ impl MicroVm {
             (0, 0x9_FC00, 1),                                      // low RAM
             (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
             (0x10_0000, mem_size - 0x10_0000, 1),                  // RAM from 1MiB
-            (0xE000_0000, 0x0100_0000, 2),                         // ECAM reserved
+            (0xE000_0000, 0x1000_0000, 2),                         // ECAM reserved (256 MiB, bus 00-ff)
             (firmware::FIRMWARE_BASE, firmware::FIRMWARE_SIZE, 2), // OVMF flash reserved
         ]);
         // ACPI via the qemu table-loader interface (the only path OVMF's QemuFwCfgAcpiPlatform uses).

@@ -620,7 +620,7 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
         //   tag(0x87) len u16 LE(=23)  type(=0 memory) flags(=0x0c: min_fixed|max_fixed|pos) type_flags(=0x01 RW)
         //   gran u32 min u32 max u32 trans u32 len u32
-        let win_min: u32 = 0x8000_0000;
+        let win_min: u32 = 0xF000_0000;
         let win_max: u32 = 0xFEBF_FFFF;
         let win_len: u32 = win_max - win_min + 1;
         res.push(0x87);
@@ -651,6 +651,21 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
     res.extend_from_slice(&0xFFFFu16.to_le_bytes()); // max
     res.push(0x01); // alignment
     res.push(0x00); // length 0 => whole [min,max] window
+    // ECAM (MMCONFIG) window as a Memory32Fixed CONSUMED resource (tag 0x86, len=9: flags u8,
+    // base u32, length u32). MEASURED: without this, Linux's pci_mmcfg_check_reserved() rejects the
+    // MCFG because the ECAM range is not reported as reserved in the host bridge's _CRS
+    // ("PCI: MMCONFIG ... not reserved in ACPI motherboard resources" / "PCI: not using MMCONFIG"),
+    // so NO PCI device is enumerated at all (BlissOS: no virtio-blk -> nothing to detect). The e820
+    // / fw_cfg reservation only reaches guests that consume fw_cfg; a plain Linux boot needs it here.
+    // The descriptor is marked "consumed" (general flags bit0=0) so the allocator will not hand device
+    // BARs out of the ECAM range.
+    res.push(0x86);
+    res.extend_from_slice(&9u16.to_le_bytes());
+    res.push(0x00); // general flags: type=memory, consumed (not producer), fixed
+    res.extend_from_slice(&(ecam.base as u32).to_le_bytes());
+    // ECAM size = (bus_end+1) MiB (one 1 MiB window per bus).
+    let ecam_len: u32 = ((ecam.bus_end as u32) + 1) << 20;
+    res.extend_from_slice(&ecam_len.to_le_bytes());
     res.push(0x79);
     res.push(0x00); // EndTag
 
