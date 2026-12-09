@@ -72,3 +72,22 @@ lacks NetBSD's `/boot` second stage. A published/install-made UEFI NetBSD disk (
 - **i8042** keyboard controller; **XSAVES + leaf 0xD AVX-512 state masked** (early rc binaries SIGILL'd).
 - **Firmware.kind="bios"** + SeaBIOS loader + q35 PAM (foundation; SeaBIOS still triple-faults on the
   full q35 chipset — not the chosen path).
+
+## Android / Windows / macOS (published-disk boot)
+
+### Android
+| distro | result |
+|---|---|
+| Waydroid (debian-waydroid lineage20) | ✅ boots under easyemu: serial `easyvm-waydroid login:` + full **Android 13** UI (quick-settings/notification shade, nav bar) at 1920x1080 — screenshot `docs/evidence-waydroid-android-1920x1080.png`. (Note: the published `.raw.zst` actually decompresses to a qcow2; booted via its raw export.) |
+| BlissOS 16.9.7 | ⛔ boots OVMF->GRUB->Android kernel + initrd on serial (`Run /init as init process`), then Android's initramfs hangs at `Detecting Android-x86...` (it cannot locate the install/`/android-2024-10-11` on our virtio-blk). Needs Android-x86 initramfs `SRC=`/device-detection work. |
+
+### Windows
+| distro | result |
+|---|---|
+| Windows 10 | ⛔/⚠️ The DISK is good: under qemu it boots to the full Windows 10 desktop with `-vga std` AND with `-device virtio-gpu-pci` (0x1050, our exact model). Under easyemu it reaches OVMF `BdsDxe: starting` then the Windows boot manager prints `BlInitializeLibrary failed 0xc0000185` and the GPU is never touched (0 virtio-gpu commands vs 33 for a Linux boot). So easyemu's UEFI/bootmgr environment differs from qemu in a way that fails bootmgfw library init — root cause still open (not the disk, not blk I/O: 0 read errors, not EDID: added a real EDID with no change). |
+| Windows 11 / LTSC | disks pulled; same bootmgr path expected. |
+
+### macOS
+| distro | result |
+|---|---|
+| macOS 14 / 15-from-14 / 26-from-14 | ⛔ Not bootable on easyemu as-is: the reference boots OpenCore + **`isa-applesmc,osk=...`** (Apple SMC). easyemu has no AppleSMC device, and XNU requires it. Needs a `isa-applesmc`/OSK device in easyemu (substantial). Disks are large (14–27 GB). |
