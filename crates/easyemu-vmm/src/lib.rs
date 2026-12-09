@@ -4679,8 +4679,26 @@ impl MicroVm {
                                     stk.push_str(&format!("{:x} ", v));
                                 }
                             }
-                            eprintln!("RIPBYTES n={} rip={:#x} rax={:#x} rdx={:#x} rsi={:#x} rdi={:#x} cr3={:#x} bytes={} stack=[{}]",
-                                n, r.rip, r.rax, r.rdx, r.rsi, r.rdi, sr.cr3, hex, stk);
+                            // Also read instruction bytes at the FIRST plausible return address (a text
+                            // address on the stack) to disassemble the caller, and dump 8 bytes just
+                            // BEFORE rip so a short loop can be reconstructed.
+                            let mut caller = String::new();
+                            for i in 0..10u64 {
+                                let w = read_guest_va(&self.memory, sr.cr3, r.rsp.wrapping_add(i*8), 8);
+                                if w.len()==8 {
+                                    let v = u64::from_le_bytes([w[0],w[1],w[2],w[3],w[4],w[5],w[6],w[7]]);
+                                    if (v >> 32) == (r.rip >> 32) && v != 0 {
+                                        let cb = read_guest_va(&self.memory, sr.cr3, v, 24);
+                                        let ch: String = cb.iter().map(|b| format!("{:02x}", b)).collect();
+                                        caller = format!("caller={:#x}+bytes={}", v, ch);
+                                        break;
+                                    }
+                                }
+                            }
+                            let pre = read_guest_va(&self.memory, sr.cr3, r.rip.wrapping_sub(8), 8);
+                            let preh: String = pre.iter().map(|b| format!("{:02x}", b)).collect();
+                            eprintln!("RIPBYTES n={} rip={:#x} rax={:#x} rbx={:#x} r12={:#x} rsi={:#x} rdi={:#x} cr3={:#x} pre={} bytes={} {} stack=[{}]",
+                                n, r.rip, r.rax, r.rbx, r.r12, r.rsi, r.rdi, sr.cr3, preh, hex, caller, stk);
                         }
                     }
                 }
