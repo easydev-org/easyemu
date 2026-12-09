@@ -2711,21 +2711,39 @@ impl MicroVm {
                 ),
             );
         }
-        // A SECOND disk at dev4 (GSI PCI_NVME_GSI=17, already in the _PRT). Needed by macOS, whose boot
-        // flow is OpenCore on one disk + the macOS data disk on another; the guest's OpenCore/OVMF
-        // scans both. Any extra `[[disks]]` entry beyond the first maps here.
+        // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
+        // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
+        // NVMe driver). If EASYEMU_DISK2_VIRTIO is set, fall back to virtio-blk (other multi-disk guests).
         if let Some(d) = config.disks.get(1) {
-            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
-            br.add(
-                0,
-                4,
-                0,
-                Box::new(
-                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
-                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
-                ),
-            );
+            if std::env::var_os("EASYEMU_DISK2_VIRTIO").is_some() {
+                let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
+                br.add(
+                    0,
+                    4,
+                    0,
+                    Box::new(
+                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
+                    ),
+                );
+            } else {
+                // NVMe with a plain File (macOS data disks are raw .raw images).
+                let nfile = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&d.path)
+                    .map_err(|e| VmmError::Load(format!("open 2nd disk (nvme) {}: {e}", d.path)))?;
+                br.add(
+                    0,
+                    4,
+                    0,
+                    Box::new(
+                        nvme::Nvme::new(nfile)
+                            .map_err(|e| VmmError::Load(format!("nvme-2: {e}")))?,
+                    ),
+                );
+            }
         }
         // and the OS's virtio-gpu DRM driver drives it later. Same modern transport as virtio-pci-blk.
         if config.display.is_some() {
