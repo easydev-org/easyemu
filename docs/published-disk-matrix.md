@@ -27,15 +27,29 @@ booted with `easyemu run --config <toml>` on the `kvmdev` pod (KVM, OVMF/UEFI).
 | OpenBSD | ✅ firmware→`BOOTX64`→`booting hd0a:/bsd`→kernel `entry point` (CPU ~100%) — OpenBSD console is VGA by design; its published smoke checks the screen, not serial |
 | NetBSD | ⛔ the published disk is **BIOS/MBR-only**. Re-made as UEFI (see below): OVMF loads and runs NetBSD's `bootx64.efi`, but it `#UD`s inside the loader unless the **full boot chain (`/boot` second stage) is in the ESP** — i.e. needs a properly install-made UEFI disk |
 
-### Linux (desktop) — firmware boots the disk; the kernel runs, console is on VGA
-NixOS 25.05 (validated end-to-end): OVMF finds the disk (`BdsDxe: starting`), systemd-boot draws its
-menu and counts 5→1, then hands to the kernel. Reported vCPU state after hand-off is **64-bit kernel
-code (EFER.LMA set, paging on), parked in an HLT idle loop at a fixed kernel RIP** → the guest kernel
-has started. It does not print to serial (console = VGA/GOP). The other Linux disks use the same
-systemd-boot/GRUB path.
+### Linux (desktop) — 10/12 verified booting at 1920x1080 (full graphical desktop)
+All render at **1920x1080** via easyemu's built-in VNC + virtio-gpu (default size now 1920x1080 to
+match easyvm). Evidence screenshots in `docs/evidence-<distro>-1920x1080.png`.
 
-To get text evidence for Linux you must boot with a kernel `console=ttyS0` (edit the systemd-boot/GRUB
-entry) — otherwise the evidence is a framebuffer screenshot (easyemu's built-in VNC + virtio-gpu).
+| distro | evidence |
+|---|---|
+| NixOS 26.11 | serial `nixos login:` + GDM login (screenshot) |
+| AnduinOS 2.0.6 | desktop "Welcome Home" (screenshot) |
+| MX 25.3 | desktop "MX Welcome" (screenshot) |
+| Linux Mint | LightDM login (screenshot) |
+| Manjaro | desktop "Welcome to Manjaro!" (screenshot) |
+| EndeavourOS (Plasma/Wayland) | desktop (screenshot) |
+| pearOS NiceC0re | GNOME "Hello" first-run (screenshot) |
+| Zorin OS 18.1 | desktop "Welcome to Zorin OS 18.1" (screenshot) |
+| Kubuntu 26.04 | serial `vmuser-desktop login:` + KDE Welcome Center (screenshot) |
+| Ubuntu 26.04.1 LTS | serial `vmuser-desktop login:` + GDM login (screenshot) |
+| CachyOS | (pulling) |
+| Pop!_OS | (pulling) |
+
+**This was a console-visibility problem, not a boot failure.** The guest kernel always booted; its
+console was on VGA. To get *serial* evidence, add `console=ttyS0` to the kernel cmdline. Two GRUB
+distros (Kubuntu, Ubuntu) default to `timeout_style=hidden`/`timeout=0`, which hangs the boot loader
+under our VMM; `set timeout_style=menu` + `timeout=8` fixes it and then the menu counts down and boots.
 
 ## NetBSD as a UEFI disk (per decision: no SeaBIOS, UEFI only)
 A helper `docs/mk-netbsd-uefi-disk.sh` re-wraps the published BIOS disk as GPT {p1 = existing FFS,
