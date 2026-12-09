@@ -326,6 +326,40 @@ extern "C" fn sigterm_handler(_sig: libc::c_int) {
     }
 }
 
+/// Read up to `n` bytes of guest virtual memory at `va` by walking the page table from `cr3`.
+fn read_guest_va(mem: &GuestMemoryMmap, cr3: u64, va: u64, n: usize) -> Vec<u8> {
+    let read8 = |pa: u64| -> Option<u64> {
+        let mut b = [0u8; 8];
+        mem.read_slice(&mut b, GuestAddress(pa)).ok()?;
+        Some(u64::from_le_bytes(b))
+    };
+    let cr3 = cr3 & !0xfff;
+    let v2p = |va: u64| -> Option<u64> {
+        let e1 = read8(cr3 + (((va >> 39) & 0x1ff) * 8))?;
+        if e1 & 1 == 0 { return None; }
+        let e2 = read8((e1 & 0x000f_ffff_ffff_f000) + (((va >> 30) & 0x1ff) * 8))?;
+        if e2 & 1 == 0 { return None; }
+        if e2 & 0x80 != 0 { return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff)); }
+        let e3 = read8((e2 & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) * 8))?;
+        if e3 & 1 == 0 { return None; }
+        if e3 & 0x80 != 0 { return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff)); }
+        let e4 = read8((e3 & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) * 8))?;
+        if e4 & 1 == 0 { return None; }
+        Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
+    };
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n as u64 {
+        match v2p(va.wrapping_add(i)) {
+            Some(pa) => {
+                let mut b = [0u8; 1];
+                if mem.read_slice(&mut b, GuestAddress(pa)).is_ok() { out.push(b[0]); } else { break; }
+            }
+            None => break,
+        }
+    }
+    out
+}
+
 /// Walk the guest 4-level page table from `cr3` and read up to 40 qwords of the kernel stack at `rsp`.
 fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -> Option<String> {
     let read8 = |pa: u64| -> Option<u64> {
@@ -975,7 +1009,15 @@ impl Devices {
                     if !incoming.is_empty() {
                         u.enqueue_input(&incoming);
                     }
-                    let v = u.read(off);
+                    let mut v = u.read(off);
+                    // The transmitter sink is synchronous (a file write, never backs up), so THRE (bit5)
+                    // and TEMT (bit6) are always set. MEASURED: XNU's verbatim serial console writes a
+                    // byte to 0x3F8 then polls LSR 0x3FD for THRE (bit 0x20); if the crate reports it
+                    // clear (its model tracks a FIFO the guest never drains), the kernel spins printing.
+                    // Force both "transmitter empty" bits set so the console write always completes.
+                    if off == 5 {
+                        v |= 0x60;
+                    }
                     // Reading IIR (offset 2) acks the serial interrupt: drop the pending IRQ line
                     // so the level-triggered GSI4 can be re-raised on the next event.
                     if off == 2 {
@@ -4248,7 +4290,7 @@ impl MicroVm {
                             std::sync::atomic::AtomicU64::new(0);
                         if tracing::enabled!(tracing::Level::DEBUG) {
                             let n = REPORT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if n % 2000 == 0 {
+                            if n % 500 == 0 {
                                 let (rip, iflag) = ap_vcpu
                                     .get_regs()
                                     .ok()
@@ -4579,7 +4621,7 @@ impl MicroVm {
             if std::env::var_os("EASYEMU_OWNFREEZE").is_some() {
                 static FC: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = FC.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 2000 == 0 {
+                if n % 500 == 0 {
                     if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
                         eprintln!("OWNFREEZE n={} rip={:#x} cr0={:#x} cr4={:#x} efer={:#x} rflags={:#x}",
                             n, r.rip, sr.cr0, sr.cr4, sr.efer, r.rflags);
@@ -4615,7 +4657,23 @@ impl MicroVm {
             }
             // Publish the guest's current LAPIC LVT-timer vector into BSP_TIMER_VEC so the host
             // TIMER_TICK thread can re-inject it to wake a parked (HLT) idle vCPU. Needed because the
-            // in-kernel periodic/one-shot LAPIC timer is not waking FreeBSD's idle cpu0 here.
+            // RIPBYTES: sample the BSP RIP + the raw instruction bytes at RIP (via page-table walk)
+            // every ~200k iterations. Used to identify an unknown guest kernel spin (e.g. macOS XNU,
+            // Windows ntoskrnl) by its machine code when no symbol table is available.
+            if std::env::var_os("EASYEMU_RIPBYTES").is_some() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static N: AtomicU64 = AtomicU64::new(0);
+                let n = N.fetch_add(1, Ordering::Relaxed);
+                if n % 500 == 0 {
+                    if let (Ok(r), Ok(sr)) = (vcpu.get_regs(), vcpu.get_sregs()) {
+                        if r.rip >= 0xffff_8000_0000_0000 {
+                            let bytes = read_guest_va(&self.memory, sr.cr3, r.rip, 16);
+                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+                            eprintln!("RIPBYTES n={} rip={:#x} rdx={:#x} cr3={:#x} bytes={}", n, r.rip, r.rdx, sr.cr3, hex);
+                        }
+                    }
+                }
+            }
             if std::env::var_os("EASYEMU_TIMER_TICK").is_some() {
                 if let Ok(l) = vcpu.get_lapic() {
                     let lvt = u32::from_le_bytes([
@@ -4633,7 +4691,7 @@ impl MicroVm {
             if std::env::var_os("EASYEMU_LAPICLOG").is_some() {
                 static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if n % 2000 == 0 {
+                if n % 500 == 0 {
                     let g = |regs: &[i8], o: usize| -> u32 {
                         u32::from_le_bytes([regs[o] as u8, regs[o+1] as u8, regs[o+2] as u8, regs[o+3] as u8])
                     };
