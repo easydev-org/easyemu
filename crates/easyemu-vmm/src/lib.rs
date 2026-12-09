@@ -4690,15 +4690,6 @@ impl MicroVm {
                 }
             }
             let ex = run_result?;
-            if std::env::var_os("EASYEMU_EXITLOG2").is_some() {
-                use std::sync::atomic::{AtomicU64, Ordering};
-                static C: AtomicU64 = AtomicU64::new(0);
-                let c = C.fetch_add(1, Ordering::Relaxed);
-                if c % 5 == 0 { // log every 5th exit to see ALL activity
-                    let k = match &ex { VcpuExit::IoIn(..)=>"IoIn", VcpuExit::IoOut(..)=>"IoOut", VcpuExit::MmioRead(..)=>"MmioRd", VcpuExit::MmioWrite(..)=>"MmioWr", VcpuExit::Hlt=>"Hlt", VcpuExit::Intr=>"Intr", VcpuExit::Shutdown=>"Shutdown", _=>"Other" };
-                    eprintln!("EX2 n={} {}", c, k);
-                }
-            }
             let is_internal_err = matches!(&ex, VcpuExit::InternalError);
             // Always-on exit accounting (one relaxed atomic bump; negligible on the exit path).
             metrics::global().record_exit(match &ex {
