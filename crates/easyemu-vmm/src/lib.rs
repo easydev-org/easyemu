@@ -2554,9 +2554,21 @@ impl MicroVm {
             .as_ref()
             .ok_or_else(|| VmmError::Load("pc needs `firmware` (OVMF code+vars)".into()))?;
 
-        // RAM must stay below the firmware (top 4 MiB). Cap the usable low RAM to end below ECAM and
-        // firmware; a pc VM normally has 1-2 GiB here.
-        let mem_size: u64 = (config.memory_mib as u64) << 20;
+        // RAM must stay below the PCI MMIO hole / ECAM. This pc machine maps guest RAM as ONE contiguous
+        // low range at guest-physical 0, and the 32-bit PCI MMIO window (ACPI DWord Memory) +
+        // ECAM (0xE0000000) + firmware (0xFFC00000) live in the hole above it. Requesting >=4 GiB made
+        // RAM overlap ECAM/firmware: KVM_SET_USER_MEMORY_REGION then failed with EEXIST ("KVM is not
+        // available: File exists") and the VM never started (MEASURED at exactly 4096 MiB). Clamp the
+        // contiguous low RAM to end below the 3 GiB PCI hole (0xC0000000). A q35 machine splits RAM
+        // around the hole; until that is implemented, a denser low map is the safe bound and every guest
+        // that asks for more simply sees the clamped amount and still boots.
+        const PC_RAM_MAX: u64 = 0xC000_0000; // 3 GiB, below the 32-bit PCI MMIO window
+        let mut mem_size: u64 = (config.memory_mib as u64) << 20;
+        if mem_size > PC_RAM_MAX {
+            tracing::warn!(requested_mib = config.memory_mib, clamped_mib = PC_RAM_MAX >> 20,
+                "pc: clamping RAM below the PCI hole (contiguous low map)");
+            mem_size = PC_RAM_MAX;
+        }
         let mem = Arc::new(
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
                 .map_err(|e| VmmError::Memory(e.to_string()))?,
@@ -2851,7 +2863,9 @@ impl MicroVm {
             .kernel
             .as_ref()
             .ok_or_else(|| VmmError::Load("create_pc_kernel needs `kernel`".into()))?;
-        let mem_size: u64 = (config.memory_mib as u64) << 20;
+        const PC_RAM_MAX: u64 = 0xC000_0000;
+        let mut mem_size: u64 = (config.memory_mib as u64) << 20;
+        if mem_size > PC_RAM_MAX { mem_size = PC_RAM_MAX; }
         let mem = Arc::new(
             GuestMemoryMmap::from_ranges(&[(GuestAddress(0), mem_size as usize)])
                 .map_err(|e| VmmError::Memory(e.to_string()))?,
