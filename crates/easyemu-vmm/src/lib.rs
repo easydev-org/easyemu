@@ -1451,6 +1451,14 @@ impl Devices {
             if self.ioapic0.msi_for_gsi(2, true).is_some() {
                 self.inject_irq(2, true, ctx);
                 self.inject_irq(2, false, ctx);
+            } else if !ctx.split_irqchip {
+                // KERNEL-irqchip: the in-kernel IOAPIC owns GSI2. We still must deliver the userspace
+                // PIT tick, otherwise the guest gets NO periodic timer interrupt (MEASURED: qemu
+                // injects IRQ 0x20/GIS2 3319x, easyemu 0x -> macOS/Windows never advance). Drive it
+                // through inject_irq, which in kernel mode does KVM_IRQ_LINE(GSI2) to the in-kernel
+                // IOAPIC (edge pulse high then low).
+                self.inject_irq(2, true, ctx);
+                self.inject_irq(2, false, ctx);
             }
         }
     }
