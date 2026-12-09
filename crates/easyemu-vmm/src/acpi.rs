@@ -714,7 +714,15 @@ fn aml_pci_host_bridge(ecam: &Ecam, pci_irqs: &[(u8, u8, u32)]) -> Vec<u8> {
         // AML_MIN_FIXED, AML_MAX_FIXED, AML_NON_CACHEABLE, AML_READ_WRITE, 0, min, max, 0, len):
         //   tag(0x87) len u16 LE(=23)  type(=0 memory) flags(=0x0c: min_fixed|max_fixed|pos) type_flags(=0x01 RW)
         //   gran u32 min u32 max u32 trans u32 len u32
-        let win_min: u32 = 0x8000_0000;
+        // The window must NOT overlap RAM. easyemu maps guest RAM as one contiguous low block up to
+        // PC_RAM_MAX (0xC0000000); declaring the window from 0x80000000 made firmware/OS advertise BARs
+        // down inside RAM, and a guest (macOS) that picks a BAR in 0xC0008000 lands in a hole we neither
+        // EPT-map nor service -> EPT_MISCONFIG storm. Start the window at the RAM ceiling. Env-overridable
+        // for A/B (EASYEMU_PCI_WIN_LOW=0x80000000 restores the old value).
+        let win_min: u32 = std::env::var("EASYEMU_PCI_WIN_LOW")
+            .ok()
+            .and_then(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).ok())
+            .unwrap_or(0xC000_0000);
         let win_max: u32 = 0xFEBF_FFFF;
         let win_len: u32 = win_max - win_min + 1;
         res.push(0x87);
