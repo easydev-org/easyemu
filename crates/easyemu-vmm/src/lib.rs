@@ -23,6 +23,7 @@ pub mod dma;
 pub mod firmware;
 pub mod fw_cfg;
 pub mod ged;
+pub mod i8042;
 pub mod ioapic;
 pub mod mptable;
 pub mod nvme;
@@ -445,6 +446,9 @@ pub struct Devices {
     serial_rx: Arc<std::sync::Mutex<std::collections::VecDeque<u8>>>,
     /// The 16550A model behind COM1 (full register set, so probing guests see a sane chip).
     uart: std::sync::Arc<std::sync::Mutex<uart8250::Uart8250>>,
+    /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
+    /// kernel's status-poll DELAY loops both terminate promptly.
+    i8042: i8042::I8042,
 }
 
 /// Immutable context a device-manager method needs. Cheap to `Clone` (two `Arc` bumps) so an AP
@@ -747,6 +751,10 @@ impl Devices {
                                 .write(off, b);
                         }
                     }
+                } else if addr == i8042::STATUS {
+                    self.i8042.write_status(data.first().copied().unwrap_or(0));
+                } else if addr == i8042::DATA {
+                    self.i8042.write_data(data.first().copied().unwrap_or(0));
                 } else {
                     // Unmodeled port write. These are absorbed (in-kernel PIT/PIC swallow the
                     // legacy ones); we only warn, throttled, so a silent model gap is visible.
@@ -944,22 +952,18 @@ impl Devices {
                     for b in data.iter_mut() {
                         *b = v;
                     }
-                } else if addr == 0x64 {
-                    // i8042 keyboard-controller STATUS. Two poll loops exist in FreeBSD's boot code:
-                    //  (a) `in al,64; test al,2; je done`  -> exits when bit1 (IBF) == 0
-                    //  (b) `in al,64; test al,1; je back`  -> exits when bit0 (OBF) == 1
-                    // 0xFF satisfied neither exit cleanly (bit1 set stopped (a); bit0 set stopped (b)
-                    // but bit1 set kept (a) looping); 0x00 stopped (a) but kept (b) looping. 0x01 = bit0
-                    // set, bit1 clear satisfies BOTH exit conditions. (No real keyboard data present.)
-                    // MEASURED: 0x01 makes atkbd attach loop reading phantom data; 0xFF lets the
-                    // controller probe fail cleanly (no keyboard) and boots further. Use 0xFF.
+                } else if addr == i8042::STATUS {
+                    // i8042 status: OBF (bit0) reflects whether a response byte is queued; IBF (bit1)
+                    // is always clear. See crate::i8042 for why a constant byte cannot satisfy both
+                    // the kernel DELAY poll and the atkbdc/atkbd command protocol.
+                    let v = self.i8042.read_status();
                     for b in data.iter_mut() {
-                        *b = 0xff;
+                        *b = v;
                     }
-                } else if addr == 0x60 {
-                    // i8042 data port: absent -> 0xff.
+                } else if addr == i8042::DATA {
+                    let v = self.i8042.read_data();
                     for b in data.iter_mut() {
-                        *b = 0x00;
+                        *b = v;
                     }
                 } else {
                     warn_unmodeled_io("in", addr);
@@ -2502,6 +2506,7 @@ impl MicroVm {
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
+                i8042: i8042::I8042::new(),
                 virtio_msi_latch: [false; 48],
                 serial: serial,
                 blk: blk,
@@ -2810,6 +2815,7 @@ impl MicroVm {
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
+                i8042: i8042::I8042::new(),
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
@@ -3053,6 +3059,7 @@ impl MicroVm {
                 ioapic0: ioapic::IoApic2::with(ioapic::IOAPIC0_BASE, 0, 0),
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
+                i8042: i8042::I8042::new(),
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
