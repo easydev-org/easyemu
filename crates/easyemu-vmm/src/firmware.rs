@@ -14,6 +14,33 @@ pub const FIRMWARE_BASE: u64 = 0x1_0000_0000 - FIRMWARE_SIZE; // 0xFFC00000
 /// The architectural x86 reset vector (CS.base 0xFFFF0000 : IP 0xFFF0).
 pub const RESET_VECTOR: u64 = 0xFFFF_FFF0;
 
+/// Read OVMF CODE + VARS from disk into a single flash image laid out VARS|CODE, sized to the actual
+/// firmware (not a hardcoded 4 MiB). Returns (image, guest base) where base = 1GiB*4 - image_len so the
+/// architectural reset vector 0xFFFFFFF0 lands in the image's final 16 bytes. MEASURED: the macOS
+/// firmware is a 2 MiB build (128 KiB VARS + ~1.9 MiB CODE) and the published macos.rom is 1.9 MiB; the
+/// old fixed 4 MiB layout put CODE at the wrong offset, so the reset stub fetched garbage and the
+/// screen stayed black. Supporting the real size lets a 2 MiB OVMF boot.
+pub fn load_sized(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>, u64)> {
+    let code = std::fs::read(code_path)?;
+    let vars = std::fs::read(vars_path)?;
+    // Total flash size: round (vars+code) up to a power of two >= 1 MiB, capped at 4 MiB. The default
+    // OVMF (3.5 MiB code + 528 KiB vars) lands on 4 MiB as before; a 2 MiB build lands on 2 MiB.
+    let need = vars.len() + code.len();
+    let mut total: usize = 1 << 20;
+    while total < need && total < (4 << 20) {
+        total <<= 1;
+    }
+    let base = 0x1_0000_0000u64 - total as u64;
+    let mut image = vec![0xFFu8; total];
+    let vlen = vars.len().min(total);
+    image[..vlen].copy_from_slice(&vars[..vlen]);
+    // CODE goes at the TOP of the image so its last 16 bytes hold the reset vector at 0xFFFFFFF0.
+    let clen = code.len().min(total.saturating_sub(vlen));
+    let cstart = total - clen;
+    image[cstart..].copy_from_slice(&code[code.len() - clen..]);
+    Ok((image, base))
+}
+
 /// Read OVMF CODE + VARS from disk into a single 4 MiB image laid out VARS|CODE.
 pub fn load(code_path: &str, vars_path: &str) -> std::io::Result<Vec<u8>> {
     let code = std::fs::read(code_path)?;

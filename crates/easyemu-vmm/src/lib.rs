@@ -2654,8 +2654,10 @@ impl MicroVm {
             tracing::info!(path = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading legacy BIOS image");
             (img, base)
         } else {
-            (firmware::load(&fw.code, &fw.vars)
-                .map_err(|e| VmmError::Load(format!("firmware: {e}")))?, firmware::FIRMWARE_BASE)
+            let (img, base) = firmware::load_sized(&fw.code, &fw.vars)
+                .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
+            tracing::info!(code = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading UEFI firmware (size-aware)");
+            (img, base)
         };
         let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
             GuestMemoryMmap::from_ranges(&[(
@@ -2706,6 +2708,22 @@ impl MicroVm {
                 Box::new(
                     virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
                         .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                ),
+            );
+        }
+        // A SECOND disk at dev4 (GSI PCI_NVME_GSI=17, already in the _PRT). Needed by macOS, whose boot
+        // flow is OpenCore on one disk + the macOS data disk on another; the guest's OpenCore/OVMF
+        // scans both. Any extra `[[disks]]` entry beyond the first maps here.
+        if let Some(d) = config.disks.get(1) {
+            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                .map_err(|e| VmmError::Load(format!("open 2nd disk {}: {e}", d.path)))?;
+            br.add(
+                0,
+                4,
+                0,
+                Box::new(
+                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_NVME_GSI)
+                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk-2: {e}")))?,
                 ),
             );
         }
