@@ -4487,12 +4487,13 @@ impl MicroVm {
                     let init = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x380));
                     let cur = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x390));
                     let svr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0xF0));
-                    let tscdl = {
+                    let (tscdl, tsc) = {
                         use kvm_bindings::{kvm_msr_entry, Msrs};
-                        Msrs::new(1).ok().and_then(|mut m| {
+                        Msrs::new(2).ok().and_then(|mut m| {
                             m.as_mut_slice()[0] = kvm_msr_entry { index: 0x6e0, reserved: 0, data: 0 };
-                            vcpu.get_msrs(&mut m).ok().map(|_| m.as_slice()[0].data)
-                        })
+                            m.as_mut_slice()[1] = kvm_msr_entry { index: 0x10, reserved: 0, data: 0 };
+                            vcpu.get_msrs(&mut m).ok().map(|_| (m.as_slice()[0].data, m.as_slice()[1].data))
+                        }).unwrap_or((0,0))
                     };
                     let irr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x200));
                     let isr = vcpu.get_lapic().ok().map(|l| g(&l.regs, 0x100));
@@ -4501,8 +4502,9 @@ impl MicroVm {
                     let regs = vcpu.get_regs().ok();
                     let rip = regs.map(|r| r.rip).unwrap_or(0);
                     let rdx = regs.map(|r| r.rdx).unwrap_or(0);
-                    eprintln!("EASYLAPIC n={} lvt={:x?} cur={:x?} irr={:x?} isr={:x?} if={} rip={:#x} rdx={:#x} tscdl={:x?}",
-                        n, lvt, cur, irr, isr, rflags & 0x200 != 0, rip, rdx, tscdl);
+                    let dl_delta = (tscdl as i64).wrapping_sub(tsc as i64);
+                    eprintln!("EASYLAPIC n={} lvt={:x?} cur={:x?} irr={:x?} isr={:x?} if={} rip={:#x} tsc={:#x} dl_delta={} tscdl={:#x}",
+                        n, lvt, cur, irr, isr, rflags & 0x200 != 0, rip, tsc, dl_delta, tscdl);
                 }
             }
             let run_result = vcpu.run();
