@@ -69,16 +69,24 @@ impl Cmos {
         // a writable register D, OVMF's PcRtc wrote D=0 (clearing Vrt) and then RtcWaitToUpdate failed
         // with EFI_DEVICE_ERROR -> ASSERT [PcRtc] PcRtcEntry.c(181) -> the pc machine never reached BDS.
         match i {
-            0x00 => return bcd(self.rtc_now().1 as u32), // seconds
-            0x02 => return bcd(self.rtc_now().2 as u32), // minutes
+            0x00 => return bcd(self.rtc_now().5 as u32), // seconds
+            0x02 => return bcd(self.rtc_now().4 as u32), // minutes
             0x04 => return bcd(self.rtc_now().3 as u32), // hours (24h, register B bit1=1)
-            0x06 => return self.rtc_now().4,             // day of week (1..7)
-            0x07 => return bcd(self.rtc_now().5 as u32), // day of month
-            0x08 => return bcd(self.rtc_now().6 as u32), // month
+            0x06 => return self.rtc_now().6,             // day of week (1..7)
+            0x07 => return bcd(self.rtc_now().2 as u32), // day of month
+            0x08 => return bcd(self.rtc_now().1 as u32), // month
             0x09 => return bcd((self.rtc_now().0 % 100) as u32), // year (2-digit BCD)
             0x32 => return bcd((self.rtc_now().0 / 100) as u32), // century (2-digit BCD)
-            // Register A: UIP (bit7) = 0 (never "update in progress"), DV=010, RS=0110.
-            0x0A => return 0x26,
+            // Register A: report a real update cycle by toggling UIP (bit 7) briefly each second, as a
+            // real MC146818 does. MEASURED: Windows HAL busy-polled this register forever (34M+ reads
+            // of port 0x71, 0x0A selected) with UIP hardwired to 0; a driver that waits for an update
+            // cycle to begin never observed one. Keep DV=010 and RS=0110 (0x26) in bits 6:0.
+            0x0A => {
+                let uip = if Self::uip_active() { 0x80 } else { 0x00 };
+                return uip | (self.regs[0x0A] & 0x7F);
+            }
+            // Register C: interrupt flags (IRQF/PF/AF/UF). Reading clears them; we never latch any.
+            0x0C => return 0x00,
             // Register D: Vrt (bit7) is the "valid RAM and time" battery flag and MUST read 1; it is
             // read-only. OVMF clears D then re-reads it and requires Vrt=1.
             0x0D => return 0x80,
@@ -95,6 +103,21 @@ impl Cmos {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         civil_from_unix(secs)
+    }
+
+    /// True during a (simulated) RTC update cycle. A real MC146818 keeps UIP set ~2 ms around each
+    /// one-second boundary (toggling 500 Hz state). We mark UIP for the first ~3 ms of each wall-clock
+    /// second (based on sub-second nanoseconds), which is what Windows' HAL and other waiters expect
+    /// to see occasionally.
+    fn uip_active() -> bool {
+        use std::time::{SystemTime, UNIX_EPOCH};
+        // Toggle UIP quickly (set 15 ms, clear 15 ms) so any driver that busy-waits on the bit
+        // (e.g. Windows' HAL reading Status A on port 0x71) sees it flip within tens of ms instead of
+        // blocking for up to a second.
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| (d.subsec_millis() % 30) < 15)
+            .unwrap_or(false)
     }
 
     /// Write the selected data register (memory-size regs are read-only to the guest here, but RTC

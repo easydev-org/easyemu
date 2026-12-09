@@ -52,6 +52,17 @@ impl Bar {
             probe: false,
         }
     }
+    /// A 64-bit prefetchable memory BAR (consumes two BAR slots). qemu's virtio-gpu exposes its
+    /// virtio windows as a 64-bit prefetchable BAR; some drivers key off that.
+    pub fn mem64(size: u64) -> Bar {
+        Bar {
+            base: 0,
+            size,
+            is_io: false,
+            is_64: true,
+            probe: false,
+        }
+    }
 }
 
 /// The ICH9 LPC (ISA bridge) at bus 0, device 0x1f, function 0. MEASURED with a reference qemu q35
