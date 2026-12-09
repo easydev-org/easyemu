@@ -490,9 +490,17 @@ impl GpuCore {
                 r
             }
             CMD_GET_EDID => {
+                // struct virtio_gpu_resp_edid { hdr; __le32 size; __u8 edid[1024]; }
+                // size is the number of valid EDID bytes that follow. Returning size=0 (the old
+                // behaviour) gives OVMF's QemuVideoDxe no display mode for the UEFI GOP, which makes
+                // the Windows boot manager fail early (BlInitializeLibrary 0xc0000185). qemu returns a
+                // real EDID; we now build one matching fb_w x fb_h.
+                let edid = build_edid(self.fb_w, self.fb_h);
                 let mut r = hdr;
                 r.resize(24 + 8 + 1024, 0);
                 r[0..4].copy_from_slice(&RESP_OK_EDID.to_le_bytes());
+                r[24..28].copy_from_slice(&(edid.len() as u32).to_le_bytes());
+                r[28..28 + edid.len()].copy_from_slice(&edid);
                 r
             }
             CMD_GET_CAPSET_INFO => {
@@ -504,6 +512,95 @@ impl GpuCore {
             _ => hdr,
         }
     }
+}
+
+
+/// Build a 128-byte EDID 1.3 base block advertising a single detailed timing of `w`x`h` at ~60 Hz.
+/// OVMF's QemuVideoDxe (and Windows' boot manager GOP path) parse this to learn the native mode.
+/// A real EDID has a specific fixed layout; this fills the required fields plus one detailed timing
+/// descriptor and sets the header/signature and checksum correctly.
+fn build_edid(w: u32, h: u32) -> Vec<u8> {
+    let mut e = vec![0u8; 128];
+    // 0x00..0x08 fixed header.
+    e[0..8].copy_from_slice(&[0x00, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x00]);
+    // 0x08..0x0A manufacturer ID ("EAS" -> 0x4E0C-ish). Use a simple value.
+    e[8..10].copy_from_slice(&0x0C4Eu16.to_be_bytes());
+    // 0x0A..0x0C product code, 0x0C..0x10 serial.
+    e[10..12].copy_from_slice(&0x0001u16.to_le_bytes());
+    e[12..16].copy_from_slice(&0x0000_0001u32.to_le_bytes());
+    // 0x10 week, 0x11 year (year - 1990).
+    e[16] = 1;
+    e[17] = 30; // 2020
+    // 0x12 version 1.3, 0x13 revision.
+    e[18] = 1;
+    e[19] = 3;
+    // 0x14 video input definition: digital, 8 bits per primary color.
+    e[20] = 0x80;
+    // 0x15 horizontal size cm, 0x16 vertical cm.
+    e[21] = 52;
+    e[22] = 32;
+    // 0x17 gamma (2.2 -> 120), 0x18 feature support (preferred timing, RGB).
+    e[23] = 120;
+    e[24] = 0x0A;
+    // 0x19..0x23 chromaticity (roughly sRGB).
+    e[25..35].copy_from_slice(&[
+        0x35, 0xEE, 0x91, 0xA3, 0x54, 0x4C, 0x99, 0x26, 0x0F, 0x50,
+    ]);
+    // 0x23..0x26 established timings (bit0 = 720x400@70, bit5=640x480@60 etc). Set a few.
+    e[35] = 0x21; // 720x400@70, 640x480@60
+    e[36] = 0x08; // 800x600@60
+    e[37] = 0x00;
+    // Four 18-byte descriptors at 0x26..0x7E. First = detailed timing; others = monitor range/name.
+    // Detailed Timing Descriptor (bytes 0x36..0x48 = offset 54..71).
+    let pclk = 148_50u32; // 148.50 MHz / 10 kHz units? Standard: 1920x1080@60 pixel clock 148.5MHz -> 14850 (10kHz)
+    e[54..56].copy_from_slice(&(14850u16).to_le_bytes()); // pixel clock in 10 kHz (148.5 MHz)
+    let _ = pclk;
+    let hact = w.min(4095) as u16;
+    let vact = h.min(4095) as u16;
+    let hblank = 280u16; // 1920 -> blank 280
+    let vblank = 45u16;
+    // Hactive + Hblank (little endian, low 8 bits then high nibbles packed).
+    e[56] = (hact & 0xFF) as u8;
+    e[57] = (hblank & 0xFF) as u8;
+    e[58] = (((hact >> 8) & 0xF) as u8) << 4 | (((hblank >> 8) & 0xF) as u8);
+    e[59] = (vact & 0xFF) as u8;
+    e[60] = (vblank & 0xFF) as u8;
+    e[61] = (((vact >> 8) & 0xF) as u8) << 4 | (((vblank >> 8) & 0xF) as u8);
+    e[62] = 48; // H front porch
+    e[63] = 32; // H sync pulse
+    e[64] = (48u8 << 4) | 6; // V front porch (6) high nibble? standard: Vfront(4 bits)|Vsync(4 bits)
+    e[64] = (6u8 << 4) | 3;
+    e[65] = (((48u8 >> 4) & 0x3) << 6) | (((32u8 >> 4) & 0x3) << 4) | (((6u8 >> 4) & 0x3) << 2) | ((3u8 >> 4) & 0x3);
+    // 66..71: H/V image size mm + borders + flags.
+    e[66] = (520u16 & 0xFF) as u8; // H size mm
+    e[67] = (290u16 & 0xFF) as u8; // V size mm
+    e[68] = (((520u16 >> 8) & 0xF) as u8) << 4 | (((290u16 >> 8) & 0xF) as u8);
+    e[69] = 0; // H border
+    e[70] = 0; // V border
+    e[71] = 0x1E; // non-interlaced, digital separate sync
+    // Descriptor 2: monitor range limits (0x48..0x5A = 72..90).
+    e[72..77].copy_from_slice(&[0x00, 0x00, 0x00, 0xFD, 0x00]);
+    e[77] = 50; // min V rate
+    e[78] = 75; // max V rate
+    e[79] = 30; // min H rate kHz
+    e[80] = 90; // max H rate kHz
+    e[81] = 148; // max pixel clock / 10 MHz
+    e[82] = 0x00;
+    e[83] = 0x0A;
+    // Descriptor 3: monitor name "easyemu" (0x5A..0x6C = 84..102).
+    e[84..89].copy_from_slice(&[0x00, 0x00, 0x00, 0xFC, 0x00]);
+    let name = b"easyemu 1080p\n";
+    for (i, b) in name.iter().enumerate() {
+        if 89 + i < 102 { e[89 + i] = *b; }
+    }
+    if name.len() < 13 { e[89 + name.len()] = 0x0A; }
+    // Descriptor 4: dummy (0x6C..0x7E) left zero (0x00 0x00 0x00 0x10 ...). Fine as-is (zeros).
+    // Extension count 0.
+    e[126] = 0;
+    // Checksum: make the 128 bytes sum to 0.
+    let sum: u8 = e.iter().fold(0u8, |a, b| a.wrapping_add(*b));
+    e[127] = 0u8.wrapping_sub(sum);
+    e
 }
 
 fn copy_backing_to_pixels(mem: &GuestMemoryMmap, r: &mut Resource2D) {
