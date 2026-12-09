@@ -106,6 +106,11 @@ pub struct Nvme {
     int_mask: u32,
     /// Set when a completion has been posted (drive INTx).
     pub irq_pending: bool,
+    /// PCI INTx line GSI for level-triggered completion when the driver does NOT use MSI (macOS's
+    /// IONVMeController may use INTx/MSI; without an asserted line its completion wait never wakes).
+    gsi: u32,
+    /// Level-asserted state of the INTx line (set on completion, cleared by irq_actions deassert).
+    intx_asserted: bool,
     initiated: bool,
     /// MSI state: whether MSI is enabled (config MSI cap Message Control bit0), and the address/data
     /// the driver programmed. When a command completes and MSI is enabled, we deliver via KVM
@@ -118,7 +123,7 @@ pub struct Nvme {
 }
 
 impl Nvme {
-    pub fn new(disk: File) -> std::io::Result<Self> {
+    pub fn new(disk: File, gsi: u32) -> std::io::Result<Self> {
         let len = disk.metadata()?.len();
         let mut sqs = Vec::with_capacity(MAX_Q as usize + 1);
         let mut cqs = Vec::with_capacity(MAX_Q as usize + 1);
@@ -138,6 +143,8 @@ impl Nvme {
             cqs,
             int_mask: 0,
             irq_pending: false,
+            gsi,
+            intx_asserted: false,
             initiated: false,
             msi_enabled: false,
             msi_addr: 0,
@@ -230,6 +237,23 @@ impl PciDevice for Nvme {
         self.pending_msi.take()
     }
 
+    /// Legacy INTx line so a guest that uses the PCI interrupt (not MSI) — e.g. macOS's
+    /// IONVMeController on some paths — still gets command-completion interrupts. Level line:
+    /// asserted while `intx_asserted`, deasserted after the guest reads the interrupt status (INTMC).
+    fn gsi(&self) -> Option<u32> {
+        Some(self.gsi)
+    }
+    fn interrupt_pin(&self) -> u8 {
+        1
+    }
+    fn irq_actions(&mut self) -> (bool, bool) {
+        if self.intx_asserted {
+            (true, false)
+        } else {
+            (false, false)
+        }
+    }
+
     fn mmio_read(&mut self, _bar: u8, offset: u64, data: &mut [u8]) {
         // Serve a byte range that may start inside a register: firmware reads CAP as two 32-bit
         // accesses (0x00 and 0x04), and the CAP high dword (0x04) carries CSS. Matching only the exact
@@ -266,7 +290,11 @@ impl PciDevice for Nvme {
         }
         match offset {
             INTMS => self.int_mask |= val as u32,
-            INTMC => self.int_mask &= !(val as u32),
+            INTMC => {
+                self.int_mask &= !(val as u32);
+                // Clearing the interrupt deasserts the level INTx line (completion acknowledged).
+                self.intx_asserted = false;
+            }
             CC => {
                 self.cc = val as u32;
                 if self.cc & CC_EN != 0 {
@@ -617,6 +645,9 @@ impl Nvme {
         self.irq_pending = true;
         if self.msi_enabled {
             self.pending_msi = Some((self.msi_addr, self.msi_data));
+        } else {
+            // No MSI: assert the level INTx line so a guest using the PCI interrupt (macOS NVMe) wakes.
+            self.intx_asserted = true;
         }
     }
 }

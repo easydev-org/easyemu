@@ -2176,7 +2176,7 @@ impl MicroVm {
                         VmmError::Load(format!("open /disks/nvme.raw (set by machine.nvme): {e}"))
                     })?;
                 let dev =
-                    nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
+                    nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?;
                 br.add(0, 4, 0, Box::new(dev));
             }
             pci_bridge = Some(br);
@@ -2739,7 +2739,7 @@ impl MicroVm {
                     4,
                     0,
                     Box::new(
-                        nvme::Nvme::new(nfile)
+                        nvme::Nvme::new(nfile, PCI_NVME_GSI)
                             .map_err(|e| VmmError::Load(format!("nvme-2: {e}")))?,
                     ),
                 );
@@ -3006,7 +3006,7 @@ impl MicroVm {
                 0,
                 4,
                 0,
-                Box::new(nvme::Nvme::new(file).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
+                Box::new(nvme::Nvme::new(file, PCI_NVME_GSI).map_err(|e| VmmError::Load(format!("nvme: {e}")))?),
             );
             // Also expose the same disk as modern virtio-blk at dev2 so Linux drives it over PCI
             // MSI-X (/dev/vda). Re-open the backing file for the second device.
