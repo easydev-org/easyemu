@@ -71,6 +71,20 @@ struct X2Apic {
     acpi_uid: u32,
 }
 
+/// TYPE 0 PROCESSOR LOCAL APIC (8 bytes): ACPI processor id, 8-bit APIC id, flags. macOS's XNU
+/// `max_cpus_from_firmware` (mp_desc.c) only counts type-0 entries; a MADT with only type-9 (x2APIC)
+/// made it see 0 CPUs -> 'percpu: max_cpus_from_firmware not yet initialized' panic and kext load
+/// skipped. Emitted behind EASYEMU_MADT_XAPIC for the macOS experiment.
+#[repr(C, packed)]
+#[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
+struct LocalApic {
+    r#type: u8,
+    length: u8,
+    acpi_processor_id: u8,
+    apic_id: u8,
+    flags: u32,
+}
+
 #[repr(C, packed)]
 #[derive(Clone, Copy, zerocopy::IntoBytes, zerocopy::Immutable)]
 struct IoApic {
@@ -94,6 +108,7 @@ struct IsoOverride {
 }
 
 acpi_tables::aml_as_bytes!(X2Apic);
+acpi_tables::aml_as_bytes!(LocalApic);
 acpi_tables::aml_as_bytes!(IoApic);
 acpi_tables::aml_as_bytes!(IsoOverride);
 
@@ -130,17 +145,29 @@ pub fn build_with_pci(
         1,
         acpi_tables::madt::LocalInterruptController::Address(0xFEE0_0000),
     );
+    let madt_xapic = std::env::var_os("EASYEMU_MADT_XAPIC").is_some();
     for cpu in 0..ncpus {
         // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
         // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
-        madt.add_structure(X2Apic {
-            r#type: 9,
-            length: 16,
-            reserved: 0,
-            x2apic_id: cpu as u32,
-            flags: 1,
-            acpi_uid: cpu as u32,
-        });
+        // macOS (EASYEMU_MADT_XAPIC): also/only emit type 0 so XNU's max_cpus_from_firmware counts CPUs.
+        if madt_xapic {
+            madt.add_structure(LocalApic {
+                r#type: 0,
+                length: 8,
+                acpi_processor_id: cpu,
+                apic_id: cpu,
+                flags: 1,
+            });
+        } else {
+            madt.add_structure(X2Apic {
+                r#type: 9,
+                length: 16,
+                reserved: 0,
+                x2apic_id: cpu as u32,
+                flags: 1,
+                acpi_uid: cpu as u32,
+            });
+        }
     }
     madt.add_structure(IoApic {
         r#type: 1,
