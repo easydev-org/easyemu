@@ -723,8 +723,14 @@ impl Devices {
                                 rb[i] = *b;
                             }
                             let raw = u32::from_le_bytes(rb);
-                            let val = raw << (8 * lane.min(3) as u32);
-                            br.write_config(bus, dev, func, coff, data.len(), val);
+                            // `coff` already folds the byte lane into the config offset, so pass the raw
+                            // (UNSHIFTED) value. MEASURED: we also shifted val left by the lane, which
+                            // double-counted it — a 2-byte write of the MSI-X Message Control at port
+                            // 0xCFE (lane 2) of register 0x84 landed its enable byte at 0x88 instead of
+                            // 0x87, so msix_enable was never set and BlissOS (which configures virtio
+                            // via legacy CF8/CFC, unlike ECAM-using Linux) got no completion interrupt.
+                            // Lane 0 (4-byte writes, the common OVMF case) is unaffected: raw<<0 == raw.
+                            br.write_config(bus, dev, func, coff, data.len(), raw);
                         }
                         return ExitAction::Continue;
                     }
