@@ -1387,21 +1387,28 @@ impl Devices {
                 }
                 Some(None) => { /* RTE not programmed yet; nothing to deliver */ }
                 None => {
-                    let _ = ctx.vm.set_irq_line(gsi, true);
+                    // In-kernel IOAPIC/PIC (gsi<24): a LEVEL line. Only assert when it is not already
+                    // asserted, so we do not flood KVM with KVM_IRQ_LINE every loop iteration.
+                    // MEASURED: without this dedup easyemu issued ~393k KVM_IRQ_LINE vs 106k KVM_RUN
+                    // (3.7x per run; qemu keeps ~1:1) -- a re-assert storm that starves the vCPU.
+                    let idx = gsi as usize;
+                    if idx < self.virtio_msi_latch.len() && !self.virtio_msi_latch[idx] {
+                        let _ = ctx.vm.set_irq_line(gsi, true);
+                        self.virtio_msi_latch[idx] = true;
+                    }
                 }
             }
         } else {
             match self.virtio_msi_latch.get_mut(gsi as usize) {
                 Some(latched) if *latched => {
                     *latched = false;
-                    // MSI lines are edge triggered: lowering is just clearing the latch. (The guest has
-                    // already ACKed; nothing else to do.) A KVM_IRQ_LINE line needs an explicit deassert.
-                }
-                _ => {
+                    // MSI lines are edge triggered: lowering is just clearing the latch. A KVM_IRQ_LINE
+                    // (level) line needs an explicit deassert when we were the ones asserting it.
                     if gsi < 24 && !ctx.split_irqchip {
                         let _ = ctx.vm.set_irq_line(gsi, false);
                     }
                 }
+                _ => {}
             }
         }
     }
