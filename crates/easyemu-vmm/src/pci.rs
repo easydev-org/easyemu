@@ -743,7 +743,7 @@ mod nvme_class_test {
             std::env::temp_dir().join(format!("nvme-cls-{}.img", std::process::id())),
         )
         .unwrap();
-        let dev = crate::nvme::Nvme::new(f).unwrap();
+        let dev = crate::nvme::Nvme::new(f, 17).unwrap();
         br.add(0, 4, 0, Box::new(dev));
         // 3-byte read at 0x09: prog-if=0x02, subclass=0x08, class=0x01
         let v = br.read_config(0, 4, 0, 0x09, 3);

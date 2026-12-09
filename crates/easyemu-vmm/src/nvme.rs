@@ -664,7 +664,7 @@ mod tests {
         )
         .unwrap();
         f.set_len(1 << 20).unwrap();
-        Nvme::new(f).unwrap()
+        Nvme::new(f, 17).unwrap()
     }
     fn mem() -> GuestMem {
         GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x100_000)]).unwrap()
