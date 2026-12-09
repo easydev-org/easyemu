@@ -146,17 +146,10 @@ pub struct VirtioPciBlk {
     legacy_cfg_vector: u16,
     /// Legacy MSI-X queue vector (port 0x16 when MSI-X is enabled).
     legacy_queue_vector: u16,
-    /// INTx line (PCI interrupt pin) GSI for legacy level-triggered completion delivery, used when the
-    /// guest does NOT enable MSI-X (e.g. the BlissOS Android-x86 kernel uses INTx for virtio-blk).
-    /// Without this the async partition-scan read completes but the driver's completion wait never
-    /// wakes -> HLT-parked vCPU stalls after [vda].
-    gsi: u32,
-    /// Level INTx asserted (set on completion when MSI-X off, cleared when the guest reads ISR).
-    intx_asserted: bool,
 }
 
 impl VirtioPciBlk {
-    pub fn new(disk: Box<dyn crate::disk::Disk>, gsi: u32) -> std::io::Result<Self> {
+    pub fn new(disk: Box<dyn crate::disk::Disk>, _gsi: u32) -> std::io::Result<Self> {
         // Capacity MUST be the guest-visible virtual size (qcow2 virtual_size), not the host file
         // length: for a qcow2 the file is the compressed container, and OVMF/the guest address the
         // virtual disk. The Disk trait hides which format backs it.
@@ -187,8 +180,6 @@ impl VirtioPciBlk {
             legacy_isr: 0,
             legacy_cfg_vector: 0xffff,
             legacy_queue_vector: 0xffff,
-            gsi,
-            intx_asserted: false,
         })
     }
 
@@ -287,18 +278,8 @@ impl PciDevice for VirtioPciBlk {
                 return;
             }
             o if o >= ISR_OFF && o < ISR_OFF + 0x100 => {
-                // ISR status byte. When MSI-X is enabled the byte is unused (virtio 1.2 4.1.5.1.2).
-                // When MSI-X is off (legacy INTx), reading ISR is the interrupt-acknowledge: return the
-                // latched status (bit0 = used ring updated) and DEASSERT the INTx line so the next
-                // completion re-raises it. Without the deassert, the level line would storm.
-                if data.is_empty() {
-                    return;
-                }
-                let v = self.legacy_isr;
-                self.legacy_isr = 0;
-                self.intx_asserted = false;
-                data[0] = v;
-                for b in data.iter_mut().skip(1) {
+                // MSI-X is enabled: the ISR status byte is unused (virtio 1.2 4.1.5.1.2). Return 0.
+                for b in data.iter_mut() {
                     *b = 0;
                 }
                 return;
@@ -413,21 +394,7 @@ impl PciDevice for VirtioPciBlk {
     }
 
     fn gsi(&self) -> Option<u32> {
-        // Legacy INTx line so a guest that does NOT enable MSI-X (e.g. BlissOS) still gets completion
-        // interrupts. When MSI-X is enabled the guest uses MSI and INTx is not asserted (irq_actions
-        // only reports assertion from intx_asserted, which process() sets only when MSI-X is off).
-        Some(self.gsi)
-    }
-    fn interrupt_pin(&self) -> u8 {
-        1 // INTA -> routed to self.gsi via the ACPI _PRT
-    }
-    fn irq_actions(&mut self) -> (bool, bool) {
-        // Level INTx: assert while intx_asserted; deassert when the guest read ISR (cleared it).
-        if self.intx_asserted {
-            (true, false)
-        } else {
-            (false, false)
-        }
+        None // MSI-X only: no legacy INTx line.
     }
     fn take_pending_msi(&mut self) -> Option<(u64, u32)> {
         self.pending_msi.take()
@@ -832,15 +799,8 @@ impl VirtioPciBlk {
             let _ = mem.write_obj(used_idx.wrapping_add(1), GuestAddress(q.used + 2));
             self.queue.last_avail = self.queue.last_avail.wrapping_add(1);
         }
-        // INTx fallback: a guest that did NOT enable MSI-X (e.g. BlissOS's Android-x86 kernel) relies
-        // on the legacy level-triggered PCI interrupt. Mark the ISR status (bit0 = used-ring updated)
-        // and assert the interrupt line so the driver's completion wait wakes. Cleared when the guest
-        // reads the ISR. Without this the async partition-scan read completes but never wakes the
-        // driver -> HLT-parked vCPU stalls after [vda].
-        if !self.msix_enable && self.queue.last_avail != 0 {
-            self.legacy_isr |= 1;
-            self.intx_asserted = true;
-        }
+        // MSI-X only: the queue-completion interrupt is delivered by raising the queue's MSI-X vector
+        // (see raise_queue_msix, called right after process()). No ISR/INTx bookkeeping.
     }
 
     /// Deliver the virtqueue-completion MSI-X, if the guest enabled MSI-X and mapped a vector to the
