@@ -27,7 +27,7 @@ booted with `easyemu run --config <toml>` on the `kvmdev` pod (KVM, OVMF/UEFI).
 | OpenBSD | ✅ firmware→`BOOTX64`→`booting hd0a:/bsd`→kernel `entry point` (CPU ~100%) — OpenBSD console is VGA by design; its published smoke checks the screen, not serial |
 | NetBSD | ⛔ the published disk is **BIOS/MBR-only**. Re-made as UEFI (see below): OVMF loads and runs NetBSD's `bootx64.efi`, but it `#UD`s inside the loader unless the **full boot chain (`/boot` second stage) is in the ESP** — i.e. needs a properly install-made UEFI disk |
 
-### Linux (desktop) — 10/12 verified booting at 1920x1080 (full graphical desktop)
+### Linux (desktop) — 11/12 verified booting at 1920x1080 (full graphical desktop)
 All render at **1920x1080** via easyemu's built-in VNC + virtio-gpu (default size now 1920x1080 to
 match easyvm). Evidence screenshots in `docs/evidence-<distro>-1920x1080.png`.
 
