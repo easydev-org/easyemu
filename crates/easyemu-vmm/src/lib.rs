@@ -2597,26 +2597,34 @@ impl MicroVm {
                 .map_err(|e| VmmError::Kvm(e.to_string()))?
         };
 
-        // slot 1: OVMF firmware in the top 4 MiB. A SECOND GuestMemoryMmap backs it (it is at a high
-        // guest-physical address, not contiguous with RAM). We keep it alive on the MicroVm.
-        let fw_image = firmware::load(&fw.code, &fw.vars)
-            .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
+        // slot 1: firmware at the top of the 32-bit address space. UEFI (OVMF) is a split VARS|CODE
+        // 4 MiB image at 0xFFC00000; a legacy BIOS (SeaBIOS) is a flat image placed so its last byte
+        // is 0xFFFFFFFF (reset vector inside its final 16 bytes). Both enter at 0xFFFFFFF0 in real mode.
+        let (fw_image, fw_base) = if fw.is_bios() {
+            let (img, base) = firmware::load_bios(&fw.code)
+                .map_err(|e| VmmError::Load(format!("bios firmware: {e}")))?;
+            tracing::info!(path = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading legacy BIOS image");
+            (img, base)
+        } else {
+            (firmware::load(&fw.code, &fw.vars)
+                .map_err(|e| VmmError::Load(format!("firmware: {e}")))?, firmware::FIRMWARE_BASE)
+        };
         let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
             GuestMemoryMmap::from_ranges(&[(
-                GuestAddress(firmware::FIRMWARE_BASE),
+                GuestAddress(fw_base),
                 fw_image.len(),
             )])
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
         fw_mem
-            .write_slice(&fw_image, GuestAddress(firmware::FIRMWARE_BASE))
+            .write_slice(&fw_image, GuestAddress(fw_base))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
             slot: 1,
-            guest_phys_addr: firmware::FIRMWARE_BASE,
+            guest_phys_addr: fw_base,
             memory_size: fw_image.len() as u64,
             userspace_addr: fw_mem
-                .get_host_address(GuestAddress(firmware::FIRMWARE_BASE))
+                .get_host_address(GuestAddress(fw_base))
                 .unwrap() as u64,
             flags: 0,
         };

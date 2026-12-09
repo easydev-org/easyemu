@@ -31,3 +31,19 @@ pub fn load(code_path: &str, vars_path: &str) -> std::io::Result<Vec<u8>> {
 pub fn reset_vector_in_image() -> u64 {
     FIRMWARE_BASE + FIRMWARE_SIZE - 16
 }
+
+/// A flat legacy-BIOS image (e.g. SeaBIOS `bios-256k.bin`, 256 KiB). Returns (image, guest base).
+/// The image is loaded so its LAST byte is at 0xFFFFFFFF, i.e. base = 0x1_0000_0000 - len, which puts
+/// the architectural reset vector 0xFFFFFFF0 inside the image's final 16 bytes. SeaBIOS then runs from
+/// reset, scans for a bootable MBR disk and boots a BIOS-only guest (NetBSD's published disk).
+pub fn load_bios(code_path: &str) -> std::io::Result<(Vec<u8>, u64)> {
+    let img = std::fs::read(code_path)?;
+    if img.is_empty() || img.len() > 0x10_0000 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("BIOS image {code_path} has implausible size {} (want <= 1 MiB)", img.len()),
+        ));
+    }
+    let base = 0x1_0000_0000u64 - img.len() as u64;
+    Ok((img, base))
+}

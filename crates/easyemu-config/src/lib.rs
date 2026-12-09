@@ -25,7 +25,20 @@ pub enum MachineKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Firmware {
     pub code: String,
+    #[serde(default)]
     pub vars: String,
+    /// Firmware kind: "uefi" (default, OVMF split code+vars at the top 4 MiB) or "bios" (a flat
+    /// legacy BIOS image such as SeaBIOS `bios-256k.bin`, loaded at the top 256 KiB, so a BIOS/MBR-only
+    /// guest like NetBSD's published disk can boot). Unknown values fall back to "uefi".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+}
+
+impl Firmware {
+    /// True when this is a flat legacy-BIOS image (not split UEFI code+vars).
+    pub fn is_bios(&self) -> bool {
+        matches!(self.kind.as_deref(), Some("bios") | Some("BIOS") | Some("seabios"))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
