@@ -680,6 +680,7 @@ impl Devices {
                 }
                 if addr == 0x71 {
                     if let Some(&b) = data.first() {
+                        if std::env::var_os("EASYEMU_CMOSW").is_some() { eprintln!("CMOSWR rawidx={:#x} idx={:#x} v={:#x}", self.cmos.peek_raw_index(), self.cmos.peek_index(), b); }
                         self.cmos.write_data(b);
                     }
                     return ExitAction::Continue;

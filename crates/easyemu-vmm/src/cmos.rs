@@ -14,6 +14,7 @@
 pub struct Cmos {
     regs: [u8; 128],
     index: u8,
+    raw_index: u8,
 }
 
 impl Cmos {
@@ -53,12 +54,23 @@ impl Cmos {
         // Base memory in KiB at 0x15/0x16 (640).
         regs[0x15] = 0x80;
         regs[0x16] = 0x02; // 0x0280 = 640 KiB
-        Cmos { regs, index: 0 }
+        Cmos { regs, index: 0, raw_index: 0 }
     }
 
     /// Write the index port 0x70. Bit 7 is the NMI-disable flag; the low 7 bits select the register.
     pub fn write_index(&mut self, v: u8) {
+        self.raw_index = v;
         self.index = v & 0x7F;
+    }
+
+    /// Current selected register index (for diagnostics).
+    pub fn peek_index(&self) -> u8 {
+        self.index
+    }
+
+    /// Raw value last written to port 0x70 (incl. the bit-7 NMI-disable flag).
+    pub fn peek_raw_index(&self) -> u8 {
+        self.raw_index
     }
 
     /// Read the selected data register.
@@ -98,10 +110,17 @@ impl Cmos {
     /// Current broken-down UTC time as (year, month, day, hour, minute, second, day_of_week).
     fn rtc_now(&self) -> (u32, u8, u8, u8, u8, u8, u8) {
         use std::time::{SystemTime, UNIX_EPOCH};
-        let secs = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
+        // Optional frozen clock (EASYEMU_RTC_FREEZE): every register read returns the SAME instant, so a
+        // driver that reads the time block twice and retries until two reads match cannot see a
+        // second-boundary mismatch. Diagnostic for the Windows HAL RTC retry loop.
+        let secs = if std::env::var_os("EASYEMU_RTC_FREEZE").is_some() {
+            1_700_000_000 // fixed instant (2023-11-14)
+        } else {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0)
+        };
         civil_from_unix(secs)
     }
 
