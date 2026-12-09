@@ -673,6 +673,7 @@ impl Devices {
                 // = CMOS/RTC index (0x70) / data (0x71) =================================
                 if addr == 0x70 {
                     if let Some(&b) = data.first() {
+                        if std::env::var_os("EASYEMU_CMOSTR").is_some() { eprintln!("CMOSIDX b={:#x}", b); }
                         self.cmos.write_index(b);
                     }
                     return ExitAction::Continue;
@@ -873,6 +874,7 @@ impl Devices {
                 // = CMOS/RTC data read (0x71) ==========================================
                 if addr == 0x71 {
                     let v = self.cmos.read_data();
+                    if std::env::var_os("EASYEMU_CMOSTR").is_some() { eprintln!("CMOSRD v={:#x}", v); }
                     for b in data.iter_mut() {
                         *b = v;
                     }

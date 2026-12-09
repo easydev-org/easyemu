@@ -111,12 +111,14 @@ impl Cmos {
     /// to see occasionally.
     fn uip_active() -> bool {
         use std::time::{SystemTime, UNIX_EPOCH};
-        // Toggle UIP quickly (set 15 ms, clear 15 ms) so any driver that busy-waits on the bit
-        // (e.g. Windows' HAL reading Status A on port 0x71) sees it flip within tens of ms instead of
-        // blocking for up to a second.
+        // Real MC146818: UIP is set for ~2 ms ending at each 1-second update boundary, and CLEAR the
+        // rest of the second. MEASURED (Windows): a fast 15ms-on/15ms-off toggle made Windows' RTC
+        // "read time then verify UIP unchanged" loop retry forever (Status A 0x0A polled 21713x) --
+        // the bit flipped mid-read every time. Report UIP set only for the first 2 ms of each second
+        // so a read that starts when UIP=0 sees it stay 0 for the whole (~microsecond) register read.
         SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| (d.subsec_millis() % 30) < 15)
+            .map(|d| d.subsec_millis() < 2)
             .unwrap_or(false)
     }
 
