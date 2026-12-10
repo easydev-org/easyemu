@@ -181,3 +181,33 @@ runs (sometimes at HaliHaltSystem, sometimes apparently idle in KeAccumulateTick
 the BCD debug elements; with a clean BCD the halt is consistently the 0x5C bugcheck.
 Next: extract hal.dll from the disk, match its PDB, disassemble the KeBugCheckEx(0x5C) site to see
 which HalpInitialize* check fails, and add/fix the corresponding platform device.
+
+## 2026-12-10: Windows 0xc0000225 ROOT CAUSE = OVMF has no writable variable store (CFI probe)
+
+Decisive A/B: qemu boots the SAME windows-10.raw to a full desktop; easyemu reaches only the Windows
+Boot Manager "Preparing Automatic Repair" -> 0xc0000225. The disk/BCD/GPT are correct (verified: the
+BCD device element's partition GUID DF0C00DB-... and disk GUID CA6E1B54-... match the real GPT;
+`\EFI\Microsoft\Boot\bootmgfw.efi` + `\Recovery\WindowsRE\Winre.wim` exist).
+
+Evidence chain:
+- easyemu never has OVMF write any UEFI variable: after a full run the vars file md5 is byte-identical
+  to the input; the new persist-on-drop path reports writing 540672 bytes but they equal the input.
+- qemu's OVMF, on the same run, writes BootOrder + Boot0000 + BootManagerMenuApp, and boots to desktop.
+- easyemu's serial always shows `BdsDxe: ... Boot0002 "UEFI Misc Device"` (the removable-media
+  fallback), even when handed qemu's vars file that already contains a valid Boot0000.
+
+Root cause (from OvmfPkg/QemuFlashFvbServicesRuntimeDxe/QemuFlash.c): OVMF's QemuFlashDetected()
+writes CLEAR_STATUS_CMD (0x50) to the flash base and reads it back. On easyemu the firmware region is
+a plain writable KVM RAM mapping (slot 1, flags=0), so the readback equals what was written ->
+OVMF logs "FD behaves as RAM" -> QemuFlashDetected() returns FALSE -> QemuFlashInitialize() returns
+EFI_WRITE_PROTECTED -> OVMF runs with NO writable variable store for the whole boot. Windows bootmgr
+records boot-attempt/boot-success state via SetVariable; with a read-only store that state is lost, so
+bootmgr concludes the last boot failed and enters "Preparing Automatic Repair", then 0xc0000225
+because there is no recovery image reachable the way it expects. Linux/BSD guests don't need a writable
+NVRAM so all 13 still boot.
+
+FIX (not yet implemented): present the firmware region with QEMU-CFI pflash write semantics so
+QemuFlashDetected() observes FLASH (the CLEAR_STATUS/READ_STATUS/WRITE_BYTE command dance) instead of
+RAM. That means trapping writes at the flash base (currently direct KVM RAM) — likely by mapping the
+flash as a trapped MMIO region and emulating CFI commands, OR mirroring QEMU's pflash_cfi01 model. This
+is the one remaining blocker between easyemu and a Windows desktop.
