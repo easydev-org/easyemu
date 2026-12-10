@@ -437,3 +437,31 @@ Two concrete easyemu defects visible now:
    boot-application parameters handoff, or a firmware memory-map/runtime difference bootmgr reads.
 Next: fix HPET (so the default config matches qemu), then diff bootmgr's ImageArch transfer inputs
 (memory map, image base, page tables) easyemu-vs-qemu at 0x10113e64 entry.
+
+## 2026-12-10 (cont2): winload.efi RUNS and returns 0xc0000225 itself — failure is inside winload, not bootmgr
+
+Using bootmgfw.pdb symbols + the gdbstub I traced the bootmgr→OS-loader handoff precisely:
+- BmTransferExecution(0x1002122c) -> BlImgLoadBootApplication(0x10077824) returns RAX=0 (SUCCESS):
+  bootmgr successfully reads & maps winload.efi.
+- Then BlImgStartBootApplication(0x1007807c -> ImgFwStartBootApplication 0x1008ca5c ->
+  ImgArchStartBootApplication 0x10091108 -> BlpArchTransferTo64BitApplication 0x10113e64):
+  this transfers to the loaded image's entry. The entry is winload's OslMain.
+- Verified winload's runtime base by breaking the transfer: OslMain entry=0x1008ca5c? No — actual
+  runtime base = 0x1afe000, OslMain entry=0x1aff090 (bytes 48 8bc4... match winload OslMain prologue).
+- Breaking winload OslpMain: it runs; OslpMain returns 0xc0000225. Tracing its calls, the failing
+  value originates from the OslPrepareTarget path inside winload (the function that maps & reads the
+  partition's boot sector and sets up the load image). winload is what produces STATUS_NOT_FOUND, not
+  bootmgr.
+So the divergence from qemu is a platform input winload reads during prepare (memory map / mapped
+boot-sector bytes / a BCD element it expects the firmware to have persisted). 
+
+CONTROL (verified with VNC screenshot): qemu-system-x86_64 -machine pc (SAME i440fx), SAME OVMF_CODE/
+VARS, SAME windows-10.raw, SAME virtio-blk-pci, -m 2048, boots to the full Windows 10 desktop (blue
+desktop, Recycle Bin, Edge, taskbar clock 8:29 PM). So machine/firmware/disk/devices are all proven.
+HPET note: that working qemu-pc run had HPET at its default for `pc` (off) — matching easyemu's
+EASYEMU_NO_HPET=1 run, which also boots to winload. easyemu with HPET ON (default) instead hangs at
+the OVMF "BdsDxe: starting Boot0002" line (serial ~327 bytes, black screen) — a real, separate easyemu
+HPET-model bug, but NOT the 0xc0000225 differentiator (qemu-pc had HPET off too).
+
+Verified outcome is deterministic (3/3 easyemu runs => Windows Boot Manager / Status 0xc0000225).
+159 unit tests pass; 4 gdbstub fixes committed (conditional bps, step-over, PDB tooling).
