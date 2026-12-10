@@ -113,3 +113,28 @@ NixOS 26.11 · Zorin OS 18.1 · FreeBSD 15.1 · GhostBSD · Tribblix(illumos)  �
 macOS: XNU boots fully with serial verbose to full ACPI + kext init (no desktop yet).
 Windows 10: bootmgr loads, HAL init HLT-stalls (no desktop yet).
 Waydroid/BlissOS: base images present locally (waydroid repro needs in-guest `waydroid init`).
+
+## Windows 10 — precise stall (TPR=0xF0 kernel spin + CMOS Status A loop)
+
+With EASYEMU_STALL + RIPBYTES on the rebuilt env, Windows (vcpus=1 and 2) reaches the kernel
+(cr3=0x1ad002, rip 0xfffff8xx…) then tight-spins at ONE rip forever (STALL prints the same rip +
+registers every 8s while tsc advances):
+  lapic tpr=0xf0 (HIGH_LEVEL, masks all maskable interrupts), iflag=false, irr=[], tscdl=0
+and RIPBYTES concurrently catches the HAL CMOS helper `in 0x71; ret` (index rbx=0x0A = RTC Status A)
+called from the HalpCmosRead region. i.e. the kernel is at HIGH_LEVEL/IF=0 reading CMOS Status A in a
+loop — the previously-documented Windows HAL RTC gate. vcpus=1 vs 2 and EASYEMU_HOST_CPU don't change
+it; the checkpoint binary (a89a156) and HEAD behave identically (not a regression). Root cause still
+open; needs kernel-symbol-level RE (no tracefs on the non-priv pod).
+
+## macOS — reached full ACPI XSDT walk, still idles at early kext
+
+The new PNP0B00 RTC DSDT node moved macOS past 'RSDP only' to the FULL ACPI walk (`ACPI: XSDT
+0xBFBFB000`, `FACP`, `APIC rev3`) + `pci (build)`, then XNU idles at ~2% CPU right after
+`CoreAnalyticsHub start completed` (an early telemetry kext), before IOPCIDevice/NVMe enumeration.
+So it never reaches `Got boot device`/APFS. VNC 1920x1080 stays black (virtio-gpu not painted by
+OpenCore/XNU — expected: SMC-less + no macOS GPU driver bound yet). The idle is an early-kext
+dependency/IOKit-match wait, not storage I/O (no NVMe commands).
+
+## Still-open hard gates (need deeper tooling): Windows HAL CMOS/TPR spin; macOS early-kext idle.
+Both are guest-kernel-internal and would benefit from kernel symbols / a gdb stub / KVM tracefs
+(the non-priv pod has none of these).
