@@ -387,3 +387,20 @@ BLOCKERS (need user input):
    attempted without the user providing those disk images.
 2. macOS: only mac15f14.raw (+ macfw/OpenCore) is present; mac14/mac26 disks absent. The early-kext
    idle (CoreAnalyticsHub) could be debugged with the same gdbstub, but a desktop was not reached.
+
+## 2026-12-10: corrected — bootmgr DOES read p3 (BLKTRACE); the read-fn breakpoint addr was wrong
+
+Correction to the "BlockIoRead hits=0" observation: BLKTRACE (virtio-blk at the device level) has
+repeatedly shown bootmgr reads p3 (sector 0x8a800 boot sector, deep MFT sectors ~770xxx). So the
+0x1004a288 BlockIoRead / 0x100628e0 BlFileMount breakpoints were aimed at the WRONG symbols (bootmgr's
+effective read path is a different function), NOT evidence that it skips the disk. The genuine, earlier,
+reproducible finding stands: qemu and easyemu's bootmgr read the SAME p3 sectors for the first 171
+requests, then diverge by exactly one sector at the NTFS $MFT walk (qemu 770443 vs easyemu 770444),
+with identical correct disk bytes returned. So the divergence is inside bootmgr's NTFS driver's own
+computation, driven by some byte it parsed earlier / some runtime input — not the storage.
+
+deeper gdbstub limitation hit: a breakpoint on a function called in a loop (e.g. BcdUtilGetBootOption
+for elem 0x1500000e, BmpProcessBootEntry) re-stops on every call, and each stop costs an RSP round-trip
+(~0.3-0.5s), so tracing a hot path is impractical. To make the debugger efficient enough to bisect the
+NTFS divergence needs conditional in-hypervisor breakpoints (compare RIP+regs on the run-loop thread and
+only stop when a condition holds), which is more engineering.
