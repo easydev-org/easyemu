@@ -339,7 +339,26 @@ pub fn build_with_pci(
     let madt_len = madt_tbl.len() as u64;
     let dsdt_addr = madt_addr + madt_len;
 
-    let fadt_tbl = build_fadt(&oem_id, dsdt_addr as u32, pm_tmr);
+    // ---- FACS (Firmware ACPI Control Structure) ----
+    // qemu q35 always publishes a FACS and points the FADT FIRMWARE_CTRL/X_FIRMWARE_CTRL at it.
+    // MEASURED (Windows 10 HAL): with no FACS the HAL's ACPI power/NVS path (pmsleep.c) fails its
+    // non-volatile-data check and bugchecks 0x5C HAL_INITIALIZATION_FAILED (Arg1=0x8200,
+    // Arg2=STATUS_UNSUCCESSFUL). The FACS is a 64-byte structure; at boot only the signature, length,
+    // hardware-signature (0) and version are meaningful; the OS fills the rest. Lay it out right after
+    // the DSDT so the FADT below can point at it.
+    let facs_addr = dsdt_addr + dsdt_tbl.len() as u64;
+    let mut facs = vec![0u8; 64];
+    facs[0..4].copy_from_slice(b"FACS");
+    facs[4..8].copy_from_slice(&64u32.to_le_bytes()); // length
+    // HardwareSignature (offset 8) = 0: firmware does not need to reinit hardware on resume.
+    facs[12..16].copy_from_slice(&0u32.to_le_bytes()); // FIRMWARE_WAKING_VECTOR
+    facs[16..20].copy_from_slice(&0u32.to_le_bytes()); // GLOBAL_LOCK
+    facs[20..24].copy_from_slice(&0u32.to_le_bytes()); // FLAGS
+    facs[24..32].copy_from_slice(&0u64.to_le_bytes()); // X_FIRMWARE_WAKING_VECTOR
+    facs[32..40].copy_from_slice(&0u64.to_le_bytes()); // X_GLOBAL_LOCK
+    facs[40] = 2; // VERSION (current FACS version)
+
+    let fadt_tbl = build_fadt(&oem_id, dsdt_addr as u32, facs_addr as u32, pm_tmr);
     // ---- MCFG (PCI ECAM), if a PCI host bridge is present ----
     let mcfg_tbl: Option<Vec<u8>> = ecam.as_ref().map(|e| {
         // struct acpi_mcfg_allocation (16 bytes): base u64, segment u16, bus_start u8, bus_end u8,
@@ -354,7 +373,7 @@ pub fn build_with_pci(
         body.extend_from_slice(&0u32.to_le_bytes()); // reserved
         table(b"MCFG", &oem_id, b"EASYEMCF", 1, &body)
     });
-    let mcfg_addr = dsdt_addr + dsdt_tbl.len() as u64;
+    let mcfg_addr = facs_addr + facs.len() as u64;
     let _ = &mcfg_tbl;
 
     // ---- HPET (High Precision Event Timer) ACPI table + FADT HPET_BLK pointer, matching qemu q35.
@@ -411,6 +430,7 @@ pub fn build_with_pci(
     tables.extend_from_slice(&fadt_tbl);
     tables.extend_from_slice(&madt_tbl);
     tables.extend_from_slice(&dsdt_tbl);
+    tables.extend_from_slice(&facs);
     if let Some(m) = mcfg_tbl {
         tables.extend_from_slice(&m);
     }
@@ -495,6 +515,7 @@ pub fn build_loader(
     // DSDT's address; convert to relative offset of the DSDT within the blob.
     let fadt_off = find_table(&tables, b"FACP");
     let dsdt_off = find_table(&tables, b"DSDT");
+    let facs_off = find_table(&tables, b"FACS");
     let mut fadt_dsdt_fields = Vec::new(); // (offset_in_blob, size)
     if let Some(fo) = fadt_off {
         if dsdt_off.is_some() {
@@ -503,6 +524,15 @@ pub fn build_loader(
             fadt_dsdt_fields.push((p, 4usize));
             let p64 = fo + 0x8C;
             tables[p64..p64 + 8].copy_from_slice(&(dsdt_off.unwrap() as u64).to_le_bytes());
+            fadt_dsdt_fields.push((p64, 8usize));
+        }
+        // FACS: FIRMWARE_CTRL (32-bit) at FADT table offset 0x24, X_FIRMWARE_CTRL (64-bit) at 0x84.
+        if let Some(fa) = facs_off {
+            let p = fo + 0x24;
+            tables[p..p + 4].copy_from_slice(&(fa as u32).to_le_bytes());
+            fadt_dsdt_fields.push((p, 4usize));
+            let p64 = fo + 0x84;
+            tables[p64..p64 + 8].copy_from_slice(&(fa as u64).to_le_bytes());
             fadt_dsdt_fields.push((p64, 8usize));
         }
     }
@@ -613,7 +643,7 @@ fn find_table(blob: &[u8], sig: &[u8; 4]) -> Option<usize> {
 /// FADT: a hardware-reduced table. The FADT is 276 bytes total (36 header + 240 body) in ACPI 6.x;
 /// the DSDT address is at table offset 40 (0x28) and the Flags at 0x70. We zero everything else, which
 /// is correct for hardware-reduced ACPI (the PM blocks are ignored).
-fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> {
+fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, facs_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> {
     let mut b = vec![0u8; 240]; // body
                                 // DSDT (32-bit) at table offset 40, AND X_DSDT (64-bit) at table offset 0x8C. MEASURED: an ACPI 6.x
                                 // FADT makes the kernel prefer X_DSDT; leaving it 0 while only DSDT is set meant the DSDT was never
@@ -621,6 +651,12 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
     b[40 - 36..44 - 36].copy_from_slice(&dsdt_addr.to_le_bytes());
     let x_dsdt_off = 0x8C - 36;
     b[x_dsdt_off..x_dsdt_off + 8].copy_from_slice(&(dsdt_addr as u64).to_le_bytes());
+    // FIRMWARE_CTRL (32-bit) at table offset 0x24, X_FIRMWARE_CTRL (64-bit) at 0x84: point at the FACS.
+    // MEASURED (Windows 10 HAL): the ACPI power/NVS path bugchecks 0x5C HAL_INITIALIZATION_FAILED when
+    // no FACS is published; qemu q35 always provides one.
+    b[0x24 - 36..0x28 - 36].copy_from_slice(&facs_addr.to_le_bytes());
+    let x_facs_off = 0x84 - 36;
+    b[x_facs_off..x_facs_off + 8].copy_from_slice(&(facs_addr as u64).to_le_bytes());
     let flags_off = 0x70 - 36; // table offset 0x70 -> body offset 0x4C
     match pm_tmr {
         // The `pc` machine: a FULL (non hardware-reduced) ACPI with a PM timer at `pm_tmr`. OVMF's
@@ -660,11 +696,36 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
             b[0x30 - 36..0x34 - 36].copy_from_slice(&0xB2u32.to_le_bytes()); // SMI_CMD
             b[0x34 - 36] = 0xF1; // ACPI_ENABLE
             b[0x35 - 36] = 0xF0; // ACPI_DISABLE
-                                 // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0).
-                                 // EXPERIMENT: also set HW_REDUCED_ACPI (bit 20) so Linux skips the SCI_EN enable handshake
-                                 // (which fails here) and directly enables ACPI + uses MCFG/ECAM. OVMF's early timer already
-                                 // works via the FADT PM_TMR block regardless of this flag at the point it needs it.
-            let flags: u32 = (1 << 0) | (1 << 20);
+            // MEASURED (Windows 10 HAL, pmregs.c): the HAL rejects a FADT whose SCI_INT is 0 and whose
+            // power-management fields are zeroed; it bugchecks 0x5C HAL_INITIALIZATION_FAILED with the
+            // fault attributed to acpi\pmregs.c. Match qemu q35 (ICH9) exactly for the fields the HAL
+            // validates:
+            //   SCI_INT (table 0x2E) = 9          (qemu q35 SCI GSI)
+            //   INT_MODEL (0x25)     = 1          (Multiple APIC) -- ACPI 1.0 field, reserved in 2.0+
+            //   RTC_CENTURY (0x6C)   = 0x32       (CMOS century register index)
+            //   P_LVL2/3_LAT (0x60/0x62) = 0xFFF  (C2/C3 not supported)
+            //   RESET_REG (0x74 GAS) = I/O 0xCF9, RESET_VALUE 0x0F, + RESET_REG_SUP flag
+            b[0x2E - 36..0x30 - 36].copy_from_slice(&9u16.to_le_bytes()); // SCI_INT
+            b[0x2C - 36] = 1; // INT_MODEL = Multiple APIC (ACPI 1.0 field; reserved 2.0+)
+            b[0x6C - 36] = 0x32; // CENTURY
+            // IAPC_BOOT_ARCH (table 0x6D, 2 bytes): bit1 = 8042 keyboard controller present.
+            b[0x6D - 36..0x6F - 36].copy_from_slice(&2u16.to_le_bytes());
+            b[0x60 - 36..0x62 - 36].copy_from_slice(&0x0FFFu16.to_le_bytes()); // P_LVL2_LAT
+            b[0x62 - 36..0x64 - 36].copy_from_slice(&0x0FFFu16.to_le_bytes()); // P_LVL3_LAT
+            // RESET_REG: Generic Address Structure at table offset 0x74 (I/O space, 1 byte, port 0xCF9).
+            {
+                let r = 0x74 - 36;
+                b[r] = 1; // AddressSpaceId = I/O
+                b[r + 1] = 8; // RegisterBitWidth
+                b[r + 2] = 0; // RegisterBitOffset
+                b[r + 3] = 0; // AccessSize
+                b[r + 4..r + 12].copy_from_slice(&0xCF9u64.to_le_bytes());
+                b[0x74 - 36 + 12] = 0x0F; // RESET_VALUE
+            }
+            // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0), PROC_C1
+            // (bit 1), SLP_BUTTON (bit 2), RTC_S4 (bit 5), USE_PLATFORM_CLOCK (bit 6), RESET_REG_SUP
+            // (bit 10) — qemu q35's set minus FORCE_APIC_CLUSTER_MODEL.
+            let flags: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10);
             b[flags_off..flags_off + 4].copy_from_slice(&flags.to_le_bytes());
         }
         None => {
@@ -672,7 +733,12 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, pm_tmr: Option<u16>) -> Vec<u8> 
             b[flags_off..flags_off + 4].copy_from_slice(&hw_reduced.to_le_bytes());
         }
     }
-    table(b"FACP", oem_id, b"EASYEMFT", 6, &b)
+    // REVISION 3 (ACPI 2.0), matching qemu q35/ICH9. MEASURED (Windows 10 HAL): a rev-6 FADT must
+    // also carry valid SLEEP_CONTROL_REG / SLEEP_STATUS_REG GAS entries (table >= 0x114); ours were
+    // zero, and the HAL's ACPI PM-register parser (pmregs.c) rejects it and bugchecks 0x5C
+    // HAL_INITIALIZATION_FAILED. Rev 3 ends at X_GPE1_BLK (276-byte table) which is what we emit, and
+    // it still carries X_DSDT so the kernel prefers it. This is exactly qemu q35's FADT revision.
+    table(b"FACP", oem_id, b"EASYEMFT", 3, &b)
 }
 
 fn build_rsdp(oem_id: &[u8; 6], xsdt_addr: u64) -> Vec<u8> {
@@ -1432,15 +1498,18 @@ mod tests {
                 a.tables[off + 7],
             ]) as usize;
             assert!(len >= 36 && off + len <= a.tables.len(), "bad len {len}");
-            assert!(
-                sum0(&a.tables[off..off + len]),
-                "checksum bad for {:?}",
-                sig
-            );
+            // FACS is not an ACPI SDT: it has no checksum byte at offset 9.
+            if sig != b"FACS" {
+                assert!(
+                    sum0(&a.tables[off..off + len]),
+                    "checksum bad for {:?}",
+                    sig
+                );
+            }
             seen.push(String::from_utf8_lossy(sig).to_string());
             off += len;
         }
-        assert_eq!(seen, vec!["XSDT", "FACP", "APIC", "DSDT"]);
+        assert_eq!(seen, vec!["XSDT", "FACP", "APIC", "DSDT", "FACS"]);
     }
 
     #[test]
@@ -1528,7 +1597,7 @@ mod tests {
             off += len;
         }
         let f = facp.expect("FADT present");
-        assert_eq!(f[8], 6, "FADT revision 6");
+        assert_eq!(f[8], 3, "FADT revision 3");
         let dsdt32 = u32::from_le_bytes(f[40..44].try_into().unwrap());
         let x_dsdt = u64::from_le_bytes(f[0x8C..0x8C + 8].try_into().unwrap());
         assert_ne!(dsdt32, 0, "DSDT Address set");
@@ -1717,10 +1786,12 @@ mod loader_tests {
             let table = &mem[off..off + len];
             let cs = sum8(table);
             sigs.push(sig.clone());
-            assert_eq!(
-                cs, 0,
-                "table {sig} checksum must be 0 after loader, got {cs:#x}"
-            );
+            if sig != "FACS" {
+                assert_eq!(
+                    cs, 0,
+                    "table {sig} checksum must be 0 after loader, got {cs:#x}"
+                );
+            }
             // XSDT entries point within the blob.
             off += len;
         }
