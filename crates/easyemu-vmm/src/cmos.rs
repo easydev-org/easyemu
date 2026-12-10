@@ -204,6 +204,32 @@ impl Cmos {
     }
 }
 
+/// Route the MC146818 over the generic `Bus`: port 0x70 is the index latch (reads return 0xFF, as
+/// qemu's mc146818 does), port 0x71 reads/writes the selected register. `base` is expected to be 0x70.
+impl crate::bus::BusDevice for Cmos {
+    fn read(&mut self, base: u64, offset: u64, data: &mut [u8]) {
+        let port = base + offset;
+        let v = match port {
+            0x70 => 0xFF, // index port is write-only; a read returns 0xFF (qemu parity)
+            0x71 => self.read_data(),
+            _ => return,
+        };
+        for b in data.iter_mut() {
+            *b = v;
+        }
+    }
+
+    fn write(&mut self, base: u64, offset: u64, data: &[u8]) {
+        let port = base + offset;
+        let Some(&b) = data.first() else { return };
+        match port {
+            0x70 => self.write_index(b),
+            0x71 => self.write_data(b),
+            _ => {}
+        }
+    }
+}
+
 /// Convert a value to 2-digit BCD.
 fn bcd(v: u32) -> u8 {
     let d = (v % 100) as u8;
@@ -237,6 +263,41 @@ fn civil_from_unix(secs: u64) -> (u32, u8, u8, u8, u8, u8, u8) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bus::BusDevice;
+
+    #[test]
+    fn busdevice_index_and_data_ports() {
+        let mut c = Cmos::new(1 << 30);
+        // Read of index port 0x70 returns 0xFF (write-only).
+        let mut buf = [0u8; 1];
+        c.read(0x70, 0, &mut buf);
+        assert_eq!(buf[0], 0xFF);
+        // Select reg 0x15 (base memory low) via 0x70, read it via 0x71 = 640 & 0xff = 0x80.
+        c.write(0x70, 0, &[0x15]);
+        c.read(0x70, 1, &mut buf);
+        assert_eq!(buf[0], 640u32 as u8);
+        // Writing data via 0x71 to a time register is ignored (synthesized on read).
+        c.write(0x70, 0, &[0x00]);
+        c.write(0x70, 1, &[0x99]);
+        c.read(0x70, 1, &mut buf);
+        assert_ne!(buf[0], 0x99, "time regs are synthesized, not stored");
+    }
+
+    #[test]
+    fn cmos_through_generic_bus() {
+        use std::sync::{Arc, RwLock};
+        let bus = crate::bus::Bus::new();
+        let dev: Arc<RwLock<dyn BusDevice>> = Arc::new(RwLock::new(Cmos::new(1 << 30)));
+        bus.insert(dev.clone(), 0x70, 2).unwrap(); // owns 0x70..0x72
+        // Select reg 0x15 then read 0x71 over the bus.
+        bus.write(0x70, &[0x15]).unwrap();
+        let mut buf = [0u8; 1];
+        bus.read(0x71, &mut buf).unwrap();
+        assert_eq!(buf[0], 640u32 as u8);
+        // Index-port read returns 0xFF (write-only), not the bus default 0x00.
+        bus.read(0x70, &mut buf).unwrap();
+        assert_eq!(buf[0], 0xFF);
+    }
     fn rd(c: &mut Cmos, idx: u8) -> u8 {
         c.write_index(idx);
         c.read_data()
