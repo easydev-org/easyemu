@@ -146,11 +146,31 @@ pub fn build_with_pci(
         acpi_tables::madt::LocalInterruptController::Address(0xFEE0_0000),
     );
     let madt_xapic = std::env::var_os("EASYEMU_MADT_XAPIC").is_some();
+    let madt_both = std::env::var_os("EASYEMU_MADT_BOTH").is_some();
     for cpu in 0..ncpus {
         // TYPE 9 PROCESSOR LOCAL x2APIC. MEASURED: only type-0 (xAPIC) while the guest runs x2APIC
         // means the LAPIC timer never fires and boot parks in HLT. qemu emits type 9 in x2apic mode.
         // macOS (EASYEMU_MADT_XAPIC): also/only emit type 0 so XNU's max_cpus_from_firmware counts CPUs.
-        if madt_xapic {
+        // EASYEMU_MADT_BOTH: emit BOTH type-0 (so XNU's max_cpus_from_firmware counts CPUs) AND type-9
+        // (so the OS is told x2APIC exists and can switch to x2APIC mode, which makes KVM handle the
+        // TSC-deadline MSR 0x6e0 in-kernel instead of a per-arm vmexit storm).
+        if madt_both {
+            madt.add_structure(LocalApic {
+                r#type: 0,
+                length: 8,
+                acpi_processor_id: cpu,
+                apic_id: cpu,
+                flags: 1,
+            });
+            madt.add_structure(X2Apic {
+                r#type: 9,
+                length: 16,
+                reserved: 0,
+                x2apic_id: cpu as u32,
+                flags: 1,
+                acpi_uid: cpu as u32,
+            });
+        } else if madt_xapic {
             madt.add_structure(LocalApic {
                 r#type: 0,
                 length: 8,
@@ -239,6 +259,12 @@ pub fn build_with_pci(
     // then recompute the table checksum (byte 9) so the table stays valid.
     if madt_tbl.len() >= 44 {
         madt_tbl[40..44].copy_from_slice(&1u32.to_le_bytes());
+        // MADT revision: qemu builds rev 3 (ACPI 5.0+, which formally specifies the x2APIC
+        // structures). acpi_tables hardcodes rev 1. MEASURED: qemu's macOS guest runs in x2APIC mode
+        // (it writes x2APIC MSRs 0x830/0x6e0 that KVM handles internally), while our guest stays in
+        // xAPIC (0x6e0 is forwarded to userspace on every re-arm = a vmexit storm). A rev-3 MADT is a
+        // prerequisite for the OS to consider x2APIC. Patch revision (SDT header offset 8) to 3.
+        madt_tbl[8] = 3;
         madt_tbl[9] = 0;
         let sum: u8 = madt_tbl.iter().fold(0u8, |a, b| a.wrapping_add(*b));
         madt_tbl[9] = (!sum).wrapping_add(1);
