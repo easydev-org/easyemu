@@ -404,3 +404,36 @@ for elem 0x1500000e, BmpProcessBootEntry) re-stops on every call, and each stop 
 (~0.3-0.5s), so tracing a hot path is impractical. To make the debugger efficient enough to bisect the
 NTFS divergence needs conditional in-hypervisor breakpoints (compare RIP+regs on the run-loop thread and
 only stop when a condition holds), which is more engineering.
+
+## 2026-12-10 (cont): Windows failure is in bootmgr's OS-loader IMAGE TRANSFER, not file-open
+
+Deep traced with the gdbstub + bootmgfw.pdb and a static disassembly of bootmgfw.efi:
+- BmTransferExecution (0x1002122c) calls BlImgLoadBootApplication (0x10077824) -> returns 0 (SUCCESS).
+  So bootmgr DOES find, read and load winload.efi. (Rules out the whole "bootmgr can't read the disk"
+  family: virtio-blk I/O, BCD device/file path, MFT walk.)
+- Then BmTransferExecution calls BlImgStartBootApplication (0x1007807c) -> ImgArchStartBootApplication
+  (0x10091108) -> BlpArchTransferTo64BitApplication (0x10113e64). That transfer returns 0xc0000225
+  (STATUS_NOT_FOUND); ImgArchStartBootApplication propagates it (r14=0xc0000225 at the error tail
+  0x100914a3), and bootmgr treats that as "boot entry launch failed" -> BmLaunchRecoverySequence ->
+  "Preparing Automatic Repair".
+- So the NOT_FOUND is produced while bootmgr builds/transfers the 64-bit application image context /
+  page tables for the OS loader — a memory-map / address-translation step — not a filesystem read.
+
+DECISIVE CONTROL: qemu-system-x86_64 with -machine pc (the SAME i440fx machine type easyemu uses),
+the SAME OVMF_CODE_4M/VARS, the SAME windows-10.raw and the SAME virtio-blk device, with -m 2048 and
+HPET enabled, boots this exact disk to the full Windows 10 desktop (VNC screenshot: Blue Win10 desktop
+with Recycle Bin/Edge, clock 8:29 PM). Boot path: BdsDxe Boot0002 "UEFI Misc Device" Pci(0x4,0x0).
+=> The machine type, firmware, disk, BCD and virtio-blk are all proven bootable; the defect is inside
+easyemu's emulation of something bootmgr's 64-bit image transfer / early winload depends on.
+
+Two concrete easyemu defects visible now:
+1. HPET: easyemu with HPET enabled (the default) hangs at the OVMF "BdsDxe starting Boot0002" line
+   (serial stops at ~327 bytes, black screen) — it never even reaches bootmgr. Every run that reaches
+   the 0xc0000225 repair screen in this session used EASYEMU_NO_HPET=1. qemu with HPET boots fine. So
+   easyemu's HPET model is broken for this guest (separate, real bug).
+2. With HPET disabled, easyemu reaches bootmgr+winload-load but the OS-loader image transfer returns
+   STATUS_NOT_FOUND. Candidate remaining causes (all location-independent, matching qemu): the 64-bit
+   page-table build for the loaded image (BlpArchBuildx64PageTable / BlMmMapPhysicalAddressEx), the
+   boot-application parameters handoff, or a firmware memory-map/runtime difference bootmgr reads.
+Next: fix HPET (so the default config matches qemu), then diff bootmgr's ImageArch transfer inputs
+(memory map, image base, page tables) easyemu-vs-qemu at 0x10113e64 entry.
