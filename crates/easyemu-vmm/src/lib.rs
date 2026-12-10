@@ -5203,33 +5203,67 @@ impl MicroVm {
                 // Only that exit means "stop". (Do NOT also key off single_step here: an unrelated
                 // exit — IO/MMIO — would wrongly be treated as a step-complete and clear the flag.)
                 if is_dbg {
-                    // A software breakpoint (0xCC) or single-step produced this. If an armed SW bp is
-                    // at RIP-1 (int3 is 1 byte), restore the original byte so the client can inspect
-                    // and step past it; remember to re-patch when it continues.
                     let cr3 = vcpu.get_sregs().map(|s| s.cr3).unwrap_or(0);
                     let rip = vcpu.get_regs().map(|r| r.rip).unwrap_or(0);
+                    // Read GPRs for conditional-breakpoint evaluation.
+                    let gprs: [u64; 16] = vcpu.get_regs().map(|r| {
+                        [r.rax,r.rbx,r.rcx,r.rdx,r.rsi,r.rdi,r.rbp,r.rsp,
+                         r.r8,r.r9,r.r10,r.r11,r.r12,r.r13,r.r14,r.r15]
+                    }).unwrap_or([0;16]);
                     let mut sh = gs.lock().unwrap();
-                    let mut hit = false;
+                    let mut accept = false;
+                    let mut matched_slot: i64 = -1;
                     for i in 0..4 {
-                        if sh.bp_armed[i] && (sh.breakpoints[i] == rip || sh.breakpoints[i] == rip.wrapping_sub(1)) && sh.sw_patched[i] {
-                            if let Some(orig) = sh.sw_orig[i] {
-                                if let Some(pa) = va_to_pa(&self.memory, cr3, sh.breakpoints[i]) {
+                        if !sh.bp_armed[i] { continue; }
+                        if !(sh.breakpoints[i] == rip || sh.breakpoints[i] == rip.wrapping_sub(1)) { continue; }
+                        if !sh.sw_patched[i] { continue; }
+                        // A bp matched at this rip. Evaluate its condition (if any).
+                        let cr = sh.bp_cond_reg[i];
+                        if cr >= 0 {
+                            let reg = gprs.get(cr as usize).copied().unwrap_or(0);
+                            if reg != sh.bp_cond_val[i] {
+                                // Condition not met → transparently skip this hit.
+                                continue;
+                            }
+                        }
+                        accept = true;
+                        matched_slot = i as i64;
+                        // restore the original byte for this accepted hit
+                        if let Some(orig) = sh.sw_orig[i] {
+                            if let Some(pa) = va_to_pa(&self.memory, cr3, sh.breakpoints[i]) {
+                                let _ = self.memory.write_slice(&[orig], GuestAddress(pa));
+                            }
+                        }
+                        sh.sw_patched[i] = false;
+                        sh.sw_needs_rearm[i] = true;
+                        break;
+                    }
+                    if !accept {
+                        // Is there a SW bp actually at this rip? Then it's a condition-skip: step past.
+                        // Otherwise this Debug exit is the completion of a skip-step: just clear the
+                        // step flag and keep running.
+                        if let Some(mi) = (0..4).find(|&i| sh.bp_armed[i]
+                            && (sh.breakpoints[i] == rip || sh.breakpoints[i] == rip.wrapping_sub(1))
+                            && sh.sw_patched[i])
+                        {
+                            if let Some(orig) = sh.sw_orig[mi] {
+                                if let Some(pa) = va_to_pa(&self.memory, cr3, sh.breakpoints[mi]) {
                                     let _ = self.memory.write_slice(&[orig], GuestAddress(pa));
                                 }
                             }
-                            sh.sw_patched[i] = false;
-                            sh.sw_needs_rearm[i] = true;
-                            hit = true;
+                            sh.sw_patched[mi] = false;
+                            sh.single_step = true; // step the original instruction, then re-patch
+                        } else {
+                            sh.single_step = false; // skip-step completed
                         }
+                        drop(sh);
+                        continue;
                     }
+                    let _ = matched_slot;
                     sh.single_step = false;
                     sh.paused = true;
                     sh.stop_is_bp = true;
                     drop(sh);
-                    // When the client continues from a SW-bp hit, arrange to single-step the restored
-                    // original instruction so RIP moves past the breakpoint; the pre-run hook skips
-                    // re-patching while cur_rip==bp, so we won't re-trap on the same instruction.
-                    let _ = hit;
                     continue;
                 }
             }

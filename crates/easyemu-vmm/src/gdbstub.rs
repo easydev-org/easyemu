@@ -35,6 +35,13 @@ pub struct GdbShared {
     /// with 0xCC (None until the page is mapped and patched), and whether it is currently patched.
     pub sw_orig: [Option<u8>; 4],
     pub sw_patched: [bool; 4],
+    /// Conditional breakpoint: when `bp_cond_reg[i] >= 0`, the breakpoint only STOPS the guest if
+    /// GPR `bp_cond_reg[i]` equals `bp_cond_val[i]`. On a non-matching hit the loop transparently
+    /// steps past the int3 and continues (no RSP round-trip) — essential for hot paths (a function
+    /// called thousands of times where we only care about one call, e.g. BcdUtilGetBootOption for a
+    /// specific element). Set via the `Z` packet extension `Z0,<addr>,<kind>;<reg>;<val>`.
+    pub bp_cond_reg: [i8; 4],
+    pub bp_cond_val: [u64; 4],
     /// Set when a SW breakpoint has been hit and its original byte restored (so the loop must
     /// re-patch it when the client continues).
     pub sw_needs_rearm: [bool; 4],
@@ -322,14 +329,32 @@ pub fn service(
                         16,
                     )
                     .unwrap_or(0);
+                    // Optional condition appended to the kind field after ';': "<kind>;<reg>;<val>"
+                    // (reg is a GDB GPR index 0..15, val is hex). Only that reg==val stops the guest.
+                    let mut cond_reg: i8 = -1;
+                    let mut cond_val: u64 = 0;
+                    if parts.len() >= 3 {
+                        let kind_tail = parts[2];
+                        if let Some(sc) = kind_tail.iter().position(|&c| c == b';') {
+                            let rest = &kind_tail[sc + 1..];
+                            if let Some(sc2) = rest.iter().position(|&c| c == b';') {
+                                if let Ok(r) = std::str::from_utf8(&rest[..sc2]).unwrap_or("").trim().parse::<i8>() {
+                                    cond_reg = r;
+                                    cond_val = u64::from_str_radix(
+                                        std::str::from_utf8(&rest[sc2 + 1..]).unwrap_or("0").trim(), 16).unwrap_or(0);
+                                }
+                            }
+                        }
+                    }
                     let inset = cmd == b'Z';
                     let mut sh = shared.lock().unwrap();
                     if inset {
-                        // find a free slot
                         for i in 0..4 {
                             if !sh.bp_armed[i] {
                                 sh.breakpoints[i] = addr;
                                 sh.bp_armed[i] = true;
+                                sh.bp_cond_reg[i] = cond_reg;
+                                sh.bp_cond_val[i] = cond_val;
                                 break;
                             }
                         }
