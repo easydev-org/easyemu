@@ -154,3 +154,17 @@ Committed real fixes this pass: PNP0B00 RTC ACPI device (d7400df), CMOS SET-mode
 (2bbdeac). Neither alone unblocks; the remaining blocker for both macOS and Windows is a
 guest-kernel-internal device/driver bring-up wait that needs kernel symbols / gdb stub / KVM tracefs
 (none available on the non-privileged sandbox pod) to pin down the exact missing trigger.
+
+## 2026-12-10: Windows "spin" is actually a BUGCHECK + HaliHaltSystem halt (PDB-resolved!)
+
+Extracted ntoskrnl.exe from the NTFS partition (guestfish), got its PDB identity
+(ntkrnlmp.pdb GUID 89284D0CA6ACC8274B9A44BD5AF9290B age 1, TimeDateStamp 0xF71F414A), downloaded
+the matching PDB from msdl.microsoft.com (8.5 MB via proxy) and parsed its public-symbol stream
+(S_PUB32) with a small Python MSF reader. The stall RIP 0xfffff8030f6bc8a5 maps to kernel base
+0xfffff8030f200000 + section-8 offset 0x2bc8a5 = **HaliHaltSystem+0x25**. So Windows is NOT spinning on
+a lock — it has **bugchecked and called the HAL system-halt** (HaliHaltSystem), which loops forever at
+HIGH_LEVEL with interrupts off (tpr=0xf0, iflag=0) exactly as observed, because no kernel debugger is
+attached. The underlying failure is a boot bugcheck (classically 0x7B INACCESSIBLE_BOOT_DEVICE = the
+Windows storage driver can't reach its virtio-blk boot disk, or similar). Next: capture the bugcheck
+code (enable bootmgr/kernel debug to serial, or read KdDebuggerData/BugCheckCode from guest RAM) and
+fix the storage path so Windows boots instead of bugchecking.
