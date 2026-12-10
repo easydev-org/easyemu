@@ -21,6 +21,7 @@ pub mod ahci;
 pub mod cmos;
 pub mod dma;
 pub mod firmware;
+pub mod gdbstub;
 pub mod fw_cfg;
 pub mod ged;
 pub mod hpet;
@@ -228,6 +229,16 @@ fn dbg_env_var(name: &str) -> Option<String> {
 /// MicroVm's destructors run (fds close, the disk overlay flushes) — this is what lets an external
 /// supervisor stop a VM without a dirty overlay or a half-serviced virtio queue.
 static SHUTDOWN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Public shutdown request (the gdbstub `k` packet uses this).
+pub fn request_shutdown() {
+    SHUTDOWN.store(true, std::sync::atomic::Ordering::SeqCst);
+    let t = BSP_TID.load(std::sync::atomic::Ordering::Relaxed);
+    if t != 0 {
+        // SAFETY: BSP_TID is this process's BSP pthread_t; pthread_kill only signals it.
+        unsafe { libc::pthread_kill(t as libc::pthread_t, libc::SIGUSR1); }
+    }
+}
 /// Set by `request_vm_stop()`: stops the CURRENT VM only, WITHOUT marking the whole process as shutting
 /// down. The daemon uses this for its `stop` command (tear down the guest, keep serving); SIGTERM uses
 /// `SHUTDOWN` instead, which also ends `easyemu serve`'s loop.
@@ -360,6 +371,27 @@ fn read_guest_va(mem: &GuestMemoryMmap, cr3: u64, va: u64, n: usize) -> Vec<u8> 
         }
     }
     out
+}
+
+/// Walk the guest 4-level page table from `cr3` and return the physical address for `va` (or None).
+fn va_to_pa(mem: &GuestMemoryMmap, cr3: u64, va: u64) -> Option<u64> {
+    let read8 = |pa: u64| -> Option<u64> {
+        let mut b = [0u8; 8];
+        mem.read_slice(&mut b, GuestAddress(pa)).ok()?;
+        Some(u64::from_le_bytes(b))
+    };
+    let cr3 = cr3 & !0xfff;
+    let e1 = read8(cr3 + (((va >> 39) & 0x1ff) * 8))?;
+    if e1 & 1 == 0 { return None; }
+    let e2 = read8((e1 & 0x000f_ffff_ffff_f000) + (((va >> 30) & 0x1ff) * 8))?;
+    if e2 & 1 == 0 { return None; }
+    if e2 & 0x80 != 0 { return Some((e2 & 0x000f_ffff_c000_0000) + (va & 0x3fff_ffff)); }
+    let e3 = read8((e2 & 0x000f_ffff_ffff_f000) + (((va >> 21) & 0x1ff) * 8))?;
+    if e3 & 1 == 0 { return None; }
+    if e3 & 0x80 != 0 { return Some((e3 & 0x000f_ffff_ffe0_0000) + (va & 0x1f_ffff)); }
+    let e4 = read8((e3 & 0x000f_ffff_ffff_f000) + (((va >> 12) & 0x1ff) * 8))?;
+    if e4 & 1 == 0 { return None; }
+    Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
 }
 
 /// Walk the guest 4-level page table from `cr3` and read up to 40 qwords of the kernel stack at `rsp`.
@@ -1376,6 +1408,9 @@ impl Devices {
                 tracing::debug!("guest HLT exit; re-entering KVM_RUN");
             }
             VcpuExit::Debug(_) => {
+                if std::env::var_os("EASYEMU_GDB").is_some() {
+                    eprintln!("GDBDBG VcpuExit::Debug in handle_exit");
+                }
                 // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
                 // this exit should not occur; if it does, just continue.
             }
@@ -1733,6 +1768,9 @@ pub struct MicroVm {
     /// (vars_path, vars_len, fw_base): when set, the guest-modified low `vars_len` bytes of the
     /// firmware region (which starts at fw_base) are written back to `vars_path` on Drop (qemu parity).
     fw_vars: Option<(String, usize, u64)>,
+    /// GDB RSP stub shared state (EASYEMU_GDB). Present only when the stub is enabled; the run loop
+    /// arms HW breakpoints/single-step and services the client inline. None in normal operation.
+    gdb: Option<crate::gdbstub::Shared>,
     split_irqchip: bool,
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
@@ -2680,6 +2718,7 @@ impl MicroVm {
             memory: mem,
             _fw_memory: None,
             fw_vars: None,
+            gdb: None,
             split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
             virtio_irq_base: virtio_irq_base,
             ecam_base: PCI_ECAM_ADDR,
@@ -3068,6 +3107,7 @@ impl MicroVm {
             memory: mem,
             _fw_memory: Some(fw_mem),
             fw_vars: fw_vars,
+            gdb: None,
             ecam_base: PC_ECAM_ADDR,
             split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
@@ -3321,6 +3361,7 @@ impl MicroVm {
             memory: mem,
             _fw_memory: None,
             fw_vars: None,
+            gdb: None,
             ecam_base: PC_ECAM_ADDR,
             split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
@@ -3622,6 +3663,15 @@ impl MicroVm {
             use std::os::unix::io::AsRawFd;
         }
         let mut vcpu = self.vm.create_vcpu(0)?;
+        // GDB RSP stub (EASYEMU_GDB=<addr>). Starts a TCP listener; the loop services it inline.
+        self.gdb = crate::gdbstub::maybe_start();
+        // If EASYEMU_GDB_HALT=1, start paused so the client can attach and set breakpoints BEFORE
+        // OVMF/bootmgr execute (otherwise bootmgr may run past an address before gdb connects).
+        if std::env::var_os("EASYEMU_GDB_HALT").is_some() {
+            if let Some(ref gs) = self.gdb {
+                gs.lock().unwrap().paused = true;
+            }
+        }
         // Match qemu: pin the TSC frequency to the host's so the guest's TSC-deadline timer arms
         // against a correct rate. MEASURED: qemu does KVM_GET_TSC_KHZ/KVM_SET_TSC_KHZ; without a
         // sane TSC rate the deadline timer mis-arms. Remember it so CPUID 0x15/0x16 (the guest's own
@@ -4699,7 +4749,66 @@ impl MicroVm {
             });
         }
         let mut mpstate = String::new();
+
         loop {
+            // GDB STOP-AND-SERVE: hold the guest stopped while `paused` is set, servicing the client
+            // inline on this thread (which owns the vcpu). `paused` is set on client attach and on a
+            // breakpoint/step stop; the client's continue/step clears it (step re-sets it after 1 insn).
+            if self.gdb.is_some() {
+                let paused = self.gdb.as_ref().map(|g| g.lock().unwrap().paused).unwrap_or(false);
+                let has_pending = crate::gdbstub::PENDING.lock().unwrap().is_some();
+                // If paused (halt or breakpoint) but no client yet, WAIT for one instead of running.
+                if paused && !has_pending {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                    continue;
+                }
+                let should = paused && has_pending;
+                if should {
+                    if let Some(ref gs) = self.gdb {
+                        // Determine the stop reason from shared state (breakpoint/step vs initial).
+                        let reason = if gs.lock().unwrap().stop_is_bp {
+                            crate::gdbstub::StopReason::Step
+                        } else {
+                            crate::gdbstub::StopReason::Initial
+                        };
+                        // NOTE: bind the take() OUTSIDE the if-let so the PENDING MutexGuard temporary
+                        // is dropped before the block (Rust keeps scrutinee temporaries alive for the
+                        // whole if-let body, which would self-deadlock the later PENDING.lock()).
+                        let taken = crate::gdbstub::PENDING.lock().unwrap().take();
+                        if let Some(mut stream) = taken {
+                            let cr3 = vcpu.get_sregs().map(|s| s.cr3).unwrap_or(0);
+                            let r = match vcpu.get_regs() { Ok(r)=>r, Err(_)=>{ *crate::gdbstub::PENDING.lock().unwrap()=Some(stream); continue; } };
+                            let regs = crate::gdbstub::Regs {
+                                rax: r.rax, rbx: r.rbx, rcx: r.rcx, rdx: r.rdx,
+                                rsi: r.rsi, rdi: r.rdi, rbp: r.rbp, rsp: r.rsp,
+                                r8: r.r8, r9: r.r9, r10: r.r10, r11: r.r11,
+                                r12: r.r12, r13: r.r13, r14: r.r14, r15: r.r15,
+                                rip: r.rip, eflags: r.rflags,
+                            };
+                            let mem = self.memory.clone();
+                            let mem2 = self.memory.clone();
+                            let act = crate::gdbstub::service(
+                                &mut stream, gs, reason, &regs,
+                                &|addr, len| read_guest_va(&mem, cr3, addr, len),
+                                &|addr, data| {
+                                    if let Some(pa) = va_to_pa(&mem2, cr3, addr) {
+                                        let _ = mem2.write_slice(data, GuestAddress(pa));
+                                    }
+                                },
+                            );
+                            eprintln!("GDBDBG A: service returned step={}", matches!(act, crate::gdbstub::Resume::Step));
+                            *crate::gdbstub::PENDING.lock().unwrap() = Some(stream);
+                            eprintln!("GDBDBG B: pending restored");
+                            eprintln!("GDBDBG loop-top service returned act_step={}", matches!(act, crate::gdbstub::Resume::Step));
+                            let mut g = gs.lock().unwrap();
+                            match act {
+                                crate::gdbstub::Resume::Continue => { g.paused = false; }
+                                crate::gdbstub::Resume::Step => { g.paused = false; g.single_step = true; eprintln!("GDBDBG loop-top set step=true"); }
+                            }
+                        }
+                    }
+                }
+            }
             // Drive the level-triggered virtio IRQ lines BEFORE entering the guest. Doing this at the
             // TOP of the iteration is essential: an MMIO ISR read acks the interrupt and marks the line
             // for deassert, but the MMIO arms `continue` straight back to vcpu.run(), skipping any
@@ -4918,6 +5027,57 @@ impl MicroVm {
                         n, lvt, cur, irr, isr, rflags & 0x200 != 0, rip, tsc, dl_delta, tscdl);
                 }
             }
+            // = GDB STUB (hardware breakpoints + single-step) ==========================
+            // Before entering KVM, arm the guest-debug state the RSP client asked for: up to 4 HW
+            // execution breakpoints (DR0..3) and/or single-step (TF). KVM exits with VcpuExit::Debug
+            // when one fires or after one instruction.
+            if let Some(ref gs) = self.gdb {
+                {
+                    // one-shot / periodic confirm that the pre-run hook is reached and sees the flag
+                    static GDBDBG_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                    let n = GDBDBG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if n % 200000 == 0 || gs.lock().unwrap().single_step {
+                        eprintln!("GDBDBG pre-run hook n={} step={}", n, gs.lock().unwrap().single_step);
+                    }
+                }
+                let mut sh = gs.lock().unwrap();
+                // If a client is attached and has requested a stop (single_step set, or paused on
+                // initial halt), service it BEFORE running.
+                let want_step = sh.single_step;
+                let any_bp = sh.bp_armed.iter().any(|b| *b);
+                drop(sh);
+                // Build kvm_guest_debug: DR0..3 = breakpoints, enable HW breakpoints; TF for step.
+                let mut dbg = kvm_bindings::kvm_guest_debug::default();
+                dbg.control = kvm_bindings::KVM_GUESTDBG_ENABLE;
+                {
+                    let sh = gs.lock().unwrap();
+                    let mut dr7: u64 = 0;
+                    for i in 0..4 {
+                        dbg.arch.debugreg[i] = sh.breakpoints[i];
+                        if sh.bp_armed[i] {
+                            dbg.control |= kvm_bindings::KVM_GUESTDBG_USE_HW_BP;
+                            // DR7: local-enable bit (2*i), RW=00 (execute), LEN=00. That's the bit only.
+                            dr7 |= 1u64 << (2 * i);
+                        }
+                    }
+                    // debugreg[7] is DR7: enable the armed execution breakpoints (KVM's USE_HW_BP path
+                    // expects the guest DR7 to actually enable DR0..3, else the breakpoints never fire).
+                    dbg.arch.debugreg[7] = dr7;
+                }
+                if want_step {
+                    dbg.control |= kvm_bindings::KVM_GUESTDBG_SINGLESTEP;
+                }
+                if any_bp || want_step {
+                    let r = vcpu.set_guest_debug(&dbg);
+                    if std::env::var_os("EASYEMU_GDB").is_some() {
+                        eprintln!("GDBDBG set_guest_debug control={:#x} step={} bp={} res={:?}", dbg.control, want_step, any_bp, r.is_ok());
+                    }
+                } else {
+                    // clear any prior debug state
+                    dbg.control = 0;
+                    let _ = vcpu.set_guest_debug(&dbg);
+                }
+            }
             let run_result = vcpu.run();
             if let Err(e) = &run_result {
                 if e.errno() == libc::EINTR {
@@ -5031,6 +5191,21 @@ impl MicroVm {
                 }
             }
             let ex = run_result?;
+            // = GDB STUB: a breakpoint/step stop → hold the guest, let the loop-top serve it ======
+            if let Some(ref gs) = self.gdb {
+                let is_dbg = matches!(&ex, VcpuExit::Debug(_));
+                // KVM reports BOTH hardware-breakpoint hits and single-step completion as VcpuExit::Debug.
+                // Only that exit means "stop". (Do NOT also key off single_step here: an unrelated
+                // exit — IO/MMIO — would wrongly be treated as a step-complete and clear the flag.)
+                if is_dbg {
+                    let mut sh = gs.lock().unwrap();
+                    sh.single_step = false; // consumed; re-set only if the client asks to step again
+                    sh.paused = true;       // loop-top will service the client with the right reason
+                    sh.stop_is_bp = true;   // gdb is blocked in continue -> needs unsolicited S05
+                    drop(sh);
+                    continue;
+                }
+            }
             let is_internal_err = matches!(&ex, VcpuExit::InternalError);
             // Always-on exit accounting (one relaxed atomic bump; negligible on the exit path).
             metrics::global().record_exit(match &ex {
