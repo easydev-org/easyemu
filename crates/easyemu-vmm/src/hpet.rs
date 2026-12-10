@@ -15,6 +15,7 @@ pub const HPET_SIZE: u64 = 0x400;
 
 // Register block (offsets from HPET_BASE, all 64-bit, accessed 32-bit halves by guests).
 const REG_GCAP_ID: u64 = 0x00; // General Capabilities and ID
+const REG_PERIOD: u64 = 0x04; // Main Counter Tick Period (femtoseconds)
 const REG_GEN_CONF: u64 = 0x10; // General Configuration
 const REG_GEN_INT_STS: u64 = 0x20; // General Interrupt Status
 const REG_MAIN_COUNTER: u64 = 0xF0; // Main Counter Value
@@ -56,8 +57,19 @@ impl Hpet {
 
     /// GCAP_ID: REV_ID=1 (bits 0..8), NUM_TIM_CAP=2 (3 timers, bits 8..13), COUNT_SIZE_CAP=1 (64-bit,
     /// bit 13), LEG_RT_CAP=1 (bit 15), VENDOR_ID=0x8086 (bits 16..32), COUNTER_SIZE=1 (bit 32).
+    /// GCAP_ID (offset 0x00) + PERIOD (offset 0x04). In the 64-bit view of the first register,
+    /// bits 32..63 are the main-counter tick period in femtoseconds. MEASURED: qemu reports 10 ns
+    /// (10_000_000 fs); returning anything else (we returned 1 fs via a stray 1<<32) makes the Windows
+    /// 10 HAL compute a bogus HPET frequency and fail timer init (bugcheck 0x5C Arg1=0x110
+    /// HAL_TIMER_INITIALIZATION_FAILURE). REV_ID=1, NUM_TIM_CAP=2 (3 timers), COUNT_SIZE_CAP=1 (bit13,
+    /// 64-bit), LEG_RT_CAP=1 (bit15), VENDOR_ID=0x8086 (bits16..31).
     fn gcap_id(&self) -> u64 {
-        (1u64) | (2u64 << 8) | (1u64 << 13) | (1u64 << 15) | (0x8086u64 << 16) | (1u64 << 32)
+        (1u64)
+            | (2u64 << 8)
+            | (1u64 << 13)
+            | (1u64 << 15)
+            | (0x8086u64 << 16)
+            | (CLK_PERIOD_FS << 32)
     }
 
     fn main_counter(&self) -> u64 {
