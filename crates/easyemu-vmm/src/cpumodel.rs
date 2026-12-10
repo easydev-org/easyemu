@@ -107,6 +107,22 @@ pub(crate) fn apply_cpu_model_n(
                     e.eax &= !(1 << 3); // clear XSAVES
                 }
             }
+            // LEAF 0xA (ARCHITECTURAL PERFORMANCE MONITORING): zero it so the guest does not think it
+            // has a PMU. MEASURED (macOS XNU): with leaf 0xA passed through from the host (which has
+            // perfmon), XNU issues RDPMC, but KVM is not actually delivering PMU counters (no
+            // KVM_CAP_PMU/enable_pmu), so EVERY RDPMC is a VM exit that we do not handle -> the vCPU
+            // re-runs the same RDPMC forever (kvm_exit trace: reason RDPMC rip 0x...74c6cb repeated),
+            // which is the real 'waiting for root device' spin. Zeroing arch-perfmon makes XNU use its
+            // TSC/HPET clocksource path instead (as qemu does without a PMU). EASYEMU_RAW_PMU keeps the
+            // host value for A/B.
+            0xa if e.index == 0 => {
+                if std::env::var_os("EASYEMU_RAW_PMU").is_none() {
+                    e.eax = 0;
+                    e.ebx = 0;
+                    e.ecx = 0;
+                    e.edx = 0;
+                }
+            }
             // Leaf 0xD subleaf 0: EDX:EAX = XCR0 bits the CPU supports (x87/SSE/AVX/AVX-512/...). The
             // Xeon host advertises AVX-512 state (opmask/ZMM/etc) beyond what our XCR0=0x7 actually
             // backs, so a UEFI app (e.g. NetBSD's bootx64.efi) that enables those in XCR0 and then runs
