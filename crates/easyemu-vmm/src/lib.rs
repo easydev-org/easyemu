@@ -33,6 +33,7 @@ pub mod pit_pic;
 pub mod smbios;
 pub mod virtio_pci_blk;
 pub mod virtio_pci_gpu;
+pub mod virtio_pci_msix;
 pub mod virtio_pci_net;
 /// The guest memory type used throughout the device models.
 pub type GuestMem = GuestMemoryMmap;

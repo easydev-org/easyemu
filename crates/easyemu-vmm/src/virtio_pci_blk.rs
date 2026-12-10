@@ -370,26 +370,15 @@ impl PciDevice for VirtioPciBlk {
 
         // MSI-X capability (PCI 3.0 6.8.2), LAST in the chain. Table at MSI-X BAR offset 0, PBA at
         // 0x1000 (both 8-byte aligned as the cap requires).
-        {
-            let mut c = vec![0u8; 12];
-            c[0] = 0x11; // PCI_CAP_ID_MSIX
-            c[1] = 0x00; // next: end of chain
-            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1; // Table Size = N-1
-            if self.msix_function_mask {
-                mc |= 1 << 14;
-            }
-            if self.msix_enable {
-                mc |= 1 << 15;
-            }
-            c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
-            c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
-            c[8..12].copy_from_slice(&pba.to_le_bytes());
-            caps.extend_from_slice(&c);
-        }
+        caps.extend_from_slice(&crate::virtio_pci_msix::msix_cap_block(
+            MSIX_ENTRIES,
+            self.msix_enable,
+            self.msix_function_mask,
+            MSIX_TABLE_BAR_INDEX as u8,
+            MSIX_TABLE_BAR_OFFSET as u32,
+            MSIX_TABLE_BAR_INDEX as u8,
+            MSIX_PBA_BAR_OFFSET as u32,
+        ));
         Some(caps)
     }
 
@@ -405,23 +394,15 @@ impl PciDevice for VirtioPciBlk {
     fn config_read(&self, off: u8) -> Option<u8> {
         let msix_at: u8 = 0x84;
         if off >= msix_at && off < msix_at + 12 {
-            let mut c = [0u8; 12];
-            c[0] = 0x11; // PCI_CAP_ID_MSIX
-            c[1] = 0x00; // next: end of chain
-            let mut mc: u16 = (MSIX_ENTRIES as u16) - 1;
-            if self.msix_function_mask {
-                mc |= 1 << 14;
-            }
-            if self.msix_enable {
-                mc |= 1 << 15;
-            }
-            c[2..4].copy_from_slice(&mc.to_le_bytes());
-            let tbl: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_TABLE_BAR_OFFSET as u32) >> 3) << 3);
-            c[4..8].copy_from_slice(&tbl.to_le_bytes());
-            let pba: u32 = (MSIX_TABLE_BAR_INDEX as u32)
-                | (((MSIX_PBA_BAR_OFFSET as u32) >> 3) << 3);
-            c[8..12].copy_from_slice(&pba.to_le_bytes());
+            let c = crate::virtio_pci_msix::msix_cap_block(
+                MSIX_ENTRIES,
+                self.msix_enable,
+                self.msix_function_mask,
+                MSIX_TABLE_BAR_INDEX as u8,
+                MSIX_TABLE_BAR_OFFSET as u32,
+                MSIX_TABLE_BAR_INDEX as u8,
+                MSIX_PBA_BAR_OFFSET as u32,
+            );
             return Some(c[(off - msix_at) as usize]);
         }
         None
@@ -433,8 +414,11 @@ impl PciDevice for VirtioPciBlk {
         if off == msix_at + 2 {
             // low byte: table-size bits are read-only; ignore. (enable bit is in high byte)
         } else if off == msix_at + 3 {
-            self.msix_enable = val & 0x80 != 0;
-            self.msix_function_mask = val & 0x40 != 0;
+            crate::virtio_pci_msix::apply_message_control(
+                &mut self.msix_enable,
+                &mut self.msix_function_mask,
+                val,
+            );
         }
     }
 }
