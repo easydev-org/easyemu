@@ -1408,9 +1408,8 @@ impl Devices {
                 tracing::debug!("guest HLT exit; re-entering KVM_RUN");
             }
             VcpuExit::Debug(_) => {
-                if std::env::var_os("EASYEMU_GDB").is_some() {
-                    eprintln!("GDBDBG VcpuExit::Debug in handle_exit");
-                }
+                // A hardware/software breakpoint or single-step hit is serviced by the run loop's
+                // gdbstub hook BEFORE handle_exit; reaching here means no client — just continue.
                 // No guest-debug (single-step/HW breakpoints) is armed in normal operation, so
                 // this exit should not occur; if it does, just continue.
             }
@@ -4796,14 +4795,11 @@ impl MicroVm {
                                     }
                                 },
                             );
-                            eprintln!("GDBDBG A: service returned step={}", matches!(act, crate::gdbstub::Resume::Step));
                             *crate::gdbstub::PENDING.lock().unwrap() = Some(stream);
-                            eprintln!("GDBDBG B: pending restored");
-                            eprintln!("GDBDBG loop-top service returned act_step={}", matches!(act, crate::gdbstub::Resume::Step));
                             let mut g = gs.lock().unwrap();
                             match act {
                                 crate::gdbstub::Resume::Continue => { g.paused = false; }
-                                crate::gdbstub::Resume::Step => { g.paused = false; g.single_step = true; eprintln!("GDBDBG loop-top set step=true"); }
+                                crate::gdbstub::Resume::Step => { g.paused = false; g.single_step = true; }
                             }
                         }
                     }
@@ -5032,14 +5028,6 @@ impl MicroVm {
             // execution breakpoints (DR0..3) and/or single-step (TF). KVM exits with VcpuExit::Debug
             // when one fires or after one instruction.
             if let Some(ref gs) = self.gdb {
-                {
-                    // one-shot / periodic confirm that the pre-run hook is reached and sees the flag
-                    static GDBDBG_N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-                    let n = GDBDBG_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    if n % 200000 == 0 || gs.lock().unwrap().single_step {
-                        eprintln!("GDBDBG pre-run hook n={} step={}", n, gs.lock().unwrap().single_step);
-                    }
-                }
                 let mut sh = gs.lock().unwrap();
                 // If a client is attached and has requested a stop (single_step set, or paused on
                 // initial halt), service it BEFORE running.
@@ -5068,10 +5056,7 @@ impl MicroVm {
                     dbg.control |= kvm_bindings::KVM_GUESTDBG_SINGLESTEP;
                 }
                 if any_bp || want_step {
-                    let r = vcpu.set_guest_debug(&dbg);
-                    if std::env::var_os("EASYEMU_GDB").is_some() {
-                        eprintln!("GDBDBG set_guest_debug control={:#x} step={} bp={} res={:?}", dbg.control, want_step, any_bp, r.is_ok());
-                    }
+                    let _ = vcpu.set_guest_debug(&dbg);
                 } else {
                     // clear any prior debug state
                     dbg.control = 0;

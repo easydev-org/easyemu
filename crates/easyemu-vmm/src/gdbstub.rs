@@ -238,7 +238,6 @@ pub fn service(
     read_mem: &dyn Fn(u64, usize) -> Vec<u8>,
     write_mem: &dyn Fn(u64, &[u8]),
 ) -> Resume {
-    eprintln!("GDBDBG service enter reason_initial={}", matches!(reason, StopReason::Initial));
     // For a breakpoint/step stop (not the initial halt), gdb is blocked in `continue` waiting for an
     // unsolicited stop reply — send it now, before reading any command.
     if !matches!(reason, StopReason::Initial) {
@@ -340,7 +339,6 @@ pub fn service(
                 return Resume::Continue;
             }
             b's' => {
-                eprintln!("GDBDBG service got 's'");
                 shared.lock().unwrap().single_step = true;
                 return Resume::Step;
             }
