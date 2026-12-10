@@ -29,6 +29,7 @@ pub mod ioapic;
 pub mod mptable;
 pub mod nvme;
 pub mod pci;
+pub mod pflash;
 pub mod pit_pic;
 pub mod smbios;
 pub mod virtio_pci_blk;
@@ -492,6 +493,10 @@ pub struct Devices {
     /// Minimal i8042 keyboard controller (ports 0x64 status / 0x60 data) so atkbdc/atkbd and the
     /// kernel's status-poll DELAY loops both terminate promptly.
     i8042: i8042::I8042,
+    /// CFI pflash emulation for the OVMF variable-store (VARS) half of the firmware region. Trapped
+    /// as MMIO so QemuFlashDetected() sees writable flash (a plain RAM mapping makes OVMF run with a
+    /// read-only variable store, which breaks Windows bootmgr's boot-state -> 0xc0000225).
+    pflash: Option<pflash::PFlash>,
 }
 
 /// Immutable context a device-manager method needs. Cheap to `Clone` (two `Arc` bumps) so an AP
@@ -1051,6 +1056,13 @@ impl Devices {
                 }
             }
             VcpuExit::MmioRead(addr, data) => {
+                // = OVMF variable-store CFI pflash (trapped VARS region) ================
+                if let Some(pf) = self.pflash.as_ref() {
+                    if pf.owns(addr) {
+                        pf.read(addr, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = PCI ECAM window (MCFG): addr encodes bus/dev/fn/reg ==================
                 if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
                     if let Some(br) = self.pci.as_mut() {
@@ -1197,6 +1209,13 @@ impl Devices {
                 }
             }
             VcpuExit::MmioWrite(addr, data) => {
+                // = OVMF variable-store CFI pflash (trapped VARS region) ================
+                if let Some(pf) = self.pflash.as_mut() {
+                    if pf.owns(addr) {
+                        pf.write(addr, data);
+                        return ExitAction::Continue;
+                    }
+                }
                 // = PCI ECAM window write =============================================
                 if addr >= ctx.ecam_base && addr < ctx.ecam_base + PCI_ECAM_SIZE {
                     if let Some(br) = self.pci.as_mut() {
@@ -1711,23 +1730,35 @@ pub struct MicroVm {
 }
 
 impl Drop for MicroVm {
-    /// Flush the guest-modified OVMF variable store back to the vars file (qemu parity). OVMF writes
-    /// SetVariable results into the firmware region (the low `vlen` bytes of `_fw_memory`); without this
-    /// they vanish when the process exits, so a guest that persists boot state (Windows bootmgr's
-    /// Boot0000/BootOrder/boot-success, EFI boot entries) starts from a pristine store every run.
+    /// Flush the guest-modified OVMF variable store back to the vars file (qemu parity). With CFI
+    /// pflash the store lives in `Devices.pflash`; without it (bios/legacy path) fall back to the
+    /// low `vlen` bytes of the firmware RAM.
     fn drop(&mut self) {
-        if let (Some((path, vlen, base)), Some(fw)) = (self.fw_vars.as_ref(), self._fw_memory.as_ref()) {
+        if let Some((path, vlen, base)) = self.fw_vars.as_ref() {
             if *vlen == 0 {
                 return;
             }
-            let mut buf = vec![0u8; *vlen];
-            if fw.read_slice(&mut buf, GuestAddress(*base)).is_ok() {
-                // Best effort: never panic on Drop; log on failure.
-                if let Err(e) = std::fs::write(path, &buf) {
-                    tracing::warn!(err = %e, vars = %path, "could not persist OVMF vars");
-                } else {
-                    tracing::info!(vars = %path, bytes = *vlen, "persisted OVMF variable store");
+            // Prefer the pflash store.
+            let pstore = self
+                .devices
+                .lock()
+                .ok()
+                .and_then(|d| d.pflash.as_ref().map(|p| p.storage().to_vec()));
+            let buf = if let Some(p) = pstore {
+                p
+            } else if let Some(fw) = self._fw_memory.as_ref() {
+                let mut b = vec![0u8; *vlen];
+                if fw.read_slice(&mut b, GuestAddress(*base)).is_err() {
+                    return;
                 }
+                b
+            } else {
+                return;
+            };
+            if let Err(e) = std::fs::write(path, &buf) {
+                tracing::warn!(err = %e, vars = %path, "could not persist OVMF vars");
+            } else {
+                tracing::info!(vars = %path, bytes = buf.len(), "persisted OVMF variable store");
             }
         }
     }
@@ -2643,6 +2674,7 @@ impl MicroVm {
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
+                pflash: None,
                 virtio_msi_latch: [false; 48],
                 serial: serial,
                 blk: blk,
@@ -2747,22 +2779,42 @@ impl MicroVm {
             tracing::info!(code = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading UEFI firmware (size-aware)");
             (img, base, Some((fw.vars.clone(), vlen, base)))
         };
+        // Split the firmware region for CFI-compliant variables:
+        //   [fw_base .. fw_base+VARS_SIZE)          = VARS  -> trapped PFlash (MMIO), writable flash
+        //   [fw_base+VARS_SIZE .. fw_base+len)      = CODE  -> KVM RAM (executed by the vCPU)
+        // A plain RAM VARS mapping makes OVMF's QemuFlashDetected() conclude "behaves as RAM" and run
+        // with a read-only variable store (breaks Windows bootmgr -> 0xc0000225). Trapping VARS as a
+        // CFI pflash fixes that; CODE must stay RAM because the vCPU fetches/executes it directly.
+        let need_vars_trap = fw_vars.is_some();
+        let mut pflash_dev: Option<pflash::PFlash> = None;
+        let mut code_region_base = fw_base;
+        let mut code_image: Vec<u8> = fw_image.clone();
+        let mut fw_ram_len = fw_image.len();
+        if need_vars_trap {
+            let vlen = fw_vars.as_ref().unwrap().1;
+            // Everything below the CODE half is the variable store; expose it as pflash.
+            let vars_bytes = fw_image[..vlen].to_vec();
+            pflash_dev = Some(pflash::PFlash::new(fw_base, vars_bytes));
+            code_region_base = fw_base + vlen as u64;
+            code_image = fw_image[vlen..].to_vec();
+            fw_ram_len = code_image.len();
+        }
         let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
             GuestMemoryMmap::from_ranges(&[(
-                GuestAddress(fw_base),
-                fw_image.len(),
+                GuestAddress(code_region_base),
+                fw_ram_len,
             )])
             .map_err(|e| VmmError::Memory(e.to_string()))?,
         );
         fw_mem
-            .write_slice(&fw_image, GuestAddress(fw_base))
+            .write_slice(&code_image, GuestAddress(code_region_base))
             .map_err(|e| VmmError::Memory(e.to_string()))?;
         let fw_region = kvm_bindings::kvm_userspace_memory_region {
             slot: 1,
-            guest_phys_addr: fw_base,
-            memory_size: fw_image.len() as u64,
+            guest_phys_addr: code_region_base,
+            memory_size: fw_ram_len as u64,
             userspace_addr: fw_mem
-                .get_host_address(GuestAddress(fw_base))
+                .get_host_address(GuestAddress(code_region_base))
                 .unwrap() as u64,
             flags: 0,
         };
@@ -3020,6 +3072,7 @@ impl MicroVm {
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
+                pflash: pflash_dev,
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
@@ -3272,6 +3325,7 @@ impl MicroVm {
                 split_last_tick: std::time::Instant::now(),
                 pit_pic: pit_pic::PitPic::new(),
                 i8042: i8042::I8042::new(),
+                pflash: None,
                 virtio_msi_latch: [false; 48],
                 serial_rx: serial_rx,
                 blk_irqfd: None,
