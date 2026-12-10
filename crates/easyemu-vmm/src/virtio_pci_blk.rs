@@ -827,6 +827,10 @@ impl VirtioPciBlk {
         };
         let data_descs = &chain[1..chain.len() - 1];
         let mut status: u8 = 0;
+        if std::env::var_os("EASYEMU_BLKTRACE").is_some() {
+            let total: u64 = data_descs.iter().map(|d| d.len as u64).sum();
+            eprintln!("BLKTRACE type={} sector={:#x} off={:#x} len={:#x}", req_type, sector, sector * SECTOR, total);
+        }
         match req_type {
             VIRTIO_BLK_T_IN => {
                 let mut off = sector * SECTOR;

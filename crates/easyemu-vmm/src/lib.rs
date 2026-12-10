@@ -1683,6 +1683,9 @@ pub struct MicroVm {
     memory: Arc<GuestMemoryMmap>,
     /// Backing store for the OVMF firmware region (slot 1), kept alive for the VM's lifetime.
     _fw_memory: Option<Arc<GuestMemoryMmap>>,
+    /// (vars_path, vars_len, fw_base): when set, the guest-modified low `vars_len` bytes of the
+    /// firmware region (which starts at fw_base) are written back to `vars_path` on Drop (qemu parity).
+    fw_vars: Option<(String, usize, u64)>,
     split_irqchip: bool,
     /// Base GSI of the virtio-mmio transports: 24 (ioapic2, ACPI-on) or 5 (acpi=off). Run() uses it to
     /// decide irqfd (GSI<24, in-kernel IOAPIC0) vs KVM_SIGNAL_MSI (GSI>=24, userspace IOAPIC2).
@@ -1705,6 +1708,29 @@ pub struct MicroVm {
     devices: std::sync::Arc<std::sync::Mutex<Devices>>,
     /// Immutable context the device manager needs (vm fd, memory, IRQ layout).
     ctx: DevCtx,
+}
+
+impl Drop for MicroVm {
+    /// Flush the guest-modified OVMF variable store back to the vars file (qemu parity). OVMF writes
+    /// SetVariable results into the firmware region (the low `vlen` bytes of `_fw_memory`); without this
+    /// they vanish when the process exits, so a guest that persists boot state (Windows bootmgr's
+    /// Boot0000/BootOrder/boot-success, EFI boot entries) starts from a pristine store every run.
+    fn drop(&mut self) {
+        if let (Some((path, vlen, base)), Some(fw)) = (self.fw_vars.as_ref(), self._fw_memory.as_ref()) {
+            if *vlen == 0 {
+                return;
+            }
+            let mut buf = vec![0u8; *vlen];
+            if fw.read_slice(&mut buf, GuestAddress(*base)).is_ok() {
+                // Best effort: never panic on Drop; log on failure.
+                if let Err(e) = std::fs::write(path, &buf) {
+                    tracing::warn!(err = %e, vars = %path, "could not persist OVMF vars");
+                } else {
+                    tracing::info!(vars = %path, bytes = *vlen, "persisted OVMF variable store");
+                }
+            }
+        }
+    }
 }
 
 fn kvm_segment_from_gdt(entry: u64, table_index: u8) -> kvm_bindings::kvm_segment {
@@ -2594,6 +2620,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: None,
+            fw_vars: None,
             split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
             virtio_irq_base: virtio_irq_base,
             ecam_base: PCI_ECAM_ADDR,
@@ -2709,16 +2736,16 @@ impl MicroVm {
         // slot 1: firmware at the top of the 32-bit address space. UEFI (OVMF) is a split VARS|CODE
         // 4 MiB image at 0xFFC00000; a legacy BIOS (SeaBIOS) is a flat image placed so its last byte
         // is 0xFFFFFFFF (reset vector inside its final 16 bytes). Both enter at 0xFFFFFFF0 in real mode.
-        let (fw_image, fw_base) = if fw.is_bios() {
+        let (fw_image, fw_base, fw_vars) = if fw.is_bios() {
             let (img, base) = firmware::load_bios(&fw.code)
                 .map_err(|e| VmmError::Load(format!("bios firmware: {e}")))?;
             tracing::info!(path = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading legacy BIOS image");
-            (img, base)
+            (img, base, None)
         } else {
-            let (img, base) = firmware::load_sized(&fw.code, &fw.vars)
+            let (img, base, vlen) = firmware::load_sized_ex(&fw.code, &fw.vars)
                 .map_err(|e| VmmError::Load(format!("firmware: {e}")))?;
             tracing::info!(code = %fw.code, base = format!("{:#x}", base), len = img.len(), "loading UEFI firmware (size-aware)");
-            (img, base)
+            (img, base, Some((fw.vars.clone(), vlen, base)))
         };
         let fw_mem: Arc<GuestMemoryMmap> = Arc::new(
             GuestMemoryMmap::from_ranges(&[(
@@ -2956,6 +2983,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: Some(fw_mem),
+            fw_vars: fw_vars,
             ecam_base: PC_ECAM_ADDR,
             split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,
@@ -3207,6 +3235,7 @@ impl MicroVm {
             vm: vm_arc.clone(),
             memory: mem,
             _fw_memory: None,
+            fw_vars: None,
             ecam_base: PC_ECAM_ADDR,
             split_irqchip: config.irqchip == easyemu_config::Irqchip::Split,
             virtio_irq_base: VIRTIO_IRQ_BASE,

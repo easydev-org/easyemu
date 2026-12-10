@@ -21,6 +21,16 @@ pub const RESET_VECTOR: u64 = 0xFFFF_FFF0;
 /// old fixed 4 MiB layout put CODE at the wrong offset, so the reset stub fetched garbage and the
 /// screen stayed black. Supporting the real size lets a 2 MiB OVMF boot.
 pub fn load_sized(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>, u64)> {
+    let (image, base, _vlen) = load_sized_ex(code_path, vars_path)?;
+    Ok((image, base))
+}
+
+/// Like `load_sized` but also returns the length of the VARS region (the low `vlen` bytes of the
+/// image) so the owner can write guest-modified variables back to `vars_path` on exit (qemu parity:
+/// qemu's pflash backend flushes the variable store; without this a guest's SetVariable — e.g.
+/// Windows bootmgr recording Boot0000/BootOrder and boot success — is lost, so OVMF starts every run
+/// from a pristine store).
+pub fn load_sized_ex(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>, u64, usize)> {
     let code = std::fs::read(code_path)?;
     let vars = std::fs::read(vars_path)?;
     // Total flash size: round (vars+code) up to a power of two >= 1 MiB, capped at 4 MiB. The default
@@ -32,13 +42,15 @@ pub fn load_sized(code_path: &str, vars_path: &str) -> std::io::Result<(Vec<u8>,
     }
     let base = 0x1_0000_0000u64 - total as u64;
     let mut image = vec![0xFFu8; total];
+    // qemu layout (hw/i386/pc_sysfw.c): VARS (flash1) is mapped BELOW, CODE (flash0) at the very top
+    // so its last 16 bytes are the reset vector at 0xFFFFFFF0. Fill VARS at the low end, CODE at the
+    // high end — identical to qemu.
     let vlen = vars.len().min(total);
     image[..vlen].copy_from_slice(&vars[..vlen]);
-    // CODE goes at the TOP of the image so its last 16 bytes hold the reset vector at 0xFFFFFFF0.
     let clen = code.len().min(total.saturating_sub(vlen));
     let cstart = total - clen;
     image[cstart..].copy_from_slice(&code[code.len() - clen..]);
-    Ok((image, base))
+    Ok((image, base, vlen))
 }
 
 /// Read OVMF CODE + VARS from disk into a single 4 MiB image laid out VARS|CODE.
