@@ -211,3 +211,29 @@ QemuFlashDetected() observes FLASH (the CLEAR_STATUS/READ_STATUS/WRITE_BYTE comm
 RAM. That means trapping writes at the flash base (currently direct KVM RAM) — likely by mapping the
 flash as a trapped MMIO region and emulating CFI commands, OR mirroring QEMU's pflash_cfi01 model. This
 is the one remaining blocker between easyemu and a Windows desktop.
+
+## 2026-12-10 late: CFI pflash landed (OVMF vars now writable+persisted); Windows still 0xc0000225
+
+Implemented the fix from the root-cause analysis: split the firmware region so CODE stays KVM RAM and
+the VARS half is a trapped MMIO CFI pflash (pflash::PFlash, emulating qemu pflash_cfi01). VERIFIED:
+- OVMF now runs QemuFlashDetected against the pflash and gets FLASH (PFTRACE shows the 0x50/0x70/0x10
+  probe then 14k+ writes into the variable FV), writes Boot0000/BootOrder, and easyemu persists the
+  store on exit (vars md5 173134c7 -> e77eb522). So OVMF now has a real writable NVRAM (qemu parity).
+- No Linux regression: Zorin boots to login (serial 56023) with the firmware split. 159 tests pass.
+
+But Windows STILL fails at 'Preparing Automatic Repair' -> 0xc0000225, and the failure is now fully
+isolated to a firmware-runtime difference, NOT disk/BCD/vars/NVRAM:
+- qemu boots the SAME disk to a full desktop, using the SAME Boot0002 removable fallback and the SAME
+  BOOTX64.EFI; easyemu loads the identical BOOTX64.EFI from the same disk.
+- Feeding easyemu the exact vars file qemu wrote (wq3.fd, which booted to desktop under qemu) still
+  0xc0000225. => vars content is not the differentiator.
+- Ruled out: overlay on/off, disk capacity/geometry (exact: 268435456 sectors, GPT valid), virtio-gpu
+  present/absent, EASYEMU_HOST_CPU, HPET present/absent (both bugcheck once HAL reaches timer init
+  with HPET; without HPET HAL passes but bootmgr then 0xc0000225).
+- The on-disk BCD is identical for qemu and easyemu (same file); qemu reaches desktop with it.
+
+Conclusion: the remaining gate is something bootmgr depends on at UEFI runtime that differs between
+qemu and easyemu but is not NVRAM/disk/ACPI-table/device-topology (tested). The next concrete tool is
+OVMF DEBUG output (the Ubuntu OVMF_CODE_4M.fd is a release build with DEBUG stripped), i.e. a
+debug-built OVMF (DEBUG_ERROR/DEBUG_INFO to isa-debugcon 0x402) to see exactly which firmware service
+bootmgr's 'Preparing Automatic Repair' trips on. That is the honest next step.
