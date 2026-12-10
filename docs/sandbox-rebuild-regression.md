@@ -283,3 +283,19 @@ Remaining hypothesis: a UEFI runtime service bootmgr depends on during NTFS/boot
 or an EFI protocol query) returns something under easyemu that steers bootmgr's state machine into
 AutoRecovery. Next concrete tool would be a Windows KD (kernel debugger) breakpoint, or instrumenting
 every EFI_BOOT_SERVICES call bootmgr makes (needs a shim/trap in OVMF).
+
+## 2026-12-10: WORKING GDB stub — Windows bootmgfw.efi now breakpointable
+
+Built a from-scratch GDB RSP stub into easyemu (EASYEMU_GDB=<addr>, EASYEMU_GDB_HALT=1). Verified:
+- EASYEMU_GDB_HALT=1 holds the guest at the reset vector (serial stays 0), so a client can attach and
+  set breakpoints before OVMF runs.
+- Software breakpoints (Z0) self-patch 0xCC into guest RAM (KVM hardware-DR breakpoints did not fire on
+  this host), only after bootmgr's 'MZ' is present at 0x10000000 (so OVMF's later LoadImage does not
+  overwrite the 0xCC), with KVM_GUESTDBG_USE_SW_BP so KVM turns the int3 into a Debug exit rather than
+  injecting #BP into the guest (bootmgr has its own #BP handler that otherwise swallows it).
+- RESULT: set Z0 at 0x100200e0 (bootmgfw.efi EntryPoint), continue => STOP S05, RIP=0x100200e0.
+  Memory reads confirm bootmgfw.efi is loaded (MZ at 0x10000000) and code at entry is
+  'cc 83ec28 e873260100 ...' (the cc is our int3). Single-step works too (0xfff0->0xfff3).
+This makes bootmgr fully debuggable (registers, memory, breakpoints, step). Next: break on the
+BCD/winload-load path and the recovery action to find the exact auto-repair trigger that differs from
+qemu.
