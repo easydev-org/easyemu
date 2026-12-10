@@ -825,6 +825,16 @@ impl Devices {
                         tracing::info!(n, port = format!("{:#x}", addr), "HOT IO IN (sampled)");
                     }
                 }
+                // = isa-debugcon (0x402) detection: OVMF's PlatformDebugLibIoPort reads this port and
+                // only emits DEBUG() output if the read returns the BOCHS/QEMU magic 0xE9. Without it
+                // OVMF's debug library disables itself, so a DEBUG build prints nothing useful. Return
+                // the magic so the debug log is captured (matches qemu's debugcon behaviour).
+                if addr == 0x402 {
+                    for b in data.iter_mut() {
+                        *b = 0xE9; // BOCHS_DEBUG_PORT_MAGIC
+                    }
+                    return ExitAction::Continue;
+                }
                 // = Device I/O BAR read (legacy virtio-0.9.5 via PciIo->Io) =============
                 if let Some((si, bar, off)) = self.pci.as_ref().and_then(|br| br.find_io(addr)) {
                     if let Some(pb) = self.pci.as_mut() {
