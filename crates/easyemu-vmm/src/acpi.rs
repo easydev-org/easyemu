@@ -1218,8 +1218,62 @@ fn aml_lpc_with_serial() -> Vec<u8> {
     body.push(0x08);
     body.extend_from_slice(b"_CRS");
     body.extend_from_slice(&crs);
-    let children = aml_serial();
+    let mut children = aml_serial();
+    children.extend_from_slice(&aml_rtc());
     aml_device(b"LPCB", &body, &children)
+}
+
+/// MC146818 RTC (PNP0B00) under LPCB, matching qemu q35's DSDT RTC node. MEASURED (both BlissOS
+/// and the Android-x86 kernel): without an ACPI RTC device, Linux's `rtc_cmos` platform driver fails
+/// to probe ("rtc_cmos 00:04: probe of rtc_cmos failed with error -22") and never sets the system
+/// clock, which stalls Android userspace init. qemu declares this node with _CRS = IO(0x70..0x71) +
+/// IRQ(8); the driver then registers rtc0 and sets the system clock. This is the one ACPI device the
+/// easyemu DSDT was missing relative to qemu q35.
+fn aml_rtc() -> Vec<u8> {
+    let mut body = Vec::new();
+    // Name(_HID, "PNP0B00") as a STRING (DeviceID for the CMOS RTC).
+    body.push(0x08);
+    body.extend_from_slice(b"_HID");
+    body.push(0x0D);
+    body.extend_from_slice(b"PNP0B00");
+    body.push(0x00);
+    // Name(_STA, 0x0F): present, enabled, functioning.
+    body.push(0x08);
+    body.extend_from_slice(b"_STA");
+    body.push(0x0A);
+    body.push(0x0F);
+    // _CRS: IO(0x70..0x71) + IRQ(8). Same exact form as the COM1 descriptor: Large IO Port (0x87)
+    // with Min==Max==0x70, len=2; then IRQNoFlags small item (0x22) with IRQ mask (1<<8).
+    let mut res = Vec::new();
+    res.push(0x87); // IO Port Descriptor (large item)
+    res.push(0x07); // length of descriptor
+    res.push(0x01); // decode: 16-bit I/O
+    res.extend_from_slice(&0x0070u16.to_le_bytes()); // min
+    res.extend_from_slice(&0x0070u16.to_le_bytes()); // max == min
+    res.push(0x01); // align
+    res.push(0x02); // len = 2 (0x70..0x71)
+    res.push(0x22); // IRQNoFlags small resource
+    res.extend_from_slice(&(1u16 << 8).to_le_bytes()); // IRQ8 => mask bit8
+    res.push(0x79); // EndTag
+    res.push(0x00);
+    let mut crs = Vec::new();
+    crs.push(0x11); // BufferOp
+    crs.extend_from_slice(&aml_pkg_length(2 + res.len()));
+    crs.push(0x0A);
+    crs.push(res.len() as u8);
+    crs.extend_from_slice(&res);
+    body.push(0x08);
+    body.extend_from_slice(b"_CRS");
+    body.extend_from_slice(&crs);
+    let name = b"RTC";
+    let content_len = name.len() + body.len();
+    let mut dev = Vec::new();
+    dev.push(0x5B);
+    dev.push(0x82);
+    dev.extend_from_slice(&aml_pkg_length(content_len));
+    dev.extend_from_slice(name);
+    dev.extend_from_slice(&body);
+    dev
 }
 /// microvm's `acpi_dsdt_add_power_button`. The kernel's acpi button driver binds it and routes the
 /// PM1 power-button event (handled by `acpi_pm`) to systemd-logind for a clean poweroff.
@@ -1883,3 +1937,18 @@ mod serial_check {
 
 
 
+
+#[cfg(test)]
+mod rtc_probe_test {
+    #[test]
+    fn pc_dsdt_has_pnp0b00() {
+        // build the pc-machine ACPI (ecam present, no mmio devs, empty PRT) and confirm the DSDT
+        // carries the PNP0B00 RTC node we added under LPCB.
+        let ecam = super::Ecam { base: 0xE000_0000, bus_end: 0 };
+        let a = super::build_with_pci(1, 0, &[], Some(ecam), Some(0x608), &[], false);
+        let hay = &a.tables;
+        let needle = b"PNP0B00";
+        let found = hay.windows(needle.len()).any(|w| w == needle);
+        assert!(found, "DSDT must contain PNP0B00 RTC node");
+    }
+}
