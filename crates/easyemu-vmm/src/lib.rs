@@ -5028,40 +5028,55 @@ impl MicroVm {
             // execution breakpoints (DR0..3) and/or single-step (TF). KVM exits with VcpuExit::Debug
             // when one fires or after one instruction.
             if let Some(ref gs) = self.gdb {
-                let mut sh = gs.lock().unwrap();
-                // If a client is attached and has requested a stop (single_step set, or paused on
-                // initial halt), service it BEFORE running.
-                let want_step = sh.single_step;
-                let any_bp = sh.bp_armed.iter().any(|b| *b);
-                drop(sh);
-                // Build kvm_guest_debug: DR0..3 = breakpoints, enable HW breakpoints; TF for step.
-                let mut dbg = kvm_bindings::kvm_guest_debug::default();
-                dbg.control = kvm_bindings::KVM_GUESTDBG_ENABLE;
+                // SOFTWARE breakpoints (0xCC patch): reliable for RAM-resident code (bootmgr runs from
+                // KVM RAM at 0x10000000). For each armed slot whose page is now mapped, save the
+                // original byte and write 0xCC. (Hardware DR breakpoints via KVM proved unreliable on
+                // this host, so we self-patchet RAM instead.) Use the guest page tables for VA->PA.
+                let want_step;
                 {
-                    let sh = gs.lock().unwrap();
-                    let mut dr7: u64 = 0;
+                    let cr3 = vcpu.get_sregs().map(|s| s.cr3).unwrap_or(0);
+                    // bootmgr is loaded to 0x10000000; only patch breakpoints once its PE 'MZ' header is
+                    // actually present there (otherwise OVMF later copies bootmgr OVER our 0xCC).
+                    let bootmgr_loaded = {
+                        let mut mz = [0u8; 2];
+                        va_to_pa(&self.memory, cr3, 0x10000000)
+                            .and_then(|pa| self.memory.read_slice(&mut mz, GuestAddress(pa)).ok())
+                            .map(|_| mz == [b'M', b'Z'])
+                            .unwrap_or(false)
+                    };
+                    let mut sh = gs.lock().unwrap();
+                    want_step = sh.single_step;
                     for i in 0..4 {
-                        dbg.arch.debugreg[i] = sh.breakpoints[i];
-                        if sh.bp_armed[i] {
-                            dbg.control |= kvm_bindings::KVM_GUESTDBG_USE_HW_BP;
-                            // DR7: local-enable bit (2*i), RW=00 (execute), LEN=00. That's the bit only.
-                            dr7 |= 1u64 << (2 * i);
+                        if !sh.bp_armed[i] { continue; }
+                        let addr = sh.breakpoints[i];
+                        if let Some(pa) = va_to_pa(&self.memory, cr3, addr) {
+                            let mut b = [0u8; 1];
+                            if self.memory.read_slice(&mut b, GuestAddress(pa)).is_ok() {
+                                if b[0] == 0xCC {
+                                    sh.sw_patched[i] = true;
+                                } else if bootmgr_loaded || addr < 0x10000000 {
+                                    // (Re)patch: bootmgr is loaded (or the address is in OVMF/early RAM).
+                                    sh.sw_orig[i] = Some(b[0]);
+                                    let _ = self.memory.write_slice(&[0xCC], GuestAddress(pa));
+                                    sh.sw_patched[i] = true;
+                                    sh.sw_needs_rearm[i] = false;
+                                }
+                            }
                         }
                     }
-                    // debugreg[7] is DR7: enable the armed execution breakpoints (KVM's USE_HW_BP path
-                    // expects the guest DR7 to actually enable DR0..3, else the breakpoints never fire).
-                    dbg.arch.debugreg[7] = dr7;
+                }
+                // Single-step via KVM (works); SW breakpoints handled above.
+                let mut dbg = kvm_bindings::kvm_guest_debug::default();
+                dbg.control = kvm_bindings::KVM_GUESTDBG_ENABLE;
+                // Intercept int3 (our 0xCC SW breakpoints) as a KVM debug exit, not a guest #BP.
+                let any_sw = gs.lock().unwrap().sw_patched.iter().any(|p| *p);
+                if any_sw {
+                    dbg.control |= kvm_bindings::KVM_GUESTDBG_USE_SW_BP;
                 }
                 if want_step {
                     dbg.control |= kvm_bindings::KVM_GUESTDBG_SINGLESTEP;
                 }
-                if any_bp || want_step {
-                    let _ = vcpu.set_guest_debug(&dbg);
-                } else {
-                    // clear any prior debug state
-                    dbg.control = 0;
-                    let _ = vcpu.set_guest_debug(&dbg);
-                }
+                let _ = vcpu.set_guest_debug(&dbg);
             }
             let run_result = vcpu.run();
             if let Err(e) = &run_result {
@@ -5183,10 +5198,26 @@ impl MicroVm {
                 // Only that exit means "stop". (Do NOT also key off single_step here: an unrelated
                 // exit — IO/MMIO — would wrongly be treated as a step-complete and clear the flag.)
                 if is_dbg {
+                    // A software breakpoint (0xCC) or single-step produced this. If an armed SW bp is
+                    // at RIP-1 (int3 is 1 byte), restore the original byte so the client can inspect
+                    // and step past it; remember to re-patch when it continues.
+                    let cr3 = vcpu.get_sregs().map(|s| s.cr3).unwrap_or(0);
+                    let rip = vcpu.get_regs().map(|r| r.rip).unwrap_or(0);
                     let mut sh = gs.lock().unwrap();
-                    sh.single_step = false; // consumed; re-set only if the client asks to step again
-                    sh.paused = true;       // loop-top will service the client with the right reason
-                    sh.stop_is_bp = true;   // gdb is blocked in continue -> needs unsolicited S05
+                    for i in 0..4 {
+                        if sh.bp_armed[i] && sh.breakpoints[i] == rip.wrapping_sub(1) && sh.sw_patched[i] {
+                            if let Some(orig) = sh.sw_orig[i] {
+                                if let Some(pa) = va_to_pa(&self.memory, cr3, sh.breakpoints[i]) {
+                                    let _ = self.memory.write_slice(&[orig], GuestAddress(pa));
+                                }
+                            }
+                            sh.sw_patched[i] = false;
+                            sh.sw_needs_rearm[i] = true;
+                        }
+                    }
+                    sh.single_step = false;
+                    sh.paused = true;
+                    sh.stop_is_bp = true;
                     drop(sh);
                     continue;
                 }

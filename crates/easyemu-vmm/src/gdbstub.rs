@@ -31,6 +31,13 @@ pub struct GdbShared {
     /// True if the current stop was caused by a breakpoint/step (so gdb is blocked in `continue`
     /// and needs an unsolicited stop reply); false for the initial attach (gdb sends `?`).
     pub stop_is_bp: bool,
+    /// Software-breakpoint bookkeeping: for each of the 4 bp slots, the original byte we overwrote
+    /// with 0xCC (None until the page is mapped and patched), and whether it is currently patched.
+    pub sw_orig: [Option<u8>; 4],
+    pub sw_patched: [bool; 4],
+    /// Set when a SW breakpoint has been hit and its original byte restored (so the loop must
+    /// re-patch it when the client continues).
+    pub sw_needs_rearm: [bool; 4],
     /// Set by the RSP thread when it has a live client that wants control.
     pub attached: bool,
 }
@@ -305,10 +312,16 @@ pub fn service(
                 }
             }
             b'Z' | b'z' => {
-                // Z0,<addr>,<kind> set breakpoint; z0 remove. Also Z1 = hardware breakpoint.
+                // Z0/z0,<addr>,<kind>  or Z1/z1 (hw). Parse address as the field between the first and
+                // second commas (NOT the whole tail: from_str_radix stops at the trailing ",kind").
                 let body = &pkt[1..];
-                if let Some(comma) = body.iter().position(|&c| c == b',') {
-                    let addr = u64::from_str_radix(std::str::from_utf8(&body[comma + 1..]).unwrap_or("0"), 16).unwrap_or(0);
+                let parts: Vec<&[u8]> = body.split(|&c| c == b',').collect();
+                if parts.len() >= 2 {
+                    let addr = u64::from_str_radix(
+                        std::str::from_utf8(parts[1]).unwrap_or("0").trim(),
+                        16,
+                    )
+                    .unwrap_or(0);
                     let inset = cmd == b'Z';
                     let mut sh = shared.lock().unwrap();
                     if inset {
