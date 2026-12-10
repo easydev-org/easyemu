@@ -1,0 +1,48 @@
+# easyemu on the sandbox pod — rebuild + regression log (2026-12-10)
+
+## Environment change (unprivileged)
+
+The old `default/kvmdev` pod (privileged + hostPID + hostPath /dev/kvm + tracefs) was **deleted**
+externally mid-session; its `/work` was an ephemeral container layer, so the full 805G backup I had
+started was cut at 346G and is incomplete. Everything reconstructable was rebuilt on a new,
+**non-privileged** pod in the `sandbox` namespace:
+
+| property | old (default/kvmdev) | new (sandbox/kvmdev-ubuntu) |
+|---|---|---|
+| image | ubuntu:24.04 | **ubuntu:26.04** (aliyun mirror) |
+| security | **privileged:true**, hostPID | **non-privileged** (default caps + NET_ADMIN,NET_RAW) |
+| /dev/kvm, /dev/net/tun | hostPath | **squat.ai/kvm=1, squat.ai/tun=1** device plugin |
+| storage | ephemeral /work | **vm-disks PVC → /disks** (shared, same node) |
+| tools | - | qemu 10.2.1, ovmf, strace, rsync, nc, socat, guestfish, mtools, e2fsprogs |
+
+Recovered: code pushed to origin (101 commits), `macfw` firmware (macos.rom/vars/boot.img, md5-verified)
+from `/root/repos/easysandbox-macos/xcode/support`, mac15 disk re-pulled from ghcr (14.6G, verified).
+
+## Boot regression on the rebuilt environment (evidence: /disks/evidence-*.log)
+
+Each booted with `easyemu run --config` at **vcpus=1** (KVM, OVMF). Success = console login marker.
+
+| system | marker | evidence log |
+|---|---|---|
+| Zorin OS 18.1 | `login:` | evidence-zorin-login.log |
+| CachyOS 7.3.6 | `login:` | evidence-cachyos-login.log |
+| FreeBSD 15.1 | `login:` | evidence-freebsd-login.log |
+| GhostBSD | `login:` | evidence-ghostbsd-login.log |
+| Tribblix (illumos) | `console login:` | evidence-tribblix-login.log |
+
+Linux serial-console boot requires a GRUB edit (add `console=ttyS0`, comment out `terminal_output
+gfxterm`/`gfxmode`, force `terminal_output serial console`) applied via guestfish without mounting.
+
+## Known issues found this session
+
+1. **BSD/illumos SMP AP bring-up fails at vcpus>=2**: `panic: AP #1 (PHY# 1) failed!`. The AP vCPU
+   runs and triple-faults its first instructions ("AP shutdown/ierr"). Reproduces on the pre-existing
+   binary too (not a new regression). Boots fine at vcpus=1. Tried AP sregs=BSP reset + mp_state
+   UNINITIALIZED; got past the panic but OVMF's AP trampoline took #UD. Deep KVM AP-state issue.
+2. **systemd-boot distros (EndeavourOS) freeze at the boot menu**: countdown stays at "Boot in 1s";
+   the firmware-phase timer/Stall isn't advancing. (GRUB distros are fine.)
+3. **macOS OpenCore**: the pristine `macfw/boot.img` loads (OVMF `starting Boot0001`) then busy-loops
+   (CPU 99.9%, black 1920x1080 framebuffer, no serial). The old pod used a modified `boot_v.img`
+   (lost) that reached the OpenCore menu; the pristine image hits an early dead-loop. mac15 data disk
+   is present and valid.
+4. New pod has **no tracefs** (kvm tracepoints unavailable — the old pod mounted /sys/kernel/debug).
