@@ -5050,9 +5050,21 @@ impl MicroVm {
                     for i in 0..4 {
                         if !sh.bp_armed[i] { continue; }
                         let addr = sh.breakpoints[i];
-                        // If we are currently sitting exactly on this breakpoint (just restored to step
-                        // over the int3), do NOT re-patch or we'd trap forever on the same instruction.
+                        // If we are currently sitting exactly on this breakpoint, do NOT re-patch or
+                        // we'd trap forever on the same instruction. If the client asked to step (`s`)
+                        // we must RESTORE the original byte first — otherwise the single-step executes
+                        // our 0xCC (int3) again and re-traps at the same RIP indefinitely. Mark it
+                        // un-patched so it is re-armed once RIP moves past the address.
                         if cur_rip == addr {
+                            if want_step && sh.sw_patched[i] {
+                                if let Some(orig) = sh.sw_orig[i] {
+                                    if let Some(pa) = va_to_pa(&self.memory, cr3, addr) {
+                                        let _ = self.memory.write_slice(&[orig], GuestAddress(pa));
+                                    }
+                                }
+                                sh.sw_patched[i] = false;
+                                sh.sw_needs_rearm[i] = true;
+                            }
                             continue;
                         }
                         if let Some(pa) = va_to_pa(&self.memory, cr3, addr) {
