@@ -857,6 +857,9 @@ impl VirtioPciBlk {
                 for d in data_descs {
                     let mut buf = vec![0u8; d.len as usize];
                     let _ = mem.read_slice(&mut buf, GuestAddress(d.addr));
+                    if std::env::var_os("EASYEMU_BLKWR").is_some() {
+                        { let n=buf.len().min(16); let h:String=buf[..n].iter().map(|b|format!("{:02x}",b)).collect(); eprintln!("BLKWR sector={} len={} first16={}", off/SECTOR, buf.len(), h); }
+                    }
                     if self.disk.write_at(&buf, off).is_err() {
                         status = 1;
                         break;
