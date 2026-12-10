@@ -15,6 +15,13 @@ pub struct Cmos {
     regs: [u8; 128],
     index: u8,
     raw_index: u8,
+    /// When register B bit7 (SET) is set by the guest, the RTC freezes its time registers (a real
+    /// MC146818 stops updating in SET mode). MEASURED (Windows HAL): the HAL sets B.SET, reads the
+    /// whole time block, then clears SET; if time keeps advancing DURING the SET window the two reads
+    /// of a straddling second disagree and the HAL's consistency retry loop never terminates (the
+    /// observed port-0x71 spin). We snapshot the wall clock at the 0->1 SET transition and serve it
+    /// until SET clears.
+    frozen_secs: Option<u64>,
 }
 
 impl Cmos {
@@ -54,7 +61,7 @@ impl Cmos {
         // Base memory in KiB at 0x15/0x16 (640).
         regs[0x15] = 0x80;
         regs[0x16] = 0x02; // 0x0280 = 640 KiB
-        Cmos { regs, index: 0, raw_index: 0 }
+        Cmos { regs, index: 0, raw_index: 0, frozen_secs: None }
     }
 
     /// Write the index port 0x70. Bit 7 is the NMI-disable flag; the low 7 bits select the register.
@@ -110,6 +117,11 @@ impl Cmos {
     /// Current broken-down UTC time as (year, month, day, hour, minute, second, day_of_week).
     fn rtc_now(&self) -> (u32, u8, u8, u8, u8, u8, u8) {
         use std::time::{SystemTime, UNIX_EPOCH};
+        // SET-mode freeze: while register B bit7 is set, return the snapshot taken when SET was set,
+        // so a read-block straddling a second boundary is self-consistent (see frozen_secs).
+        if let Some(f) = self.frozen_secs {
+            return civil_from_unix(f);
+        }
         // Optional frozen clock (EASYEMU_RTC_FREEZE): every register read returns the SAME instant, so a
         // driver that reads the time block twice and retries until two reads match cannot see a
         // second-boundary mismatch. Diagnostic for the Windows HAL RTC retry loop.
@@ -166,6 +178,26 @@ impl Cmos {
         // Register A/0x0A: keep DV/RS bits sane even if written.
         if i == 0x0A {
             self.regs[0x0A] = (v & 0x7F) & !0x80; // force UIP=0
+            return;
+        }
+        // Register B/0x0B: bit7 = SET (freeze updates). Freeze the time snapshot on the 0->1 edge and
+        // release it on the 1->0 edge, so a HAL that sets SET, reads the block, then clears SET sees a
+        // consistent time. MEASURED (Windows HAL): not freezing here made the port-0x71 retry loop.
+        if i == 0x0B {
+            let was_set = self.regs[0x0B] & 0x80 != 0;
+            let now_set = v & 0x80 != 0;
+            if now_set && !was_set {
+                use std::time::{SystemTime, UNIX_EPOCH};
+                self.frozen_secs = Some(
+                    SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0),
+                );
+            } else if !now_set && was_set {
+                self.frozen_secs = None;
+            }
+            self.regs[0x0B] = v;
             return;
         }
         self.regs[i] = v;
