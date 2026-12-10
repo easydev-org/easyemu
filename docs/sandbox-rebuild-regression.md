@@ -350,3 +350,18 @@ So bootmgr decides to launch the recovery sequence right after evaluating BCD li
 0x16000053 (absent from the BCD -> default) plus a runtime flag, following a boot-entry launch attempt.
 This is the precise place to inspect the differing platform input (the launch status in ESI and the
 boolean) to find why easyemu trips it and qemu does not.
+
+## 2026-12-10: recovery status = 0xc0000225 confirmed as arg at BmLaunchRecoverySequence entry
+
+Breakpoint at BmLaunchRecoverySequence (0x1002105c) and register dump at entry:
+  rax=0 rbx=0x117ae0 rdx=2 rsi=2 rdi=0xc0000225 rbp=0xbff16589
+rdi holds STATUS 0xc0000225 (STATUS_NOT_FOUND). The call site
+  BmpLaunchBootEntry+0x40e: mov %esi,%edx ; BmpLaunchBootEntry+0x413: call BmLaunchRecoverySequence
+passes the boot-entry LAUNCH result (esi) into recovery; the preceding
+  call BlGetBootOptionBoolean(0x16000053) + test decides whether to enter recovery at all.
+So the causal chain is: bootmgr attempts to launch the selected boot entry -> its own winload load
+returns STATUS_NOT_FOUND (0xc0000225) -> BmpLaunchBootEntry+0x418 calls BmLaunchRecoverySequence ->
+"Preparing Automatic Repair". The remaining root cause is why bootmgr's internal winload load returns
+NOT_FOUND under easyemu but succeeds under qemu — i.e. the file-open/read by bootmgr's own FAT/NTFS
+loader over the firmware BlockIo, which is the precise, bounded next target (set a bp in the loader's
+FSOpen path and capture the failing DevicePath/FilePath).
