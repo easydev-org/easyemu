@@ -383,7 +383,7 @@ pub fn build_with_pci(
     // machine (pm_tmr set). WAET ("Windows ACPI Emulated Timer") is a small signature-only table that
     // tells Windows the FADT PM timer is reliable (qemu emits it); it is found by signature scan, not
     // listed in the XSDT.
-    let hpet_present = pm_tmr.is_some();
+    let hpet_present = pm_tmr.is_some() && std::env::var_os("EASYEMU_NO_HPET").is_none();
     let hpet_tbl: Option<Vec<u8>> = if hpet_present {
         // struct acpi_hpet: 4 reserved bytes + event_timer_block_id (u32) + base_address GAS (12
         // bytes: space_id=0 (memory), bit_width=0, bit_offset=0, access_size=0, address u64).

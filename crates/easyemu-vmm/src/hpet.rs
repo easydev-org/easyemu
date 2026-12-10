@@ -19,10 +19,11 @@ const REG_GEN_CONF: u64 = 0x10; // General Configuration
 const REG_GEN_INT_STS: u64 = 0x20; // General Interrupt Status
 const REG_MAIN_COUNTER: u64 = 0xF0; // Main Counter Value
 
-/// Femto-seconds per tick. qemu's default HPET counter period is 1e9 fs / 25 MHz = 40 ns? qemu uses
-/// 10 MHz (period 100 ns = 100_000_000 fs) for the classic HPET. Use 100 ns (10 MHz), matching qemu's
-/// HPET_CLK_PERIOD so a guest reading the period computes the right frequency.
-const CLK_PERIOD_FS: u64 = 100_000_000; // 100 ns
+/// Femto-seconds per tick. MEASURED: qemu's HPET_CLK_PERIOD is 10 ns (100 MHz) — the guests calibrate
+/// the HPET frequency from GCAP/period and from the observed counter rate, so a wrong period makes the
+/// Windows 10 HAL's timer init fail (bugcheck 0x5C Arg1=0x110 HAL_TIMER_INITIALIZATION_FAILURE). Use
+/// 10 ns to match qemu exactly.
+const CLK_PERIOD_FS: u64 = 10_000_000; // 10 ns
 
 pub struct Hpet {
     gen_conf: u64,
@@ -60,9 +61,9 @@ impl Hpet {
     }
 
     fn main_counter(&self) -> u64 {
-        // Elapsed ns / 100 ns per tick.
+        // Elapsed ns / 10 ns per tick (100 MHz, qemu's HPET_CLK_PERIOD).
         let ns = self.start.elapsed().as_nanos() as u64;
-        ns / 100
+        ns / 10
     }
 
     pub fn read(&self, off: u64, data: &mut [u8]) {
