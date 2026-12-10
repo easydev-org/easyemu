@@ -46,3 +46,16 @@ gfxterm`/`gfxmode`, force `terminal_output serial console`) applied via guestfis
    (lost) that reached the OpenCore menu; the pristine image hits an early dead-loop. mac15 data disk
    is present and valid.
 4. New pod has **no tracefs** (kvm tracepoints unavailable — the old pod mounted /sys/kernel/debug).
+
+## Update: systemd-boot distros freeze (root cause candidate)
+
+NixOS and EndeavourOS reach the **systemd-boot menu** and the countdown renders 5s→1s, then the vCPU
+**HLT-parks at 0.1% CPU** and never boots (frozen at "Boot in 1s"). Split vs kernel irqchip both do
+this. The vCPU is blocked in-kernel on HLT with no wake interrupt. systemd-boot's final timeout uses
+a UEFI `SetTimer` relative event; OVMF implements firmware timers via the **PIT IRQ0 or HPET**. Our
+`hpet.rs` model counts but **never delivers HPET comparator interrupts**, so if OVMF armed the HPET the
+HLT never wakes. Next step: implement HPET comparator interrupt delivery (raise the mapped GSI when the
+main counter passes an enabled comparator). GRUB-based distros (Zorin, CachyOS, MX, and BSD/illumos)
+boot fine because they don't wait on a firmware timer event this way.
+
+Additional boot-verified this session: **MX Linux** (`mx login:`, evidence-mx-login.log).
