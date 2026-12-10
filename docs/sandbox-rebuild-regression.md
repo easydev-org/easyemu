@@ -59,3 +59,18 @@ main counter passes an enabled comparator). GRUB-based distros (Zorin, CachyOS, 
 boot fine because they don't wait on a firmware timer event this way.
 
 Additional boot-verified this session: **MX Linux** (`mx login:`, evidence-mx-login.log).
+
+## FIX for systemd-boot freeze (verified: NixOS, EndeavourOS now boot)
+
+The freeze was the systemd-boot **countdown** waiting on a UEFI firmware timer event; the vCPU
+HLT-parks ~1s before timeout and is never woken. Fix (disk edit, no easyemu change): set `timeout 0`
+in the ESP's `/loader/loader.conf` so it boots the default entry immediately (no countdown/timer
+wait), and append `console=ttyS0,115200` to the entry's `options` line. Applied via guestfish
+(download/modify/upload). NixOS 26.11 and EndeavourOS 7.1.8 then boot to `login:`.
+
+## Boot-verified on the rebuilt sandbox env so far (9)
+
+Zorin OS 18.1 · CachyOS 7.3.6 · MX Linux · NixOS 26.11 · EndeavourOS 7.1.8 · Linux Mint 22.3 ·
+FreeBSD 15.1 · GhostBSD · Tribblix (illumos) — all reach console `login:` (evidence-*.log).
+Linux GRUB distros that lack serial in their shipped grub.cfg need the GRUB serial edit
+(console=ttyS0 + text terminal); several (CachyOS, MX, Mint) already had it.
