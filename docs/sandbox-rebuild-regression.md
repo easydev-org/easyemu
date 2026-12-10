@@ -138,3 +138,19 @@ dependency/IOKit-match wait, not storage I/O (no NVMe commands).
 ## Still-open hard gates (need deeper tooling): Windows HAL CMOS/TPR spin; macOS early-kext idle.
 Both are guest-kernel-internal and would benefit from kernel symbols / a gdb stub / KVM tracefs
 (the non-priv pod has none of these).
+
+## 2026-12-10 late: Windows/macOS both HLT-idle after kernel boot (not 99%-spin)
+
+Further Windows probing on the rebuilt pod: with virtio-gpu + display, SET-freeze CMOS fix, TIMER_TICK,
+HOST_CPU, vcpus 1/2 — Windows reaches the kernel (winload loads it; bootmgr output is graphical so
+serial stays at 327 BdsDxe) and then the ALL-CPU state is the Windows **idle loop**: stable
+rip (nt!KiIdleLoop region), tpr=0xf0 (Windows idle raises TPR before HLT), iflag=0, tscdl unarmed,
+~1.2% CPU, black 1280x800 framebuffer (virtio-gpu never painted — no Windows GPU driver bound).
+This is DIFFERENT from the earlier checkpoint observation (99% CPU spin in RtlpHpSegMgrCommit) — on
+this host it idles instead. Either way it never issues disk I/O, so the storage/GPU stack never comes
+up. Same shape as macOS (kernel up → early kext/storage wait → idle).
+
+Committed real fixes this pass: PNP0B00 RTC ACPI device (d7400df), CMOS SET-mode time freeze
+(2bbdeac). Neither alone unblocks; the remaining blocker for both macOS and Windows is a
+guest-kernel-internal device/driver bring-up wait that needs kernel symbols / gdb stub / KVM tracefs
+(none available on the non-privileged sandbox pod) to pin down the exact missing trigger.
