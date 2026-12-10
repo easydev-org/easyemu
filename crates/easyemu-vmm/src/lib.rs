@@ -3583,6 +3583,7 @@ impl MicroVm {
         // and the idle vCPU never wakes — the hard freeze at "clk: Disabling unused clocks". This is
         // the split-irqchip-only bug that FC (full irqchip + PIT) and CH (this leaf) never hit.
         if let Some(khz) = tsc_khz {
+            if std::env::var_os("EASYEMU_NO_TSCLEAF").is_none() {
             let mut v: Vec<kvm_bindings::kvm_cpuid_entry2> = cpuid.as_slice().to_vec();
             cpumodel::add_tsc_timing_leaf(&mut v, khz);
             if let Ok(mut cpuid2) = kvm_bindings::CpuId::new(v.len()) {
@@ -3590,6 +3591,7 @@ impl MicroVm {
                     *slot = *ent;
                 }
                 cpuid = cpuid2;
+            }
             }
         }
         vcpu.set_cpuid2(&cpuid)
@@ -4898,6 +4900,7 @@ impl MicroVm {
             } else {
                 None
             };
+            let wrmsr = if let VcpuExit::X86Wrmsr(ref w) = ex { Some((w.index, w.data)) } else { None };
             let action = self
                 .devices
                 .lock()
@@ -4905,6 +4908,22 @@ impl MicroVm {
                 .handle_exit(ex, &self.ctx);
             if action == ExitAction::Stop {
                 return Ok(());
+            }
+            // Program a userspace-forwarded IA32_TSC_DEADLINE (0x6e0) into KVM's in-kernel LAPIC.
+            // MEASURED (macOS): with the LAPIC in xAPIC mode (EASYEMU_MADT_XAPIC emits MADT type-0),
+            // KVM forwards every 0x6e0 write to userspace as KVM_EXIT_X86_WRMSR instead of handling it
+            // internally, and we used to drop it -> the one-shot timer never armed, so the vCPU spun
+            // re-arming (13280 writes/55s) while getting almost no timer interrupts. Re-issue the write
+            // via KVM_SET_MSRS now that `ex`/the run() borrow is released, so KVM's LAPIC arms its
+            // hrtimer for the guest's deadline.
+            if let Some((idx, data)) = wrmsr {
+                if idx == 0x6e0 {
+                    use kvm_bindings::{kvm_msr_entry, Msrs};
+                    if let Ok(mut m) = Msrs::new(1) {
+                        m.as_mut_slice()[0] = kvm_msr_entry { index: 0x6e0, reserved: 0, data };
+                        let _ = vcpu.set_msrs(&m);
+                    }
+                }
             }
             if is_internal_err {
                 static IE_LOGGED: std::sync::atomic::AtomicU64 =
