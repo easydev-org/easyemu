@@ -4868,6 +4868,10 @@ impl MicroVm {
                                 tsc=format!("{:#x}",tsc), tscdl=format!("{:#x}",tscdl), tscdl_past=(tscdl!=0&&tscdl<=tsc),
                                 cr2=format!("{:#x}",sr.cr2), cr0=format!("{:#x}",sr.cr0), cr3=format!("{:#x}",sr.cr3),
                                 lapic=?lapic, irr=?irr, isr=?isr, stack=%stack, "BSP STALL STACK");
+                            // instruction bytes at RIP (and 8 before) for disassembly of the stall
+                            let at = read_guest_va(&self.memory, sr.cr3, r.rip.wrapping_sub(8), 24);
+                            let hex: String = at.iter().map(|b| format!("{:02x}", b)).collect();
+                            tracing::warn!(rip=format!("{:#x}",r.rip), rax=format!("{:#x}",r.rax), rdx=format!("{:#x}",r.rdx), rbx=format!("{:#x}",r.rbx), rdi=format!("{:#x}",r.rdi), rsi=format!("{:#x}",r.rsi), bytes=%hex, "BSP STALL BYTES");
                         }
                     }
                     continue;
