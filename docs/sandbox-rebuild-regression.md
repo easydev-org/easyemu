@@ -74,3 +74,25 @@ Zorin OS 18.1 · CachyOS 7.3.6 · MX Linux · NixOS 26.11 · EndeavourOS 7.1.8 �
 FreeBSD 15.1 · GhostBSD · Tribblix (illumos) — all reach console `login:` (evidence-*.log).
 Linux GRUB distros that lack serial in their shipped grub.cfg need the GRUB serial edit
 (console=ttyS0 + text terminal); several (CachyOS, MX, Mint) already had it.
+
+## macOS on the rebuilt env — MAJOR progress (serial verbose now works)
+
+Enabled OpenCore serial logging + XNU verbose serial by editing the OpenCore ESP `config.plist`
+(via mtools, no mount): `Misc/Serial/Init=true`, `Misc/Debug/{AppleDebug,ApplePanic,DisableWatchDog}`
+true, `Misc/Debug/Target=67`, and NVRAM `boot-args = -v keepsyms=1 serial=1 debug=0x108 ...`. This
+makes both OpenCore and XNU emit to COM1, so the black screen is now a readable serial log.
+
+With **EASYEMU_MADT_XAPIC=1** (MADT type-0, avoids the `percpu: max_cpus_from_firmware` panic) the
+default TSC config boots macOS to (evidence-macos-full-acpi.log):
+
+- OpenCore `HANDOFF TO XNU`
+- `Darwin Kernel Version 24.6.0` boots
+- `corecrypto_kext_start` + `FIPSPOST ... all tests PASSED`
+- dozens of kexts init (AppleKeyStore, AppleSSE, CoreAnalyticsHub, AppleLockdownMode, ...)
+- **full ACPI parsed**: `ACPI: XSDT 0xBFBFB000`, `FACP 0xBFB7C000`, `APIC 0xBFB7B000 (rev 3)` —
+  OpenCore relocates/rebuilds our tables to high RAM and XNU walks them (the checkpoint's earlier
+  "stops at RSDP" gate is now passed).
+
+Remaining gate: after ACPI + kext init the vCPU HLT-parks at ~3% CPU (waiting on a wake — a
+timer/device), not yet reaching `Got boot device` / APFS mount. Not `EASYEMU_NO_TSCLEAF` (that stops
+earlier at kdp_core). No tracefs on the new pod to trace exits.
