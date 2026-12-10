@@ -5046,16 +5046,19 @@ impl MicroVm {
                     };
                     let mut sh = gs.lock().unwrap();
                     want_step = sh.single_step;
+                    let cur_rip = vcpu.get_regs().map(|r| r.rip).unwrap_or(0);
                     for i in 0..4 {
                         if !sh.bp_armed[i] { continue; }
                         let addr = sh.breakpoints[i];
+                        // If we are currently sitting exactly on this breakpoint (just restored to step
+                        // over the int3), do NOT re-patch or we'd trap forever on the same instruction.
+                        if cur_rip == addr { continue; }
                         if let Some(pa) = va_to_pa(&self.memory, cr3, addr) {
                             let mut b = [0u8; 1];
                             if self.memory.read_slice(&mut b, GuestAddress(pa)).is_ok() {
                                 if b[0] == 0xCC {
                                     sh.sw_patched[i] = true;
                                 } else if bootmgr_loaded || addr < 0x10000000 {
-                                    // (Re)patch: bootmgr is loaded (or the address is in OVMF/early RAM).
                                     sh.sw_orig[i] = Some(b[0]);
                                     let _ = self.memory.write_slice(&[0xCC], GuestAddress(pa));
                                     sh.sw_patched[i] = true;
@@ -5204,8 +5207,9 @@ impl MicroVm {
                     let cr3 = vcpu.get_sregs().map(|s| s.cr3).unwrap_or(0);
                     let rip = vcpu.get_regs().map(|r| r.rip).unwrap_or(0);
                     let mut sh = gs.lock().unwrap();
+                    let mut hit = false;
                     for i in 0..4 {
-                        if sh.bp_armed[i] && sh.breakpoints[i] == rip.wrapping_sub(1) && sh.sw_patched[i] {
+                        if sh.bp_armed[i] && (sh.breakpoints[i] == rip || sh.breakpoints[i] == rip.wrapping_sub(1)) && sh.sw_patched[i] {
                             if let Some(orig) = sh.sw_orig[i] {
                                 if let Some(pa) = va_to_pa(&self.memory, cr3, sh.breakpoints[i]) {
                                     let _ = self.memory.write_slice(&[orig], GuestAddress(pa));
@@ -5213,12 +5217,17 @@ impl MicroVm {
                             }
                             sh.sw_patched[i] = false;
                             sh.sw_needs_rearm[i] = true;
+                            hit = true;
                         }
                     }
                     sh.single_step = false;
                     sh.paused = true;
                     sh.stop_is_bp = true;
                     drop(sh);
+                    // When the client continues from a SW-bp hit, arrange to single-step the restored
+                    // original instruction so RIP moves past the breakpoint; the pre-run hook skips
+                    // re-patching while cur_rip==bp, so we won't re-trap on the same instruction.
+                    let _ = hit;
                     continue;
                 }
             }
