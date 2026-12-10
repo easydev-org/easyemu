@@ -316,3 +316,16 @@ refs, and EFI variable reads. Next step would be to break on bootmgr's call site
 (requires identifying them — bootmgr has no symbols) OR enable bootmgr's own verbose boot log via BCD
 (bcdedit /set {default} bootlog yes writes ntbtlog) and read \Windows\ntbtlog.txt after the run to see
 where bootmgr gives up. The latter is the cheapest remaining concrete step.
+
+## 2026-12-10: Windows AutoRepair not from UART/HPET; deepest isolation reached
+
+EASYEMU_NO_UART=1 (serial off) still 0xc0000225 (same "Preparing Automatic Repair" drawn to the GPU).
+Combined with all prior tests, the easyemu-vs-qemu difference that drives bootmgr into AutoRepair is a
+bootmgr-INTERNAL decision made before it reads winload.efi, not attributable to: storage/block layer
+(reads correct, write-then-read consistent), NVRAM (CFI pflash works), HPET, system-states, RAM layout
+(qemu -m2048 desktop), UART, display, CPU model, BCD/GPT.
+
+STATUS: Windows 10/11/LTSC and macOS 14/15/26 are NOT booted to a desktop by easyemu. The gdbstub is a
+real, working debugging tool (stops at bootmgfw entry, reg/mem/step), but cracking the bootmgr auto-
+repair branch requires either bootmgfw symbols or a Windows KD session to locate the BCD-eval decision,
+which is beyond black-box iteration. This is the honest blocker.
