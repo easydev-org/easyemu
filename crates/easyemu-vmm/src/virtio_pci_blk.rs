@@ -840,6 +840,13 @@ impl VirtioPciBlk {
                         status = 1;
                         break;
                     }
+                    if std::env::var_os("EASYEMU_BLKDUMP").is_some()
+                        && (770400..770450).contains(&(off / SECTOR))
+                    {
+                        let n = buf.len().min(16);
+                        let hx: String = buf[..n].iter().map(|b| format!("{:02x}", b)).collect();
+                        eprintln!("BLKDUMP sector={} len={} first16={}", off / SECTOR, buf.len(), hx);
+                    }
                     let _ = mem.write_slice(&buf, GuestAddress(d.addr));
                     off += d.len as u64;
                 }
