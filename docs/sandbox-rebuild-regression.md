@@ -299,3 +299,20 @@ Built a from-scratch GDB RSP stub into easyemu (EASYEMU_GDB=<addr>, EASYEMU_GDB_
 This makes bootmgr fully debuggable (registers, memory, breakpoints, step). Next: break on the
 BCD/winload-load path and the recovery action to find the exact auto-repair trigger that differs from
 qemu.
+
+## 2026-12-10: gdbstub used to inspect bootmgr — LoadImage(OVMF) not the path; repair decision is internal
+
+With the working gdbstub, at bootmgfw.efi EntryPoint (0x100200e0) the EFI SystemTable was read:
+BootServices=0xbff304a0, LoadImage=0xbff1f5a5, StartImage=0xbff21031. A breakpoint on OVMF's LoadImage
+did NOT fire when bootmgr ran (after removing the entry bp), i.e. bootmgr does NOT use the firmware
+LoadImage to bring up winload — it has its own PE loader. And BLKTRACE showed bootmgr reads p3's deep
+region (winre.wim area), not winload.efi, before it shows "Preparing Automatic Repair": so the repair
+decision is made BEFORE winload is ever read, inside bootmgr's own BCD/boot-option evaluation — not a
+storage or LoadImage failure.
+
+Remaining to crack: the exact bootmgr-internal condition. Candidates that differ easyemu vs qemu and are
+consulted during boot-option evaluation: GetTime/RTC (NTFS timestamps + boot timers), the BCD-stored
+refs, and EFI variable reads. Next step would be to break on bootmgr's call sites that read the BCD
+(requires identifying them — bootmgr has no symbols) OR enable bootmgr's own verbose boot log via BCD
+(bcdedit /set {default} bootlog yes writes ntbtlog) and read \Windows\ntbtlog.txt after the run to see
+where bootmgr gives up. The latter is the cheapest remaining concrete step.
