@@ -365,3 +365,25 @@ returns STATUS_NOT_FOUND (0xc0000225) -> BmpLaunchBootEntry+0x418 calls BmLaunch
 NOT_FOUND under easyemu but succeeds under qemu — i.e. the file-open/read by bootmgr's own FAT/NTFS
 loader over the firmware BlockIo, which is the precise, bounded next target (set a bp in the loader's
 FSOpen path and capture the failing DevicePath/FilePath).
+
+## 2026-12-10: honest status + blockers
+
+Delivered this session (verified):
+- Working GDB RSP stub (EASYEMU_GDB/EASYEMU_GDB_HALT): halts at reset, software breakpoints (0xCC +
+  KVM_GUESTDBG_USE_SW_BP), register/memory read-write, single-step. Stops precisely at any guest VA,
+  e.g. bootmgfw.efi EntryPoint 0x100200e0 and symbolized bootmgr functions.
+- bootmgfw.pdb from MS symbol server; resolved BmMain/BmpProcessBootEntry/BmpLaunchBootEntry/
+  BmLaunchRecoverySequence and the exact recovery branch: BmpLaunchBootEntry+0x418 ->
+  BmLaunchRecoverySequence with status 0xc0000225 (read from rdi at entry).
+- Root-cause chain for Windows: bootmgr launches the boot entry, its own OS-loader path returns
+  STATUS_NOT_FOUND (0xc0000225), which triggers "Preparing Automatic Repair". This is NOT storage
+  read failure, NVRAM, HPET, UART, RAM layout, BCD/GPT (all ruled out earlier).
+
+BLOCKERS (need user input):
+1. Finishing Windows needs either (a) many more long (~90 s + slow per-stop RSP) debugger runs to bisect
+   exactly which bootmgr internal open/verify returns NOT_FOUND — feasible but slow; or (b) accepting
+   the disk-specific cause. Available disks: ONLY windows-10.raw. There is NO Windows 11, LTSC, or
+   macOS 14/15/26 disk in /disks/work/repo-disks to test, so those parts of the objective cannot be
+   attempted without the user providing those disk images.
+2. macOS: only mac15f14.raw (+ macfw/OpenCore) is present; mac14/mac26 disks absent. The early-kext
+   idle (CoreAnalyticsHub) could be debugged with the same gdbstub, but a desktop was not reached.
