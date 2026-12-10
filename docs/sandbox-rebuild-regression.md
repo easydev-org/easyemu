@@ -237,3 +237,26 @@ qemu and easyemu but is not NVRAM/disk/ACPI-table/device-topology (tested). The 
 OVMF DEBUG output (the Ubuntu OVMF_CODE_4M.fd is a release build with DEBUG stripped), i.e. a
 debug-built OVMF (DEBUG_ERROR/DEBUG_INFO to isa-debugcon 0x402) to see exactly which firmware service
 bootmgr's 'Preparing Automatic Repair' trips on. That is the honest next step.
+
+## 2026-12-10: BlissOS traced through to Android switch_root (only the GPU driver is missing)
+
+With the RTC fix + HPET present (NOT EASYEMU_NO_HPET — BlissOS's Android kernel needs HPET), BlissOS
+16.9.7 now boots much further than the earlier "initramfs banner" stall:
+- rtc_cmos registers rtc0 and sets the system clock (the PNP0B00/FADT fixes took effect);
+- initramfs finds the install at /dev/vda2 and mounts system.img (loop) as /android;
+- I patched the initramfs init to echo STEP markers before each post-banner call
+  (load_modules/mount_data/mount_sdcard/mount_grub/setup_ab_loops/setup_tslib/setup_dpi/post_detect):
+  ALL of them print, and `STEP before_exec` prints, so the whole init script runs.
+- It then `exec switch_root /android /init` into Android; the VNC shows a near-black but non-empty frame
+  (extrema up to 2, 256848 non-black px — Android init started drawing something).
+
+Root cause of the blank desktop: the BlissOS kernel (6.1.112-gloria-xanmod1) has NO virtio-gpu DRM
+driver. `lspci`-style dmesg shows `pci 0000:00:03.0 [1af4:1050] type 00 class 0x038000` (our virtio-gpu
+is enumerated) but there is no `[drm]`/framebuffer bind, and `find` over both the initramfs and
+system.img shows no `virtio_gpu.ko`. Android's `HWC=drm_minigbm` needs DRM/KMS, so SurfaceFlinger has
+no display → black screen. So BlissOS reaches Android userspace but cannot present without a virtio-gpu
+KMS driver in its kernel. (Linux distros use their virtio_gpu DRM built into their kernels; this
+Android-x86 kernel does not.)
+
+Also observed: with vcpus=2 the guest logs `smpboot: do_boot_cpu failed(-1) to wakeup CPU#1` (SMP AP
+bringup fails under easyemu for this kernel); vcpus=1 avoids it but does not change the display outcome.
