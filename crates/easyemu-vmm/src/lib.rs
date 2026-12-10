@@ -4923,6 +4923,18 @@ impl MicroVm {
                         m.as_mut_slice()[0] = kvm_msr_entry { index: 0x6e0, reserved: 0, data };
                         let _ = vcpu.set_msrs(&m);
                     }
+                    // xAPIC-mode LAPIC: KVM ignores MSR 0x6e0 (it's an x2APIC-only MSR), so the
+                    // TSC-deadline one-shot never fires there. Deliver the LVT-timer vector directly to
+                    // the BSP LAPIC via KVM_SIGNAL_MSI on each forwarded deadline (the guest re-arms at
+                    // ~266 Hz, giving a healthy tick). MEASURED: without this vec 0xdd was accepted
+                    // ~0-7x; TSD_INJECT's tsc>=tscdl gate never tripped (deadline is always just ahead).
+                    if let Ok(l) = vcpu.get_lapic() {
+                        let lvtt = u32::from_le_bytes([l.regs[0x320] as u8, l.regs[0x321] as u8, l.regs[0x322] as u8, l.regs[0x323] as u8]);
+                        let vec = lvtt & 0xff;
+                        if vec >= 0x20 {
+                            let _ = signal_msi_raw(&self.vm, 0xFEE0_0000u64, vec);
+                        }
+                    }
                 }
             }
             if is_internal_err {
