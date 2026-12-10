@@ -5052,7 +5052,10 @@ impl MicroVm {
                         let addr = sh.breakpoints[i];
                         // If we are currently sitting exactly on this breakpoint (just restored to step
                         // over the int3), do NOT re-patch or we'd trap forever on the same instruction.
-                        if cur_rip == addr { continue; }
+                        if cur_rip == addr {
+                            if std::env::var_os("EASYEMU_GDBTRACE").is_some() { eprintln!("GDBDBG skip re-patch cur_rip==addr {:#x}", addr); }
+                            continue;
+                        }
                         if let Some(pa) = va_to_pa(&self.memory, cr3, addr) {
                             let mut b = [0u8; 1];
                             if self.memory.read_slice(&mut b, GuestAddress(pa)).is_ok() {
@@ -5063,6 +5066,7 @@ impl MicroVm {
                                     let _ = self.memory.write_slice(&[0xCC], GuestAddress(pa));
                                     sh.sw_patched[i] = true;
                                     sh.sw_needs_rearm[i] = false;
+                                    if std::env::var_os("EASYEMU_GDBTRACE").is_some() { eprintln!("GDBDBG re-patch {:#x}", addr); }
                                 }
                             }
                         }

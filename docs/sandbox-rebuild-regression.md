@@ -329,3 +329,24 @@ STATUS: Windows 10/11/LTSC and macOS 14/15/26 are NOT booted to a desktop by eas
 real, working debugging tool (stops at bootmgfw entry, reg/mem/step), but cracking the bootmgr auto-
 repair branch requires either bootmgfw symbols or a Windows KD session to locate the BCD-eval decision,
 which is beyond black-box iteration. This is the honest blocker.
+
+## 2026-12-10: bootmgfw.exe PDB resolved — exact AutoRepair call site located
+
+Downloaded bootmgfw.pdb from the Microsoft symbol server (GUID 528A067A..., age 2) and parsed its
+publics. With the gdbstub I breakpointed bootmgr's boot functions (runtime = 0x10000000 + 0x1000 +
+seg1_off):
+- BmMain 0x100202ac, BmpProcessBootEntry 0x100228e8, BmpLaunchBootEntry 0x10021da4,
+  BmLaunchRecoverySequence 0x1002105c.
+Observed: bootmgr runs BmpProcessBootEntry (enumerating the boot-entry list) then BmpLaunchBootEntry,
+and BmLaunchRecoverySequence IS entered, from return address 0x100221bc =
+BmpLaunchBootEntry+0x418. Disassembly of that site:
+  0x100221b8  mov $0x16000053,%edx      ; BCD element (library boolean 0x16000053)
+  0x100221bd  mov %r9,%rcx
+  0x100221c0  call BlGetBootOptionBoolean
+  0x100221ca  test %eax,%eax ...        ; examine result + a flag at [rbp+0x67]
+  0x100221f7  call BmLaunchRecoverySequence   ; -> enters Automatic Repair
+  0x10022254  call BmDisplayDumpError
+So bootmgr decides to launch the recovery sequence right after evaluating BCD library-boolean
+0x16000053 (absent from the BCD -> default) plus a runtime flag, following a boot-entry launch attempt.
+This is the precise place to inspect the differing platform input (the launch status in ESI and the
+boolean) to find why easyemu trips it and qemu does not.
