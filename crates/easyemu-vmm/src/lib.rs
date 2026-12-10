@@ -2902,20 +2902,39 @@ impl MicroVm {
         br.add(0, 0x1f, 0, Box::new(pci::LpcBridge::new()));
         if let Some(d) = config.disks.first() {
             tracing::info!(path = %d.path, overlay = d.overlay, "opening disk (overlay setup may copy)");
-            // Boot disk exposed ONLY as modern virtio-blk at dev2 (MSI-X). NVMe is not attached: it
-            // cannot obtain an MSI here and FreeBSD's NVMe driver page-faults without one; virtio-blk
-            // over MSI-X is the single, specification-clean storage path.
-            let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
-                .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
-            br.add(
-                0,
-                2,
-                0,
-                Box::new(
-                    virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
-                        .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
-                ),
-            );
+            // Boot disk exposed as modern virtio-blk at dev2 (MSI-X) by default. NVMe is not attached
+            // normally: it needs MSI and FreeBSD's NVMe driver page-faults without one; virtio-blk over
+            // MSI-X is the single specification-clean storage path. EASYEMU_BOOT_NVME=1 exposes the
+            // boot disk as NVMe instead (Windows' native stornvme driver needs no add-in viostor) — a
+            // diagnostic/alternative for guests whose in-box driver set lacks virtio-blk.
+            if std::env::var_os("EASYEMU_BOOT_NVME").is_some() {
+                let nfile = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&d.path)
+                    .map_err(|e| VmmError::Load(format!("open boot disk (nvme) {}: {e}", d.path)))?;
+                br.add(
+                    0,
+                    2,
+                    0,
+                    Box::new(
+                        nvme::Nvme::new(nfile, PCI_BLK_GSI)
+                            .map_err(|e| VmmError::Load(format!("nvme-boot: {e}")))?,
+                    ),
+                );
+            } else {
+                let ifile = diskfile::open_disk(&d.path, d.overlay, &config.work_dir)
+                    .map_err(|e| VmmError::Load(format!("open disk (virtio) {}: {e}", d.path)))?;
+                br.add(
+                    0,
+                    2,
+                    0,
+                    Box::new(
+                        virtio_pci_blk::VirtioPciBlk::new(ifile, PCI_BLK_GSI)
+                            .map_err(|e| VmmError::Load(format!("virtio-pci-blk: {e}")))?,
+                    ),
+                );
+            }
         }
         // A SECOND disk at dev4. macOS's boot flow is OpenCore on one disk + the macOS APFS data disk
         // on another. macOS has NO virtio-blk driver, so attach the data disk as NVMe (Apple's native
