@@ -465,3 +465,25 @@ HPET-model bug, but NOT the 0xc0000225 differentiator (qemu-pc had HPET off too)
 
 Verified outcome is deterministic (3/3 easyemu runs => Windows Boot Manager / Status 0xc0000225).
 159 unit tests pass; 4 gdbstub fixes committed (conditional bps, step-over, PDB tooling).
+
+## 2026-12-10 (cont3): boot disk as NVMe also fails identically; storage controller is NOT the cause
+
+Added EASYEMU_BOOT_NVME=1 (expose boot disk as NVMe/stornvme instead of virtio-blk/viostor). Windows-10
+with NVMe still reaches "Windows Boot Manager / Status: 0xc0000225" (serial ~25652). So the failure is
+independent of the storage driver/controller — ruling out the long-standing "virtio-blk needs viostor"
+theory. Combined with winload running and returning NOT_FOUND, the differing platform input is
+non-storage: the strongest remaining suspects are the UEFI memory map / boot-status variables winload
+reads during OslPrepareTarget, or an ACPI detail.
+
+Cheap checks done this pass:
+- easyemu e820 (etc/e820) provides low RAM, EBUSY, 1MiB..top RAM, ECAM reserved, OVMF flash reserved —
+  a >=0x100-page contiguous RAM descriptor exists, so OslPrepareTarget's "find a big-enough region"
+  loop is satisfiable; the exact failing branch inside OslPrepareTarget was not the boot-sector map.
+- qemu -machine pc with the SAME disk changes its VARS file after boot (OVMF SetVariable works, writes
+  BootOrder/Boot0000); easyemu's VARS file was byte-identical to stock after a kill -9 run (persist is
+  Drop-based so a SIGKILL skips it — in-memory SetVariable still functions within a boot; this is a
+  caveat, not proof of the bug).
+
+Status unchanged at the objective level: Windows 10 does NOT reach the desktop under easyemu; qemu -machine
+pc (identical machine/OVMF/disk/virtio-blk, HPET off, 2048 MiB) DOES. Windows 11/LTSC, macOS 14/26 have
+no disk images present. macOS 15 still idles at the early CoreAnalyticsHub kext.
