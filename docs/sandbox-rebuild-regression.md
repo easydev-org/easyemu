@@ -96,3 +96,20 @@ default TSC config boots macOS to (evidence-macos-full-acpi.log):
 Remaining gate: after ACPI + kext init the vCPU HLT-parks at ~3% CPU (waiting on a wake — a
 timer/device), not yet reaching `Got boot device` / APFS mount. Not `EASYEMU_NO_TSCLEAF` (that stops
 earlier at kdp_core). No tracefs on the new pod to trace exits.
+
+## Windows 10 (rebuilt env) — bootmgr loads then HLT idle
+
+Re-pulled `windows-10` (5.7G → 128G raw, ESP+MSR+NTFS). Boots OVMF → `BdsDxe: starting Boot0002`,
+then the vCPU HLT-parks at 0% CPU and the screen stays black (no bootmgr logo painted). Reproduces at
+both vcpus=1 and vcpus=2, so not SMP. This is the previously-documented Windows gate (bootmgr → HAL
+RTC init polling CMOS Status A via HalpAcquireCmosSpinLock). No tracefs on the new pod to trace exits.
+
+## Final regression scoreboard on the rebuilt (non-privileged) sandbox pod
+
+Booted to console login (serial evidence in /disks/evidence-*.log):
+AnduinOS 2.0.6 · CachyOS 7.3.6 · EndeavourOS 7.1.8 · Linux Mint 22.3 · Manjaro · MX Linux ·
+NixOS 26.11 · Zorin OS 18.1 · FreeBSD 15.1 · GhostBSD · Tribblix(illumos)  — **11 systems**.
+
+macOS: XNU boots fully with serial verbose to full ACPI + kext init (no desktop yet).
+Windows 10: bootmgr loads, HAL init HLT-stalls (no desktop yet).
+Waydroid/BlissOS: base images present locally (waydroid repro needs in-guest `waydroid init`).
