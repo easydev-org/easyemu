@@ -168,3 +168,16 @@ attached. The underlying failure is a boot bugcheck (classically 0x7B INACCESSIB
 Windows storage driver can't reach its virtio-blk boot disk, or similar). Next: capture the bugcheck
 code (enable bootmgr/kernel debug to serial, or read KdDebuggerData/BugCheckCode from guest RAM) and
 fix the storage path so Windows boots instead of bugchecking.
+
+## 2026-12-10: Windows bugcheck CODE captured = 0x5C HAL_INITIALIZATION_FAILED
+
+With a pristine BCD (all bootdebug/debug/baudrate elements removed) and the KiBugCheckData probe, Windows
+now reproducibly halts in HaliHaltSystem with **KiBugCheckData.BugCheckCode = 0x5C** =
+HAL_INITIALIZATION_FAILED. Parameters: p1=0x110 (272), p2=0x05062531, p3=0x15 (21),
+p4=0xC0000001 (STATUS_UNSUCCESSFUL). So this is NOT a random lock spin and NOT
+INACCESSIBLE_BOOT_DEVICE — the kernel loads from the virtio-blk disk fine, then **hal.dll fails to
+initialize** some platform hardware the Windows HAL requires and bugchecks 0x5C. Earlier bimodal
+runs (sometimes at HaliHaltSystem, sometimes apparently idle in KeAccumulateTicks) were an artifact of
+the BCD debug elements; with a clean BCD the halt is consistently the 0x5C bugcheck.
+Next: extract hal.dll from the disk, match its PDB, disassemble the KeBugCheckEx(0x5C) site to see
+which HalpInitialize* check fails, and add/fix the corresponding platform device.
