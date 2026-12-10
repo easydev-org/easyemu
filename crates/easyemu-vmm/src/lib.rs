@@ -394,7 +394,7 @@ fn dump_kernel_stack_mem(mem: &GuestMemoryMmap, cr3: u64, rsp: u64, _rip: u64) -
         Some((e4 & 0x000f_ffff_ffff_f000) + (va & 0xfff))
     };
     let mut words = Vec::new();
-    for i in 0..40u64 {
+    for i in 0..192u64 {
         let va = rsp.wrapping_add(i * 8);
         if let Some(pa) = v2p(va) {
             if let Some(w) = read8(pa) {
@@ -4872,6 +4872,43 @@ impl MicroVm {
                             let at = read_guest_va(&self.memory, sr.cr3, r.rip.wrapping_sub(8), 24);
                             let hex: String = at.iter().map(|b| format!("{:02x}", b)).collect();
                             tracing::warn!(rip=format!("{:#x}",r.rip), rax=format!("{:#x}",r.rax), rdx=format!("{:#x}",r.rdx), rbx=format!("{:#x}",r.rbx), rdi=format!("{:#x}",r.rdi), rsi=format!("{:#x}",r.rsi), bytes=%hex, "BSP STALL BYTES");
+                            // Windows: a HAL "stall in a loop waiting on a global" (out 0xF) is the signature of
+                            // the bugcheck halt (HaliHaltSystem) OR another HalpStall wait. In either case the
+                            // useful datum is the bugcheck code in KiBugCheckData (ntoskrnl .data RVA 0xc2b340).
+                            // We don't know the module's RVA, so find the kernel PE base by scanning downward
+                            // from the stall RIP for an 'MZ' header, then read the bugcheck record.
+                            if (r.rip >> 48) == 0xffff {
+                                let _ = &self.memory;
+                                let start = r.rip & !0x1f_ffffu64;
+                                let mut kbase = 0u64;
+                                for d in 0..24u64 {
+                                    let cand = start.wrapping_sub(d * 0x20_0000);
+                                    let mz = read_guest_va(&self.memory, sr.cr3, cand, 64);
+                                    if mz.len() >= 64 && mz[0] == b'M' && mz[1] == b'Z' {
+                                        let lfanew = u32::from_le_bytes(mz[0x3c..0x40].try_into().unwrap()) as u64;
+                                        if lfanew < 0x1000 {
+                                            let s = read_guest_va(&self.memory, sr.cr3, cand + lfanew, 4);
+                                            if s.len() == 4 && &s[..] == b"PE\x00\x00" {
+                                                kbase = cand;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                }
+                                if kbase != 0 {
+                                    let bd = read_guest_va(&self.memory, sr.cr3, kbase + 0xc2b340, 40);
+                                    if bd.len() >= 40 {
+                                        let hex: String = bd.iter().map(|b| format!("{:02x}", b)).collect();
+                                        let code32 = u32::from_le_bytes(bd[0..4].try_into().unwrap());
+                                        let code64 = u64::from_le_bytes(bd[0..8].try_into().unwrap());
+                                        tracing::warn!(
+                                            kbase=format!("{:#x}",kbase), raw=%hex,
+                                            code32=format!("{:#x}",code32), code64=format!("{:#x}",code64),
+                                            "WINDOWS BUGCHECK DATA"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                     continue;
