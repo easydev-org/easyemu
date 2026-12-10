@@ -2989,6 +2989,10 @@ impl MicroVm {
         if config.display.is_none() {
             fwc.add_file("etc/sercon-port", 0x03F8u16.to_le_bytes().to_vec());
         }
+        // etc/system-states: qemu always provides this (4 bytes: bit0=S3, bit1=S4). OVMF's
+        // PlatformDxe reads it to publish ACPI S3/S4 support and bootmgr consults sleep/hibernate
+        // state; without the file OVMF reports "unknown". Provide q35's value (S3+S4) for parity.
+        fwc.add_file("etc/system-states", 0x03u32.to_le_bytes().to_vec());
         fwc.set_e820(&[
             (0, 0x9_FC00, 1),                                      // low RAM
             (0x9_FC00, 0x400, 2),                                  // EBDA/BIOS reserved
