@@ -898,6 +898,9 @@ impl VirtioPciBlk {
             }
             _ => status = 2,
         }
+        if std::env::var_os("EASYEMU_BLKTRACE").is_some() && status != 0 {
+            eprintln!("BLKTRACE STATUS={} type={} sector={:#x}", status, req_type, sector);
+        }
         if status_desc.flags & VIRTQ_DESC_F_WRITE != 0 {
             let _ = mem.write_obj(status, GuestAddress(status_desc.addr));
         }

@@ -1607,6 +1607,24 @@ impl Devices {
         // COM1 serial IRQ (GSI4): the guest's serial driver uses TX-empty/RX interrupts (qemu drives
         // IRQ4 ~21k times per boot). vm-superio's Trigger sets `uart.irq`; drive the level line here
         // and it is lowered when the guest reads IIR. Without this the console write blocks the guest.
+        //
+        // IMPORTANT: a getty/login blocks on IRQ4 waiting for RX; it does NOT poll the UART. So the
+        // serial_in bytes must be pushed into the RX FIFO and IRQ4 raised HERE, unconditionally —
+        // not lazily inside the IoIn read path (which only runs after the guest already woke).
+        {
+            let incoming: Vec<u8> = {
+                let mut q = self.serial_rx.lock().unwrap_or_else(|e| e.into_inner());
+                if q.is_empty() {
+                    Vec::new()
+                } else {
+                    q.drain(..).collect()
+                }
+            };
+            if !incoming.is_empty() {
+                let mut u = self.uart.lock().unwrap_or_else(|e| e.into_inner());
+                u.enqueue_input(&incoming);
+            }
+        }
         {
             static SER_IRQ: std::sync::atomic::AtomicBool =
                 std::sync::atomic::AtomicBool::new(false);
