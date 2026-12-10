@@ -260,3 +260,26 @@ Android-x86 kernel does not.)
 
 Also observed: with vcpus=2 the guest logs `smpboot: do_boot_cpu failed(-1) to wakeup CPU#1` (SMP AP
 bringup fails under easyemu for this kernel); vcpus=1 avoids it but does not change the display outcome.
+
+## 2026-12-10: Windows bootmgr NTFS walk diverges 1 sector vs qemu — deep differential
+
+Using qemu `-trace enable=virtio_blk_handle_read` (same disk, same OVMF, same hpet=off) as the baseline,
+easyemu's EASYEMU_BLKTRACE, the block-read streams are identical for the first 171 requests (GPT scan,
+per-partition boot sectors incl. p3 at sector 567296) and then diverge by EXACTLY one sector:
+- qemu reads sector 770443 (0xbc1cb); easyemu reads 770444 (0xbc1cc), then the read sequences differ.
+This is inside bootmgr's NTFS $MFT / index traversal while locating winload. easyemu's virtio-blk
+returns the CORRECT disk bytes for these reads (BLKDUMP: sector 770444 begins 2f 00 00 00 01 00 00 00
+03 ... matching the raw image) and every read has status 0 (EASYEMU_BLKTRACE STATUS trace shows zero
+failed requests). So bootmgr is handed the same, correct bytes yet computes an MFT record offset one
+sector off — it must be taking a different internal code path.
+
+Ruled out as the cause (each tested, still 0xc0000225): disk/BCD/GPT (GUIDs + p3 boot sector valid),
+writable NVRAM (CFI pflash now works, Boot0000 written), HPET present vs absent (EASYEMU_NO_HPET),
+dirty NTFS journal (made a clean copy, ntfsfix cleared dirty + replayed $LogFile, same result), overlay
+on/off, virtio-gpu present/absent, EASYEMU_HOST_CPU, PCI device path (0x2 vs qemu's 0x3, both root bus).
+qemu reaches the desktop with this exact disk + firmware.
+
+Remaining hypothesis: a UEFI runtime service bootmgr depends on during NTFS/boot (time/timer/stall,
+or an EFI protocol query) returns something under easyemu that steers bootmgr's state machine into
+AutoRecovery. Next concrete tool would be a Windows KD (kernel debugger) breakpoint, or instrumenting
+every EFI_BOOT_SERVICES call bootmgr makes (needs a shim/trap in OVMF).
