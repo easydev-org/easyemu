@@ -774,10 +774,12 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, facs_addr: u32, pm_tmr: Option<u
                 b[r + 4..r + 12].copy_from_slice(&0xCF9u64.to_le_bytes());
                 b[0x74 - 36 + 12] = 0x0F; // RESET_VALUE
             }
-            // Flags: NOT hardware-reduced (so OVMF uses the PM timer). Set WBINVD (bit 0), PROC_C1
-            // (bit 1), SLP_BUTTON (bit 2), RTC_S4 (bit 5), USE_PLATFORM_CLOCK (bit 6), RESET_REG_SUP
-            // (bit 10) — qemu q35's set minus FORCE_APIC_CLUSTER_MODEL.
-            let flags: u32 = (1 << 0) | (1 << 1) | (1 << 2) | (1 << 5) | (1 << 6) | (1 << 10);
+            // Flags: copy qemu -machine pc's FADT flags EXACTLY (0x80A5). MEASURED vs qemu's installed
+            // FADT: qemu uses 0x80A5, whereas easyemu previously set 0x467 (WBINVD|PROC_C1|SLP_BUTTON|
+            // FIX_RTC|... ) which INCLUDED USE_PLATFORM_CLOCK-style bits qemu omits and omitted qemu's
+            // RESET_REG/RTC_S4/USE_PLATFORM_CLOCK(bit15). A wrong flag set makes the Windows HAL's timer
+            // init pick an unusable clock source and bugcheck 0x5C HAL_INITIALIZATION_FAILED, P1=0x110.
+            let flags: u32 = 0x80A5;
             b[flags_off..flags_off + 4].copy_from_slice(&flags.to_le_bytes());
         }
         None => {
