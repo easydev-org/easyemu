@@ -1542,6 +1542,16 @@ impl Devices {
         // for delay and are unaffected. Under split there is no in-kernel PIT, so this userspace
         // model is the only source of IRQ0.
         self.advance_pit(ctx);
+        // ACPI HPET timer interrupt (pc machine): the Windows HAL arms an HPET comparator and waits
+        // for its interrupt during timer init. Deliver it as an edge pulse on the routed GSI.
+        if self.hpet_enabled {
+            if let Some((gsi, fire)) = self.hpet.advance() {
+                if fire {
+                    self.inject_irq(gsi, true, ctx);
+                    self.inject_irq(gsi, false, ctx);
+                }
+            }
+        }
         // TPM 2.0 TIS interrupt: on GSI 8 (in-kernel IOAPIC0, both ACPI-on and acpi=off).
         if let Some(t) = self.tpm.as_mut() {
             if std::mem::take(&mut t.deassert) {

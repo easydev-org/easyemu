@@ -78,8 +78,50 @@ impl Hpet {
         ns / 10
     }
 
+    /// Advance the HPET and report a fired periodic/one-shot timer interrupt this tick, if any.
+    /// Returns (gsi, fire) where `gsi` is the IOAPIC GSI the timer is routed to (qemu routing rules:
+    /// legacy mode -> timer0=GSI2, timer1=GSI8; otherwise config bits 9..13 = the GSI). `fire` is true
+    /// when a timer's comparator was reached AND its interrupt is enabled (HPET_TN_INT_ENB bit2).
+    /// The Windows HAL's timer init arms an HPET timer and waits for the interrupt; easyemu previously
+    /// never delivered it -> bugcheck 0x5C Arg1=0x110 HAL_TIMER_INITIALIZATION_FAILURE.
+    pub fn advance(&mut self) -> Option<(u32, bool)> {
+        if self.gen_conf & 0x1 == 0 {
+            return None; // ENABLE_CNF clear
+        }
+        let counter = self.main_counter();
+        let legacy = self.gen_conf & 0x2 != 0; // LEG_RT_CNF
+        for tn in 0..3usize {
+            let cfg = self.timers[tn][0]; // lower dword: bits0-1 type,2 int_enb,3 type_level...
+            let enable = cfg & 0x4 != 0; // HPET_TN_INT_ENB
+            if !enable {
+                continue;
+            }
+            let comp = (self.timers[tn][1] as u64) | ((self.timers[tn][2] as u64) << 32);
+            // Periodic (type bit0=1 with period) or one-shot. Use simple expiry on comparator.
+            let hit = counter >= comp;
+            // Re-arm periodic timer: if (cfg bit3?) we treat type low bits; advance comparator by
+            // period for periodic. We approximate: on hit, bump comparator by main-counter delta so it
+            // fires again (periodic), else leave (one-shot, cleared).
+            if hit {
+                self.gen_int_sts |= 1u64 << tn;
+                let route = if legacy && tn <= 1 { if tn == 0 { 2 } else { 8 } }
+                            else { (cfg >> 9) & 0x1f };
+                // periodic if bit3 of config (TYPE_CNF) is set -> re-arm by moving comparator forward.
+                if cfg & 0x8 != 0 {
+                    let period = comp; // best-effort
+                    let _ = period;
+                    // re-arm relative to now
+                    let next = counter.saturating_add(1);
+                    self.timers[tn][1] = next as u32;
+                    self.timers[tn][2] = (next >> 32) as u32;
+                }
+                return Some((route, true));
+            }
+        }
+        None
+    }
+
     pub fn read(&self, off: u64, data: &mut [u8]) {
-        // Select the register value as a 64-bit word at the aligned offset.
         let (base, word): (u64, u64) = match off & !0x7 {
             REG_GCAP_ID => (REG_GCAP_ID, self.gcap_id()),
             REG_GEN_CONF => (REG_GEN_CONF, self.gen_conf),

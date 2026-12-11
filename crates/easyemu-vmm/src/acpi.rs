@@ -737,6 +737,7 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, facs_addr: u32, pm_tmr: Option<u
                 b[off - 36 + 3] = 0; // AccessSize
                 b[off - 36 + 4..off - 36 + 12].copy_from_slice(&addr.to_le_bytes());
             };
+            let _ = &gas;
             gas(&mut b, 0x94, (4 * 8) as u8, 0x600); // X_PM1a_EVT_BLK
             gas(&mut b, 0xAC, (2 * 8) as u8, 0x604); // X_PM1a_CNT_BLK
             gas(&mut b, 0xD0, (4 * 8) as u8, port as u64); // X_PM_TMR_BLK
@@ -2222,5 +2223,7 @@ mod simulate_ovmf {
         assert_eq!(rc,0); assert_eq!(xc,0); assert_eq!(fc,0);
     }
 }
+
+
 
 
