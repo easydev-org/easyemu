@@ -86,6 +86,12 @@ pub struct PitPic {
     /// 0 so the i8254 counter never decrements and FreeBSD's PIT-based DELAY() spins forever.
     rem_ns: u64,
     ch0_out: bool,
+    /// Channel-2 OUT (the PC speaker / calibration timer). Windows' `KeStallExecutionProcessor` and
+    /// HAL LAPIC-timer calibration program PIT channel 2 (out 0x43,0xb6 = ch2, mode 3/0) and then
+    /// poll port 0x61 bit5 (TIMER2 OUT) waiting for it to toggle. Previously bit5 mirrored ch0 OUT
+    /// (never toggles for ch2), so that poll never terminated -> ntoskrnl spun forever right after
+    /// entry (RIP fixed in kernel). Track ch2's real OUT here and expose it on 0x61 bit5.
+    ch2_out: bool,
     /// Free-running counter for unprogrammed channels (so a guest delay() that reads the counter
     /// sees it change even when no divisor was programmed).
     free_run: u16,
@@ -122,6 +128,7 @@ impl PitPic {
             acc: 0,
             rem_ns: 0,
             ch0_out: false,
+            ch2_out: false,
             free_run: 0,
             pic: [Pic8259::default(); 2],
             eoi_needs_slave: false,
@@ -181,11 +188,20 @@ impl PitPic {
                         if ch == 0 {
                             irq0 = n.min(64) as u32;
                         }
+                        if ch == 2 {
+                            // OUT2 toggles each time the (half-)period elapses; a calibration poll on
+                            // 0x61 bit5 will observe the change.
+                            self.ch2_out = !self.ch2_out;
+                        }
                     }
                     PitMode::OneShot | PitMode::Count => {
                         if ch == 0 && !c.fired {
                             c.fired = true;
                             irq0 = 1;
+                        }
+                        if ch == 2 {
+                            // Mode 0/1 (one-shot): OUT2 goes high when the count reaches zero.
+                            self.ch2_out = true;
                         }
                         c.count = 0;
                         remaining = 0;
@@ -194,6 +210,10 @@ impl PitPic {
             } else {
                 c.count -= remaining;
                 remaining = 0;
+                if ch == 2 && c.mode != PitMode::Rate && c.mode != PitMode::Square {
+                    // While a one-shot (mode 0) count is still running, OUT2 is low.
+                    self.ch2_out = false;
+                }
             }
             let _ = remaining;
         }
@@ -317,6 +337,10 @@ impl PitPic {
                     c.count = if v == 0 { 65536 } else { v as u64 };
                     c.fired = false;
                     c.write_state = 0;
+                    if ch == 2 {
+                        // Reload starts channel 2's countdown; OUT2 low until it expires.
+                        self.ch2_out = false;
+                    }
                 }
             }
             PIT_CMD => {
@@ -355,6 +379,10 @@ impl PitPic {
                 let c = &mut self.chan[ch];
                 c.mode = mode;
                 c.fired = false;
+                if ch == 2 {
+                    // Programming channel 2 restarts its countdown; OUT2 goes low until it expires.
+                    self.ch2_out = false;
+                }
                 match access {
                     1 => {
                         c.write_state = 0;
@@ -453,10 +481,10 @@ impl PitPic {
                 }
             }
             PORT_B => {
-                // bit5 = TIMER2 OUT (mirror of ch0 out is fine for our purposes), bit4 toggles
-                // (refresh) so a two-read delay loop sees a difference.
+                // bit5 = TIMER2 OUT (channel 2's output, which Windows calibrates against); bit4
+                // toggles (refresh) so a two-read delay loop sees a difference.
                 let refresh = ((self.acc >> 4) & 1) as u8;
-                (refresh << 4) | ((self.ch0_out as u8) << 5) | 0x02
+                (refresh << 4) | ((self.ch2_out as u8) << 5) | 0x02
             }
             PIC1_CMD | PIC2_CMD => {
                 let idx = if port >= PIC2_CMD { 1 } else { 0 };
