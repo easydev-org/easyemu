@@ -850,6 +850,14 @@ impl Devices {
                 }
             }
             VcpuExit::IoIn(addr, data) => {
+                if std::env::var_os("EASYEMU_TIMETRACE").is_some() {
+                    match addr {
+                        0x608 | 0x40 | 0x41 | 0x42 | 0x43 | 0x61 => {
+                            eprintln!("TIMEIN port={:#x}", addr);
+                        }
+                        _ => {}
+                    }
+                }
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     static C: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                     let n = C.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
