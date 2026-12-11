@@ -3017,10 +3017,16 @@ impl MicroVm {
             config.vcpus,
             IOAPIC_GSI_BASE,
             &mmio_devs,
-            Some(acpi::Ecam {
-                base: PC_ECAM_ADDR,
-                bus_end: 0xff,
-            }),
+            // qemu's i440fx ("pc") has NO PCI ECAM/MCFG; only q35 does. Include MCFG only when ECAM is
+            // actually wired (q35-like). EASYEMU_NO_ECAM forces it off for pc-parity testing.
+            if std::env::var_os("EASYEMU_NO_ECAM").is_some() {
+                None
+            } else {
+                Some(acpi::Ecam {
+                    base: PC_ECAM_ADDR,
+                    bus_end: 0xff,
+                })
+            },
             Some(0x608),
             &pci_irqs,
             config.tpm,
@@ -3071,9 +3077,19 @@ impl MicroVm {
             smbios::build_anchor(smbios_tables.len()),
         );
         fwc.add_file("etc/smbios/smbios-tables", smbios_tables);
-        fwc.add_file("etc/acpi/tables", lacpi.tables.clone());
+        // qemu's fw_cfg ACPI files are fixed-size: etc/acpi/tables = 128 KiB, etc/table-loader = 4096
+        // (one page). OVMF's QemuFwCfgAcpiPlatform processes these; MEASURED with the same DEBUG OVMF,
+        // qemu's blob installs 6 tables while easyemu's (smaller, exact-size) blob installs only 2 and
+        // drops the MADT. Pad to qemu's exact sizes via an opt-in env so the difference can be A/B'd.
+        let mut acpi_tables = lacpi.tables.clone();
+        let mut acpi_loader = lacpi.loader.clone();
+        if std::env::var_os("EASYEMU_ACPI_PAD").is_some() {
+            acpi_tables.resize(128 * 1024, 0u8);
+            acpi_loader.resize(4096, 0u8);
+        }
+        fwc.add_file("etc/acpi/tables", acpi_tables);
         fwc.add_file("etc/acpi/rsdp", lacpi.rsdp.clone());
-        fwc.add_file("etc/table-loader", lacpi.loader.clone());
+        fwc.add_file("etc/table-loader", acpi_loader);
         let serial = config
             .serial_log
             .as_ref()

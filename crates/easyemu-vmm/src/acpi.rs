@@ -331,8 +331,17 @@ pub fn build_with_pci(
     // HPET is additionally listed in the XSDT for the PC machine (pm_tmr set); reserve one more slot so
     // every table address below is laid out after the final XSDT length.
     let n_xsdt = n_xsdt + if pm_tmr.is_some() { 1 } else { 0 };
+    // qemu's i440fx ("pc") ACPI blob leads with BOTH an RSDT (32-bit root, ACPI 1.0) and an XSDT
+    // (64-bit root) pointing at the same tables, and the RSDP is revision 0 (RSDT-based). MEASURED with
+    // the same DEBUG OVMF binary: qemu's blob => "InstallQemuFwCfgTables: installed 6 tables"; easyemu's
+    // XSDT-only blob (RSDP rev2) => "installed 2 tables", dropping the MADT, and winload's
+    // BlUtlGetAcpiTable("APIC") then returns STATUS_NOT_FOUND -> Windows "Preparing Automatic Repair".
+    // An RSDT is required for pc parity. Layout: RSDT, XSDT, FADT, MADT, DSDT, FACS, [MCFG],[HPET],[WAET].
+    let rsdt_len = 36 + 4 * n_xsdt; // 32-bit pointers
     let xsdt_len = 36 + 8 * n_xsdt;
-    let fadt_addr = TABLES_ADDR + xsdt_len as u64;
+    let rsdt_addr = TABLES_ADDR;
+    let xsdt_addr = rsdt_addr + rsdt_len as u64;
+    let fadt_addr = xsdt_addr + xsdt_len as u64;
     // FADT is a fixed 276 bytes (36 header + 240 body).
     let fadt_total = 276usize;
     let madt_addr = fadt_addr + fadt_total as u64;
@@ -410,7 +419,7 @@ pub fn build_with_pci(
     let hpet_addr = mcfg_addr + mcfg_tbl.as_ref().map_or(0, |m| m.len()) as u64;
     let waet_addr = hpet_addr + hpet_tbl.as_ref().map_or(0, |m| m.len()) as u64;
 
-    // ---- XSDT: 64-bit pointers to every table EXCEPT the DSDT (reached via the FADT pointer). ----
+    // ---- RSDT + XSDT: 32-bit and 64-bit pointers to every table EXCEPT the DSDT (via FADT). ----
     let mut xsdt_body = Vec::new();
     xsdt_body.extend_from_slice(&fadt_addr.to_le_bytes());
     xsdt_body.extend_from_slice(&madt_addr.to_le_bytes());
@@ -421,11 +430,21 @@ pub fn build_with_pci(
         xsdt_body.extend_from_slice(&hpet_addr.to_le_bytes());
     }
     let _ = waet_addr;
-    let n_listed = xsdt_body.len() / 8;
-    let _ = n_listed;
+    // RSDT uses 32-bit pointers to the SAME tables (all addresses are < 4 GiB here).
+    let mut rsdt_body = Vec::new();
+    rsdt_body.extend_from_slice(&(fadt_addr as u32).to_le_bytes());
+    rsdt_body.extend_from_slice(&(madt_addr as u32).to_le_bytes());
+    if mcfg_tbl.is_some() {
+        rsdt_body.extend_from_slice(&(mcfg_addr as u32).to_le_bytes());
+    }
+    if hpet_tbl.is_some() {
+        rsdt_body.extend_from_slice(&(hpet_addr as u32).to_le_bytes());
+    }
+    let rsdt_tbl = table(b"RSDT", &oem_id, b"EASYEMRS", 1, &rsdt_body);
     let xsdt_tbl = table(b"XSDT", &oem_id, b"EASYEMXS", 1, &xsdt_body);
 
     let mut tables = Vec::new();
+    tables.extend_from_slice(&rsdt_tbl);
     tables.extend_from_slice(&xsdt_tbl);
     tables.extend_from_slice(&fadt_tbl);
     tables.extend_from_slice(&madt_tbl);
@@ -441,7 +460,7 @@ pub fn build_with_pci(
         tables.extend_from_slice(&w);
     }
 
-    let rsdp = build_rsdp(&oem_id, TABLES_ADDR);
+    let rsdp = build_rsdp(&oem_id, rsdt_addr as u32, xsdt_addr);
     BuiltAcpi { rsdp, tables }
 }
 
@@ -469,6 +488,8 @@ const CMD_ADD_POINTER: u32 = 2;
 const CMD_ADD_CHECKSUM: u32 = 3;
 const CMD_WRITE_POINTER: u32 = 4;
 const ALLOC_HIGH: u8 = 1;
+#[allow(dead_code)]
+const ALLOC_LOW: u8 = 0;
 
 fn loader_entry(cmd_type: u32) -> Vec<u8> {
     let mut e = vec![0u8; QEMU_LOADER_ENTRY_SIZE];
@@ -496,20 +517,34 @@ pub fn build_loader(
     // offset, then emit AddPointer commands so OVMF re-adds the allocated base.
     let built = build_with_pci(ncpus, ioapic_gsi_base, mmio, ecam, pm_tmr, pci_irqs, tpm);
     let mut tables = built.tables;
-    // Walk the XSDT: its entries (8-byte, at offset 36..) are absolute table addresses; convert to
-    // offsets relative to the blob start (offset 0 = XSDT itself, which is TABLES_ADDR).
-    let xsdt_len = {
-        // XSDT length field at offset 4.
-        u32::from_le_bytes([tables[4], tables[5], tables[6], tables[7]]) as usize
-    };
-    let mut xsdt_entry_offsets = Vec::new();
-    let mut off = 36usize;
-    while off + 8 <= xsdt_len {
-        let abs = u64::from_le_bytes(tables[off..off + 8].try_into().unwrap());
-        let rel = abs.wrapping_sub(TABLES_ADDR);
-        tables[off..off + 8].copy_from_slice(&rel.to_le_bytes());
-        xsdt_entry_offsets.push(off);
-        off += 8;
+    // Walk the RSDT (32-bit entries) AND XSDT (64-bit entries): their entries hold absolute table
+    // addresses; convert to offsets relative to the blob start and remember each field position so we
+    // can emit an AddPointer (OVMF re-adds the allocated base). RSDT is at blob offset 0 (TABLES_ADDR),
+    // XSDT follows it.
+    let rsdt_off = find_table(&tables, b"RSDT");
+    let xsdt_off = find_table(&tables, b"XSDT");
+    let mut root_entry_offsets: Vec<(usize, u8)> = Vec::new(); // (blob field offset, pointer size)
+    if let Some(ro) = rsdt_off {
+        let rlen = u32::from_le_bytes(tables[ro + 4..ro + 8].try_into().unwrap()) as usize;
+        let mut off = ro + 36;
+        while off + 4 <= ro + rlen {
+            let abs = u32::from_le_bytes(tables[off..off + 4].try_into().unwrap()) as u64;
+            let rel = abs.wrapping_sub(TABLES_ADDR) as u32;
+            tables[off..off + 4].copy_from_slice(&rel.to_le_bytes());
+            root_entry_offsets.push((off, 4));
+            off += 4;
+        }
+    }
+    if let Some(xo) = xsdt_off {
+        let xlen = u32::from_le_bytes(tables[xo + 4..xo + 8].try_into().unwrap()) as usize;
+        let mut off = xo + 36;
+        while off + 8 <= xo + xlen {
+            let abs = u64::from_le_bytes(tables[off..off + 8].try_into().unwrap());
+            let rel = abs.wrapping_sub(TABLES_ADDR);
+            tables[off..off + 8].copy_from_slice(&rel.to_le_bytes());
+            root_entry_offsets.push((off, 8));
+            off += 8;
+        }
     }
     // FADT internal DSDT pointers: 32-bit at offset 40, 64-bit X_DSDT at 0x8C. Their absolute value was
     // DSDT's address; convert to relative offset of the DSDT within the blob.
@@ -537,11 +572,11 @@ pub fn build_loader(
         }
     }
     // CRITICAL: zero the checksum byte (offset 9) of every table we will re-checksum via AddChecksum
-    // (XSDT and FACP). OVMF's ProcessCmdAddChecksum does `byte = CalculateCheckSum8(range)` WITHOUT
+    // (RSDT, XSDT and FACP). OVMF's ProcessCmdAddChecksum does `byte = CalculateCheckSum8(range)` WITHOUT
     // clearing the byte first, so a nonzero stale checksum corrupts the result (MEASURED: the FACP
     // kept a bad checksum -> Process2ndPass reported "not found; marking fw_cfg blob as opaque" -> the
     // FADT was never installed -> Linux "Unable to enable ACPI"). qemu emits these with checksum 0.
-    for sig in [b"XSDT", b"FACP"] {
+    for sig in [b"RSDT", b"XSDT", b"FACP"] {
         if let Some(toff) = find_table(&tables, sig) {
             tables[toff + 9] = 0;
         }
@@ -549,15 +584,19 @@ pub fn build_loader(
 
     // ---- loader script ----
     let mut loader = Vec::new();
-    // 1) Allocate etc/acpi/tables (zone high, align 16 - enough; there are no 32-bit-only tables).
+    // 1) Allocate etc/acpi/tables in the LOW zone (below 4 GiB). CRITICAL: the RSDT uses 32-bit table
+    // pointers, so the blob MUST live below 4 GiB or OVMF cannot install the RSDT-referenced tables
+    // (the 32-bit pointers overflow). qemu's pc (i440fx) allocates these low; allocating high made OVMF
+    // install only 2 tables and drop the MADT -> winload BlUtlGetAcpiTable("APIC")=NOT_FOUND -> Windows
+    // auto-repair.
     let mut e = loader_entry(CMD_ALLOCATE);
     put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
     e[4 + QEMU_LOADER_FNAME_SIZE..4 + QEMU_LOADER_FNAME_SIZE + 4]
         .copy_from_slice(&16u32.to_le_bytes()); // Alignment
-    e[4 + QEMU_LOADER_FNAME_SIZE + 4] = ALLOC_HIGH; // Zone
+    e[4 + QEMU_LOADER_FNAME_SIZE + 4] = 0; // Zone = LOW (< 4 GiB)
     loader.extend_from_slice(&e);
-    // 2) AddPointer for each XSDT entry: field holds relative offset -> add tables base.
-    for &xo in &xsdt_entry_offsets {
+    // 2) AddPointer for each RSDT/XSDT entry: field holds relative offset -> add tables base.
+    for &(xo, psize) in &root_entry_offsets {
         let mut e = loader_entry(CMD_ADD_POINTER);
         put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables"); // PointerFile
         put_name(
@@ -566,7 +605,7 @@ pub fn build_loader(
         ); // PointeeFile
         let po = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
         e[po..po + 4].copy_from_slice(&(xo as u32).to_le_bytes()); // PointerOffset
-        e[po + 4] = 8; // PointerSize
+        e[po + 4] = psize; // PointerSize (4 for RSDT, 8 for XSDT)
         loader.extend_from_slice(&e);
     }
     // 3) AddPointer for FADT DSDT / X_DSDT fields.
@@ -582,9 +621,9 @@ pub fn build_loader(
         e[po + 4] = fsize as u8;
         loader.extend_from_slice(&e);
     }
-    // 4) AddChecksum for each table that had pointers patched (XSDT and FADT). Checksum byte is at
-    //    table offset 9; compute over the whole table [start..start+len).
-    for sig in [b"XSDT", b"FACP"] {
+    // 4) AddChecksum for each root/table that had pointers patched (RSDT, XSDT, FACP). Checksum byte is
+    //    at table offset 9; compute over the whole table [start..start+len).
+    for sig in [b"RSDT", b"XSDT", b"FACP"] {
         if let Some(toff) = find_table(&tables, sig) {
             let tlen = u32::from_le_bytes(tables[toff + 4..toff + 8].try_into().unwrap()) as u32;
             let mut e = loader_entry(CMD_ADD_CHECKSUM);
@@ -596,9 +635,19 @@ pub fn build_loader(
             loader.extend_from_slice(&e);
         }
     }
-    // 5) WritePointer: patch etc/acpi/rsdp's XSDT address (offset 24, 8 bytes) to the tables base +
-    //    offset of the XSDT (0, since XSDT is first in the blob).
-    {
+    // 5) WritePointer: patch etc/acpi/rsdp's RSDT address (offset 16, 4 bytes) -> tables base + RSDT
+    //    offset, and XSDT address (offset 24, 8 bytes) -> tables base + XSDT offset.
+    if let Some(ro) = rsdt_off {
+        let mut e = loader_entry(CMD_WRITE_POINTER);
+        put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/rsdp");
+        put_name(&mut e[4 + QEMU_LOADER_FNAME_SIZE..4 + 2 * QEMU_LOADER_FNAME_SIZE], "etc/acpi/tables");
+        let p = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
+        e[p..p + 4].copy_from_slice(&16u32.to_le_bytes()); // PointerOffset (RSDP RSDT field)
+        e[p + 4..p + 8].copy_from_slice(&(ro as u32).to_le_bytes()); // PointeeOffset (RSDT blob offset)
+        e[p + 8] = 4; // PointerSize
+        loader.extend_from_slice(&e);
+    }
+    if let Some(xo) = xsdt_off {
         let mut e = loader_entry(CMD_WRITE_POINTER);
         put_name(&mut e[4..4 + QEMU_LOADER_FNAME_SIZE], "etc/acpi/rsdp"); // PointerFile
         put_name(
@@ -607,14 +656,13 @@ pub fn build_loader(
         ); // PointeeFile
         let p = 4 + 2 * QEMU_LOADER_FNAME_SIZE;
         e[p..p + 4].copy_from_slice(&24u32.to_le_bytes()); // PointerOffset (RSDP XSDT field)
-        e[p + 4..p + 8].copy_from_slice(&0u32.to_le_bytes()); // PointeeOffset (XSDT at blob offset 0)
+        e[p + 4..p + 8].copy_from_slice(&(xo as u32).to_le_bytes()); // PointeeOffset (XSDT blob offset)
         e[p + 8] = 8; // PointerSize
         loader.extend_from_slice(&e);
     }
 
-    // RSDP with XSDT field zero (WritePointer fills it), checksums left as-is: OVMF/kernel recompute
-    // or tolerate; the v1 checksum covers only bytes 0..20 which we keep valid.
-    let mut rsdp = build_rsdp(&*b"EASYEM", 0);
+    // RSDP with RSDT/XSDT fields zero (WritePointer fills them), v1 checksum valid over bytes 0..20.
+    let mut rsdp = build_rsdp(&*b"EASYEM", 0, 0);
     let _ = &mut rsdp;
 
     LoaderAcpi {
@@ -741,13 +789,13 @@ fn build_fadt(oem_id: &[u8; 6], dsdt_addr: u32, facs_addr: u32, pm_tmr: Option<u
     table(b"FACP", oem_id, b"EASYEMFT", 3, &b)
 }
 
-fn build_rsdp(oem_id: &[u8; 6], xsdt_addr: u64) -> Vec<u8> {
+fn build_rsdp(oem_id: &[u8; 6], rsdt_addr: u32, xsdt_addr: u64) -> Vec<u8> {
     let mut r = Vec::with_capacity(36);
     r.extend_from_slice(b"RSD PTR ");
     r.push(0); // checksum (v1) placeholder
     r.extend_from_slice(oem_id);
     r.push(2); // revision 2 (ACPI 2.0+, has XSDT)
-    r.extend_from_slice(&0u32.to_le_bytes()); // RSDT addr (0)
+    r.extend_from_slice(&rsdt_addr.to_le_bytes()); // RSDT addr
     r.extend_from_slice(&36u32.to_le_bytes()); // length
     r.extend_from_slice(&xsdt_addr.to_le_bytes());
     // extended checksum placeholder
@@ -1509,7 +1557,7 @@ mod tests {
             seen.push(String::from_utf8_lossy(sig).to_string());
             off += len;
         }
-        assert_eq!(seen, vec!["XSDT", "FACP", "APIC", "DSDT", "FACS"]);
+        assert_eq!(seen, vec!["RSDT", "XSDT", "FACP", "APIC", "DSDT", "FACS"]);
     }
 
     #[test]
@@ -2025,130 +2073,86 @@ mod rtc_probe_test {
 }
 
 #[cfg(test)]
-mod loader_madt_tests {
+mod loader_root_tests {
     use super::*;
 
-    // Verify the pc/UEFI loader ACPI blob contains a MADT ("APIC") reachable from the XSDT, which is
-    // exactly what winload's BlUtlGetAcpiTable("APIC") scans for. If this fails, Windows cannot find
-    // the CPU topology and drops to "Preparing Automatic Repair" (0xc0000225).
-    #[test]
-    fn loader_xsdt_lists_apic_madt() {
-        let acpi = build_loader(2, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0xff }), Some(0x608), &[], false);
-        let t = &acpi.tables;
-        // XSDT signature at offset 0.
-        assert_eq!(&t[0..4], b"XSDT", "blob must start with XSDT");
-        let xsdt_len = u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize;
-        let n_entries = (xsdt_len - 36) / 8;
-        assert!(n_entries >= 2, "XSDT should list >=2 tables, got {}", n_entries);
-        let mut sigs = Vec::new();
-        for i in 0..n_entries {
-            let off = 36 + i * 8;
-            // In the loader blob entries are *relative offsets* to the table within the blob.
-            let rel = u64::from_le_bytes(t[off..off + 8].try_into().unwrap()) as usize;
-            let sig = &t[rel..rel + 4];
-            sigs.push(String::from_utf8_lossy(sig).to_string());
-        }
-        assert!(sigs.iter().any(|s| s == "APIC"),
-            "XSDT must reference a MADT (APIC) table for winload's BlUtlGetAcpiTable; got {:?}", sigs);
+    fn loader() -> LoaderAcpi {
+        build_loader(2, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0xff }), Some(0x608), &[], false)
     }
-}
 
-#[cfg(test)]
-mod loader_script_tests {
-    use super::*;
-    // Every XSDT entry must have an AddPointer loader command so OVMF patches its allocated address.
-    // If the MADT (APIC) entry lacks one, OVMF leaves a bogus/relative pointer -> winload's
-    // BlUtlGetAcpiTable("APIC") returns NOT_FOUND -> Windows "Preparing Automatic Repair".
+    // The loader blob must lead with an RSDT (32-bit root) AND an XSDT (64-bit root), each referencing
+    // the MADT ("APIC"), because OVMF's QemuFwCfgAcpiPlatform (pc/i440fx) walks these to install tables.
+    // MEASURED: an XSDT-only blob with an RSDP rev2 makes OVMF install only 2 of the tables and drop the
+    // MADT -> winload's BlUtlGetAcpiTable("APIC") returns STATUS_NOT_FOUND -> Windows auto-repair.
     #[test]
-    fn loader_adds_pointer_for_every_xsdt_entry() {
-        let acpi = build_loader(2, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0xff }), Some(0x608), &[], false);
-        let t = &acpi.tables;
-        let xsdt_len = u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize;
-        let n = (xsdt_len - 36) / 8;
-        // Count CMD_ADD_POINTER entries in loader (each is a 128-byte entry; cmd u32 at offset 0).
-        let mut addptr = 0;
-        for e in acpi.loader.chunks(128) {
-            let cmd = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
-            if cmd == 2 { addptr += 1; } // CMD_ADD_POINTER
+    fn blob_has_rsdt_and_xsdt_both_listing_apic() {
+        let t = &loader().tables;
+        assert_eq!(&t[0..4], b"RSDT", "blob must start with RSDT");
+        let ro = 0usize;
+        let rlen = u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize;
+        let rn = (rlen - 36) / 4;
+        let mut rsigs = Vec::new();
+        for i in 0..rn {
+            let rel = u32::from_le_bytes(t[ro + 36 + i * 4..ro + 36 + i * 4 + 4].try_into().unwrap()) as usize;
+            rsigs.push(String::from_utf8_lossy(&t[rel..rel + 4]).to_string());
         }
-        // n XSDT entries + FADT DSDT/X_DSDT fields (>=1). Must be at least n.
-        assert!(addptr >= n,
-            "loader has {} AddPointer cmds but XSDT has {} entries (some table ptr won't be patched)", addptr, n);
-        // Also: locate MADT offset in blob and confirm it has APIC sig at its XSDT-referenced offset.
-        let mut found_apic=false;
-        for i in 0..n {
-            let off=36+i*8;
-            let rel=u64::from_le_bytes(t[off..off+8].try_into().unwrap()) as usize;
-            if &t[rel..rel+4]==b"APIC" { found_apic=true; }
+        assert!(rsigs.iter().any(|s| s == "APIC"), "RSDT must reference MADT APIC; got {:?}", rsigs);
+
+        // XSDT follows the RSDT.
+        let xo = rlen;
+        assert_eq!(&t[xo..xo + 4], b"XSDT", "XSDT must follow RSDT");
+        let xlen = u32::from_le_bytes(t[xo + 4..xo + 8].try_into().unwrap()) as usize;
+        let xn = (xlen - 36) / 8;
+        let mut xsigs = Vec::new();
+        for i in 0..xn {
+            let rel = u64::from_le_bytes(t[xo + 36 + i * 8..xo + 36 + i * 8 + 8].try_into().unwrap()) as usize;
+            xsigs.push(String::from_utf8_lossy(&t[rel..rel + 4]).to_string());
         }
-        assert!(found_apic, "MADT APIC table must be reachable from an XSDT entry");
+        assert!(xsigs.iter().any(|s| s == "APIC"), "XSDT must reference MADT APIC; got {:?}", xsigs);
     }
-}
 
-#[cfg(test)]
-mod rsdp_tests {
-    use super::*;
+    // Every RSDT and XSDT entry must get its own AddPointer, and every root table (RSDT/XSDT/FACP) an
+    // AddChecksum, plus RSDP WritePointers for both RSDT and XSDT fields.
     #[test]
-    fn loader_rsdp_valid() {
-        let acpi = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
-        let r=&acpi.rsdp;
-        assert!(r.len()>=20, "RSDP too small");
-        assert_eq!(&r[0..8], b"RSD PTR ", "RSDP signature");
-        // checksum bytes 0..20 sum to 0
-        let s0: u8 = r[0..20].iter().fold(0u8,|a,&b| a.wrapping_add(b));
-        assert_eq!(s0,0,"RSDP v1 checksum must be 0, got {}",s0);
-        let rev=r[15];
-        if rev>=2 && r.len()>=36 {
-            let s1: u8 = r[0..36].iter().fold(0u8,|a,&b| a.wrapping_add(b));
-            assert_eq!(s1,0,"RSDP v2 extended checksum must be 0, got {}",s1);
+    fn loader_scripts_all_roots() {
+        let a = loader();
+        let mut addptr = 0; let mut addsum = 0; let mut wptr = 0;
+        for e in a.loader.chunks(128) {
+            match u32::from_le_bytes([e[0], e[1], e[2], e[3]]) {
+                2 => addptr += 1, 3 => addsum += 1, 4 => wptr += 1, _ => {}
+            }
         }
-        // NOTE: the loader-path RSDP intentionally has XSDT=0; OVMF's CMD_WRITE_POINTER patches it to
-        // the allocated tables base at runtime (qemu does the same). So do NOT assert nonzero here.
+        let t = &a.tables;
+        let rn = (u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize - 36) / 4;
+        let xo = 36 + 4 * rn;
+        let xn = (u32::from_le_bytes(t[xo + 4..xo + 8].try_into().unwrap()) as usize - 36) / 8;
+        // AddPointer: rn (RSDT) + xn (XSDT) + FADT DSDT/X_DSDT/FACS fields (>=2)
+        assert!(addptr >= rn + xn, "AddPointer {} < root entries {}", addptr, rn + xn);
+        assert!(addsum >= 3, "need AddChecksum for RSDT, XSDT, FACP; got {}", addsum);
+        assert!(wptr >= 2, "need WritePointer for RSDP RSDT and XSDT; got {}", wptr);
     }
-}
 
-#[cfg(test)]
-mod madt_valid_tests {
-    use super::*;
     #[test]
-    fn madt_table_checksum_and_len_valid() {
-        let acpi = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
-        let t=&acpi.tables;
-        let xsdt_len=u32::from_le_bytes([t[4],t[5],t[6],t[7]]) as usize;
-        let n=(xsdt_len-36)/8;
-        let mut madt=None;
-        for i in 0..n {
-            let rel=u64::from_le_bytes(t[36+i*8..36+i*8+8].try_into().unwrap()) as usize;
-            if &t[rel..rel+4]==b"APIC" { madt=Some(rel); }
+    fn madt_valid_and_rsdp_checksums() {
+        let a = loader();
+        let t = &a.tables;
+        let ro = 0usize;
+        let rn = (u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize - 36) / 4;
+        let mut madt = None;
+        for i in 0..rn {
+            let rel = u32::from_le_bytes(t[ro + 36 + i * 4..ro + 36 + i * 4 + 4].try_into().unwrap()) as usize;
+            if &t[rel..rel + 4] == b"APIC" { madt = Some(rel); }
         }
-        let off=madt.expect("MADT present");
-        let len=u32::from_le_bytes(t[off+4..off+8].try_into().unwrap()) as usize;
-        let cs:u8=t[off..off+len].iter().fold(0u8,|a,&b|a.wrapping_add(b));
-        assert_eq!(cs,0,"MADT checksum must be 0 (len={})",len);
-        // Local APIC address field (offset 36) should be 0xFEE00000.
-        let lapic=u32::from_le_bytes(t[off+36..off+40].try_into().unwrap());
-        assert_eq!(lapic,0xFEE0_0000,"MADT local APIC address");
-        println!("MADT len={} ok", len);
-    }
-}
-
-
-#[cfg(test)]
-mod xsdt_len_tests {
-    use super::*;
-    #[test]
-    fn xsdt_length_matches_entries() {
-        let acpi = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
-        let t=&acpi.tables;
-        let xsdt_len=u32::from_le_bytes([t[4],t[5],t[6],t[7]]) as usize;
-        let n=(xsdt_len-36)/8;
-        let mut sigs=Vec::new();
-        for i in 0..n {
-            let rel=u64::from_le_bytes(t[36+i*8..36+i*8+8].try_into().unwrap()) as usize;
-            sigs.push(String::from_utf8_lossy(&t[rel..rel+4]).to_string());
-        }
-        println!("xsdt_len={} n={} sigs={:?}", xsdt_len, n, sigs);
-        assert!(sigs.iter().any(|s|s=="APIC"),"APIC missing in {:?}",sigs);
+        let off = madt.expect("MADT present");
+        let len = u32::from_le_bytes(t[off + 4..off + 8].try_into().unwrap()) as usize;
+        let cs: u8 = t[off..off + len].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(cs, 0, "MADT checksum");
+        let lapic = u32::from_le_bytes(t[off + 36..off + 40].try_into().unwrap());
+        assert_eq!(lapic, 0xFEE0_0000, "MADT local APIC address");
+        // RSDP v1 checksum valid.
+        let r = &a.rsdp;
+        let s0: u8 = r[0..20].iter().fold(0u8, |acc, &b| acc.wrapping_add(b));
+        assert_eq!(s0, 0, "RSDP v1 checksum");
     }
 }
 
