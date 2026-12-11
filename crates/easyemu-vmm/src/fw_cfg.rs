@@ -443,3 +443,26 @@ mod dir_dump_test {
         }
     }
 }
+
+#[cfg(test)]
+mod filedir_tests {
+    use super::*;
+    #[test]
+    fn filedir_lists_acpi_names() {
+        let mut f = FwCfg::new();
+        f.add_file("etc/acpi/tables", vec![1,2,3,4]);
+        f.add_file("etc/acpi/rsdp", vec![0;20]);
+        f.add_file("etc/table-loader", vec![9;128]);
+        let d = f.file_dir_bytes();
+        let count = u32::from_be_bytes([d[0],d[1],d[2],d[3]]) as usize;
+        println!("file count={}", count);
+        let mut off=4;
+        for _ in 0..count {
+            let size=u32::from_be_bytes([d[off],d[off+1],d[off+2],d[off+3]]);
+            let sel=u16::from_be_bytes([d[off+4],d[off+5]]);
+            let name=String::from_utf8_lossy(&d[off+8..off+8+56]).trim_end_matches('\0').to_string();
+            println!("  size={} sel={:#x} name={:?}", size, sel, name);
+            off+=64;
+        }
+    }
+}
