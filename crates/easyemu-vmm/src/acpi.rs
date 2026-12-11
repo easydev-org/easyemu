@@ -328,9 +328,13 @@ pub fn build_with_pci(
     // touching any queue ("failed to find virt queues"). EDK2's QemuFwCfgAcpiPlatform likewise reaches
     // the DSDT via the FADT pointer, so UEFI boots are also correct with this layout.
     let n_xsdt = if ecam.is_some() { 3 } else { 2 }; // FADT, MADT [, MCFG]  (DSDT is via FADT only)
-    // HPET is additionally listed in the XSDT for the PC machine (pm_tmr set); reserve one more slot so
-    // every table address below is laid out after the final XSDT length.
-    let n_xsdt = n_xsdt + if pm_tmr.is_some() { 1 } else { 0 };
+    // HPET is listed in the root tables only when it will actually be emitted: pm_tmr is set AND HPET is
+    // not disabled (EASYEMU_NO_HPET). CRITICAL: the slot count must EXACTLY match the tables added to the
+    // XSDT body below, or every table address is miscomputed and OVMF cannot find any of them (it then
+    // logs "installed 2 tables" and drops the MADT -> Windows 0xc0000225). MEASURED: reserving an HPET
+    // slot while EASYEMU_NO_HPET suppressed the table shifted all addresses by 12 bytes -> NOTFOUND.
+    let hpet_slot = pm_tmr.is_some() && std::env::var_os("EASYEMU_NO_HPET").is_none();
+    let n_xsdt = n_xsdt + if hpet_slot { 1 } else { 0 };
     // qemu's i440fx ("pc") ACPI blob leads with BOTH an RSDT (32-bit root, ACPI 1.0) and an XSDT
     // (64-bit root) pointing at the same tables, and the RSDP is revision 0 (RSDT-based). MEASURED with
     // the same DEBUG OVMF binary: qemu's blob => "InstallQemuFwCfgTables: installed 6 tables"; easyemu's
@@ -2216,3 +2220,5 @@ mod simulate_ovmf {
         assert_eq!(rc,0); assert_eq!(xc,0); assert_eq!(fc,0);
     }
 }
+
+
