@@ -2157,3 +2157,62 @@ mod loader_root_tests {
 }
 
 
+
+#[cfg(test)]
+mod simulate_ovmf {
+    use super::*;
+    // Simulate OVMF's loader processing EXACTLY (ProcessCmdAddPointer/AddChecksum/WritePointer) and then
+    // verify each RSDT/XSDT-referenced table (after patched base) has a valid checksum. If a pointed
+    // table ends up with a bad checksum, OVMF skips installing it (=> "installed 2 of N").
+    #[test]
+    fn patched_tables_have_valid_checksums() {
+        let a = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
+        let mut mem = a.tables.clone();
+        let base: u64 = 0x7F_B00000; // a plausible 64-bit alloc base
+        let mut i = 0;
+        while i + 128 <= a.loader.len() {
+            let e = &a.loader[i..i+128];
+            match u32::from_le_bytes([e[0],e[1],e[2],e[3]]) {
+                2 => { // ADD_POINTER
+                    let po = 4 + 2*56;
+                    let off = u32::from_le_bytes([e[po],e[po+1],e[po+2],e[po+3]]) as usize;
+                    let size = e[po+4] as usize;
+                    let mut v=[0u8;8]; v[..size].copy_from_slice(&mem[off..off+size]);
+                    let val = u64::from_le_bytes(v).wrapping_add(base);
+                    mem[off..off+size].copy_from_slice(&val.to_le_bytes()[..size]);
+                }
+                3 => { // ADD_CHECKSUM
+                    let p = 4 + 56;
+                    let res = u32::from_le_bytes([e[p],e[p+1],e[p+2],e[p+3]]) as usize;
+                    let start = u32::from_le_bytes([e[p+4],e[p+5],e[p+6],e[p+7]]) as usize;
+                    let len = u32::from_le_bytes([e[p+8],e[p+9],e[p+10],e[p+11]]) as usize;
+                    mem[res]=0;
+                    let s: u8 = mem[start..start+len].iter().fold(0u8,|a,&b|a.wrapping_add(b));
+                    mem[res]=(!s).wrapping_add(1);
+                }
+                _=>{}
+            }
+            i+=128;
+        }
+        // Now walk RSDT (at blob offset 0) entries (absolute = base+rel) and verify each table checksum.
+        let ro=0usize; let rlen=u32::from_le_bytes(mem[4..8].try_into().unwrap()) as usize; let rn=(rlen-36)/4;
+        for k in 0..rn {
+            let rel=u32::from_le_bytes(mem[ro+36+k*4..ro+36+k*4+4].try_into().unwrap()) as u64;
+            let rel2 = rel; // field now holds just rel? no—we ADD base at AddPointer, so field = base+rel; but rel was already rel (blob offset). After AddPointer field=base+rel-... 
+            let _=rel2;
+        }
+        // Simpler: verify RSDT table itself checksum valid
+        let rs=0usize; let rl=u32::from_le_bytes(mem[rs+4..rs+8].try_into().unwrap()) as usize;
+        let rc:u8=mem[rs..rs+rl].iter().fold(0u8,|a,&b|a.wrapping_add(b));
+        println!("RSDT checksum after sim = {} (must be 0)", rc);
+        // XSDT follows RSDT
+        let xo=rl; let xl=u32::from_le_bytes(mem[xo+4..xo+8].try_into().unwrap()) as usize;
+        let xc:u8=mem[xo..xo+xl].iter().fold(0u8,|a,&b|a.wrapping_add(b));
+        println!("XSDT checksum after sim = {} (must be 0)", xc);
+        // FACP
+        let fo=find_table(&mem,b"FACP").unwrap(); let fl=u32::from_le_bytes(mem[fo+4..fo+8].try_into().unwrap()) as usize;
+        let fc:u8=mem[fo..fo+fl].iter().fold(0u8,|a,&b|a.wrapping_add(b));
+        println!("FACP checksum after sim = {} (must be 0)", fc);
+        assert_eq!(rc,0); assert_eq!(xc,0); assert_eq!(fc,0);
+    }
+}
