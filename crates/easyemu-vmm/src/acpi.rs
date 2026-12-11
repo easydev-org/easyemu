@@ -2023,3 +2023,111 @@ mod rtc_probe_test {
         assert!(found, "DSDT must contain PNP0B00 RTC node");
     }
 }
+
+#[cfg(test)]
+mod loader_madt_tests {
+    use super::*;
+
+    // Verify the pc/UEFI loader ACPI blob contains a MADT ("APIC") reachable from the XSDT, which is
+    // exactly what winload's BlUtlGetAcpiTable("APIC") scans for. If this fails, Windows cannot find
+    // the CPU topology and drops to "Preparing Automatic Repair" (0xc0000225).
+    #[test]
+    fn loader_xsdt_lists_apic_madt() {
+        let acpi = build_loader(2, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0xff }), Some(0x608), &[], false);
+        let t = &acpi.tables;
+        // XSDT signature at offset 0.
+        assert_eq!(&t[0..4], b"XSDT", "blob must start with XSDT");
+        let xsdt_len = u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize;
+        let n_entries = (xsdt_len - 36) / 8;
+        assert!(n_entries >= 2, "XSDT should list >=2 tables, got {}", n_entries);
+        let mut sigs = Vec::new();
+        for i in 0..n_entries {
+            let off = 36 + i * 8;
+            // In the loader blob entries are *relative offsets* to the table within the blob.
+            let rel = u64::from_le_bytes(t[off..off + 8].try_into().unwrap()) as usize;
+            let sig = &t[rel..rel + 4];
+            sigs.push(String::from_utf8_lossy(sig).to_string());
+        }
+        assert!(sigs.iter().any(|s| s == "APIC"),
+            "XSDT must reference a MADT (APIC) table for winload's BlUtlGetAcpiTable; got {:?}", sigs);
+    }
+}
+
+#[cfg(test)]
+mod loader_script_tests {
+    use super::*;
+    // Every XSDT entry must have an AddPointer loader command so OVMF patches its allocated address.
+    // If the MADT (APIC) entry lacks one, OVMF leaves a bogus/relative pointer -> winload's
+    // BlUtlGetAcpiTable("APIC") returns NOT_FOUND -> Windows "Preparing Automatic Repair".
+    #[test]
+    fn loader_adds_pointer_for_every_xsdt_entry() {
+        let acpi = build_loader(2, 0, &[], Some(Ecam { base: 0xE000_0000, bus_end: 0xff }), Some(0x608), &[], false);
+        let t = &acpi.tables;
+        let xsdt_len = u32::from_le_bytes([t[4], t[5], t[6], t[7]]) as usize;
+        let n = (xsdt_len - 36) / 8;
+        // Count CMD_ADD_POINTER entries in loader (each is a 128-byte entry; cmd u32 at offset 0).
+        let mut addptr = 0;
+        for e in acpi.loader.chunks(128) {
+            let cmd = u32::from_le_bytes([e[0], e[1], e[2], e[3]]);
+            if cmd == 2 { addptr += 1; } // CMD_ADD_POINTER
+        }
+        // n XSDT entries + FADT DSDT/X_DSDT fields (>=1). Must be at least n.
+        assert!(addptr >= n,
+            "loader has {} AddPointer cmds but XSDT has {} entries (some table ptr won't be patched)", addptr, n);
+        // Also: locate MADT offset in blob and confirm it has APIC sig at its XSDT-referenced offset.
+        let mut found_apic=false;
+        for i in 0..n {
+            let off=36+i*8;
+            let rel=u64::from_le_bytes(t[off..off+8].try_into().unwrap()) as usize;
+            if &t[rel..rel+4]==b"APIC" { found_apic=true; }
+        }
+        assert!(found_apic, "MADT APIC table must be reachable from an XSDT entry");
+    }
+}
+
+#[cfg(test)]
+mod rsdp_tests {
+    use super::*;
+    #[test]
+    fn loader_rsdp_valid() {
+        let acpi = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
+        let r=&acpi.rsdp;
+        assert!(r.len()>=20, "RSDP too small");
+        assert_eq!(&r[0..8], b"RSD PTR ", "RSDP signature");
+        // checksum bytes 0..20 sum to 0
+        let s0: u8 = r[0..20].iter().fold(0u8,|a,&b| a.wrapping_add(b));
+        assert_eq!(s0,0,"RSDP v1 checksum must be 0, got {}",s0);
+        let rev=r[15];
+        if rev>=2 && r.len()>=36 {
+            let s1: u8 = r[0..36].iter().fold(0u8,|a,&b| a.wrapping_add(b));
+            assert_eq!(s1,0,"RSDP v2 extended checksum must be 0, got {}",s1);
+        }
+        // NOTE: the loader-path RSDP intentionally has XSDT=0; OVMF's CMD_WRITE_POINTER patches it to
+        // the allocated tables base at runtime (qemu does the same). So do NOT assert nonzero here.
+    }
+}
+
+#[cfg(test)]
+mod madt_valid_tests {
+    use super::*;
+    #[test]
+    fn madt_table_checksum_and_len_valid() {
+        let acpi = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
+        let t=&acpi.tables;
+        let xsdt_len=u32::from_le_bytes([t[4],t[5],t[6],t[7]]) as usize;
+        let n=(xsdt_len-36)/8;
+        let mut madt=None;
+        for i in 0..n {
+            let rel=u64::from_le_bytes(t[36+i*8..36+i*8+8].try_into().unwrap()) as usize;
+            if &t[rel..rel+4]==b"APIC" { madt=Some(rel); }
+        }
+        let off=madt.expect("MADT present");
+        let len=u32::from_le_bytes(t[off+4..off+8].try_into().unwrap()) as usize;
+        let cs:u8=t[off..off+len].iter().fold(0u8,|a,&b|a.wrapping_add(b));
+        assert_eq!(cs,0,"MADT checksum must be 0 (len={})",len);
+        // Local APIC address field (offset 36) should be 0xFEE00000.
+        let lapic=u32::from_le_bytes(t[off+36..off+40].try_into().unwrap());
+        assert_eq!(lapic,0xFEE0_0000,"MADT local APIC address");
+        println!("MADT len={} ok", len);
+    }
+}

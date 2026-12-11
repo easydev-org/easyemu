@@ -68,8 +68,18 @@ impl FwCfg {
         // that (until it parses the file directory) it places above our RAM, so the transfer fails and
         // firmware deadloops. Without the DMA bit OVMF uses the classic selector/data ports (0x510/0x511)
         // for every fw_cfg item, which we fully implement - the robust path.
-        f.items
-            .insert(FW_CFG_ID, (FW_CFG_VERSION).to_le_bytes().to_vec());
+        // FW_CFG_ID: advertise the classic versioned interface (bit0). The DMA bit (bit1) is opt-in via
+        // EASYEMU_FWCFG_DMA=1: when enabled OVMF places its FWCfgDmaAccess descriptor just past RAM
+        // (measured 0xc0ec8100, ~15 MB above the 3 GiB RAM end) which is unmapped here, so the transfer
+        // fails and firmware deadloops. The classic selector/data ports work for every item, and the
+        // ACPI table-loader is processed over them. (A proper DMA fix needs OVMF to place the descriptor
+        // inside mapped RAM; tracked separately.)
+        let id = if std::env::var_os("EASYEMU_FWCFG_DMA").is_some() {
+            FW_CFG_VERSION | FW_CFG_VERSION_DMA
+        } else {
+            FW_CFG_VERSION
+        };
+        f.items.insert(FW_CFG_ID, id.to_le_bytes().to_vec());
         f.items.insert(FW_CFG_NB_CPUS, 1u16.to_le_bytes().to_vec());
         f
     }
@@ -248,9 +258,16 @@ impl FwCfg {
                 let mut buf = vec![0u8; n];
                 if mem.read_slice(&mut buf, GuestAddress(addr)).is_err() {
                     control |= DMA_CTL_ERROR;
+                } else {
+                    // Store the guest-written bytes back into the selected item (qemu fw_cfg supports
+                    // writable items; OVMF writes the processed ACPI tables back through this path).
+                    let entry = self.items.entry(self.cur_key).or_insert_with(Vec::new);
+                    let start = self.cur_offset;
+                    if entry.len() < start + n {
+                        entry.resize(start + n, 0);
+                    }
+                    entry[start..start + n].copy_from_slice(&buf);
                 }
-                // Item writes are not supported; report it.
-                control |= DMA_CTL_ERROR;
             }
             self.cur_offset += n;
             addr += n as u64;
