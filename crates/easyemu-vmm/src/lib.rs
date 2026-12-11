@@ -1172,6 +1172,9 @@ impl Devices {
                 // the pc machine while ioapic2 only exists for the microvm, so the flags are exclusive.
                 if self.hpet_enabled && hpet::Hpet::owns(addr) {
                     self.hpet.read(addr - hpet::HPET_BASE, &mut data[..]);
+                    if std::env::var_os("EASYEMU_HPETTRACE").is_some() {
+                        eprintln!("HPETRD off={:#x} -> {:02x?}", addr - hpet::HPET_BASE, &data[..]);
+                    }
                     return ExitAction::Continue;
                 }
                 // = IOAPIC2 (microvm) userspace model at 0xfed00000 ======================
@@ -1313,6 +1316,9 @@ impl Devices {
                 }
                 // = ACPI HPET (pc machine) at 0xfed00000 ===============================
                 if self.hpet_enabled && hpet::Hpet::owns(addr) {
+                    if std::env::var_os("EASYEMU_HPETTRACE").is_some() {
+                        eprintln!("HPETWR off={:#x} <- {:02x?}", addr - hpet::HPET_BASE, data);
+                    }
                     self.hpet.write(addr - hpet::HPET_BASE, data);
                     return ExitAction::Continue;
                 }
