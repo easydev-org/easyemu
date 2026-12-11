@@ -2131,3 +2131,24 @@ mod madt_valid_tests {
         println!("MADT len={} ok", len);
     }
 }
+
+
+#[cfg(test)]
+mod xsdt_len_tests {
+    use super::*;
+    #[test]
+    fn xsdt_length_matches_entries() {
+        let acpi = build_loader(2, 0, &[], Some(Ecam{base:0xE000_0000,bus_end:0xff}), Some(0x608), &[], false);
+        let t=&acpi.tables;
+        let xsdt_len=u32::from_le_bytes([t[4],t[5],t[6],t[7]]) as usize;
+        let n=(xsdt_len-36)/8;
+        let mut sigs=Vec::new();
+        for i in 0..n {
+            let rel=u64::from_le_bytes(t[36+i*8..36+i*8+8].try_into().unwrap()) as usize;
+            sigs.push(String::from_utf8_lossy(&t[rel..rel+4]).to_string());
+        }
+        println!("xsdt_len={} n={} sigs={:?}", xsdt_len, n, sigs);
+        assert!(sigs.iter().any(|s|s=="APIC"),"APIC missing in {:?}",sigs);
+    }
+}
+
